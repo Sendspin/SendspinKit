@@ -54,7 +54,7 @@ private func serverStateControllerJSON(_ controller: ServerControllerState) thro
 /// Create a SendspinClient configured for testing with both player and controller roles.
 @MainActor
 func makeTestClient(
-    roles: [VersionedRole] = [.playerV1, .controllerV1],
+    roles: [VersionedRole] = [.playerV1, .controllerV1, .metadataV1],
     persistenceProvider: (any SendspinPersistenceProvider)? = nil,
     unpairedAccessEnabled: Bool = true,
     handshakeTimeout: Duration = .seconds(3)
@@ -129,7 +129,7 @@ private actor AsyncVoidOutcomeBox {
 @MainActor
 func connectClient(
     _ client: SendspinClient,
-    activeRoles: [VersionedRole] = [.playerV1, .controllerV1],
+    activeRoles: [VersionedRole] = [.playerV1, .controllerV1, .metadataV1],
     activities: Set<Activity> = [.playback],
     connectionReason _: LegacyConnectionReason? = nil
 ) async throws -> MockNoiseServer {

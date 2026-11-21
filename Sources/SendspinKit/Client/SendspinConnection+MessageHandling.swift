@@ -34,7 +34,9 @@ extension SendspinConnection {
         Log.client.debug("RX \(msgType)")
 
         let decoder = inboundDecoder
+        let context = RoleDecodeContext(activeRoles: activeRoles, activities: activities)
         do {
+            let data = try context.filtering(data, messageType: msgType)
             switch msgType {
             case "server/activate":
                 try await handleServerActivate(decoder.decode(ServerActivateMessage.self, from: data))
@@ -357,6 +359,14 @@ extension SendspinConnection {
         }
     }
 
+    private func applyPlaybackActivity(_ nextActivities: Set<Activity>) async {
+        if activities.contains(.playback), !nextActivities.contains(.playback) {
+            resetVisualizerDelivery(resetTimestampFloor: true)
+        }
+        activities = nextActivities
+        await audioEngine.setPlaybackActivityEnabled(nextActivities.contains(.playback))
+    }
+
     func handleServerActivate(_ message: ServerActivateMessage) async {
         resetPairingForActivation()
         if message.payload.activities.contains(.pairing), pairingAttemptID == nil {
@@ -406,7 +416,7 @@ extension SendspinConnection {
                     return
                 }
             }
-            activities = nextActivities
+            await applyPlaybackActivity(nextActivities)
             pairingAttemptActive = nextActivities.contains(.pairing)
             let completedRehandshake = awaitingRehandshakeActivation
             if completedRehandshake {
@@ -1680,7 +1690,7 @@ extension SendspinConnection {
     // MARK: - Binary message handlers
 
     func handleAudioChunk(_ message: BinaryMessage, arrival: Int64 = MonotonicClock.absoluteMicroseconds()) async {
-        guard playerStateSent, playerStreamActive else {
+        guard activities.contains(.playback), activeRoles.contains(.playerV1), playerStateSent, playerStreamActive else {
             Log.client.warning("Discarding audio chunk: player state or stream is not active")
             return
         }
@@ -1869,7 +1879,7 @@ extension SendspinConnection {
     }
 
     func handleVisualizerBinary(_ message: BinaryMessage, arrival: Int64 = MonotonicClock.absoluteMicroseconds()) async {
-        guard visualizerStateSent, visualizerStreamActive,
+        guard activities.contains(.playback), visualizerStateSent, visualizerStreamActive,
               activeRoles.contains(.visualizerV1),
               let configuration = visualizerStreamConfiguration,
               let type = message.type.visualizerType,

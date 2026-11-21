@@ -12,7 +12,7 @@ struct MultiServerArbitrationTests {
         let candidate = MockNoiseServer(transport: candidateTransport, psk: .sentinel)
 
         async let accepted: Void = client.acceptConnection(candidateTransport)
-        try await candidate.establishSession(activities: [], activeRoles: [.playerV1, .controllerV1])
+        try await candidate.establishSession(activities: [], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await accepted
 
         let reasons = await candidate.sentTextMessages
@@ -33,7 +33,7 @@ struct MultiServerArbitrationTests {
         let candidate = MockNoiseServer(transport: candidateTransport, psk: .sentinel)
 
         async let accepted: Void = client.acceptConnection(candidateTransport)
-        try await candidate.establishSession(name: "Candidate", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await candidate.establishSession(name: "Candidate", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await accepted
 
         let reasons = await incumbent.sentTextMessages

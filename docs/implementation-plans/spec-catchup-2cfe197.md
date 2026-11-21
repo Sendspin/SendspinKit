@@ -288,6 +288,16 @@ The actual `../conformance/src/conformance/scenarios.py` catalog contains 16 sce
 
 After implementation, run existing supported Kit client cases against Python and C++ servers using local pinned adapters, both connection directions and PCM/FLAC, plus supported Opus, format changes, role/state/control and artwork. Record revisions, advertised capabilities, raw encrypted/decrypted test traces as permitted, adapter summaries and actual output assertions. Add local scripted-peer transcripts for new requirements not exercised by catalog scenarios. Propose future conformance scenarios separately; modifying sibling repositories is not authorized by this plan. Baseline `aiosendspin` can allow noncompliant peers by policy, so a green interop case is not a substitute for strict local negative tests.
 
+## Chunk 2 implementation tracking
+
+Role-bearing JSON selects implemented v1 objects from an immutable role/activity snapshot before typed decode. Other versions and custom identifiers do not install executable handlers; the fixed binary enum has no general shared-ID/custom-role dispatch. A shared-ID acceptance test cannot honestly exercise multiple implemented versions in this baseline; adding such dispatch remains out of scope. Unknown IDs retain their existing ignore path. Strict decode/envelope/header closure remains chunk 3.
+
+Legacy fixtures that exercise playback explicitly declare playback; metadata presentation fixtures advertise and activate metadata. These prerequisites replace reliance on processing inactive data, without weakening their output assertions.
+
+Encrypted `RoleDecodeIntegrationTests` cover active metadata/artwork/player with inactive null, scalar, array and malformed objects, inactive player version, command state non-mutation and continued processing. `noPlaybackDropsPlayerAndVisualizerButKeepsArtwork` proves audio/visualizer suppression, visualizer-frame invalidation, retained stream flags, resumed audio and authenticated artwork-byte delivery. Bypassing the role filter causes ten active-effect assertion failures; separately removing playback receipt guards fails both audio and visualizer counts. Both mutations are restored. The buffered engine clear/final-submit check still needs an independently suspended output regression; receipt counts alone do not prove that boundary.
+
+The separate chunk 1 fresh-process anchor regression is not implemented: Swift Testing suites share a process and do not guarantee first access ordering, while the existing test target has no isolated startup hook. Guaranteeing first use requires a dedicated executable or subprocess harness, excluded by the requested small test-hardening scope. Existing conversion coverage is not claimed as first-use proof.
+
 ## Completion gates and local-only discipline
 
 * Re-read endpoint spec sections and compare every matrix row with implemented behavior, tests or documented role exclusion. Rebase the plan if local main changes; never assume `4554968` remains current.

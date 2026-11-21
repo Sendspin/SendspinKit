@@ -20,7 +20,7 @@ final class EstablishedConnectionFixture {
 func makeEstablishedConnection(
     transport suppliedTransport: MockTransport? = nil,
     clock: any ClockSyncProtocol = ClockSynchronizer(),
-    activities: Set<Activity> = [],
+    activities: Set<Activity> = [.playback],
     activeRoles: Set<VersionedRole> = [.playerV1],
     psk: Psk = .sentinel,
     pskCategory: PskCategory = .sentinel,

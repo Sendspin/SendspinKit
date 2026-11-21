@@ -54,6 +54,14 @@ actor AudioEngine {
 
     /// Output delay in milliseconds, applied in the local scheduling domain.
     private var outputDelayMs: Int = 0
+    private var playbackActivityEnabled = true
+
+    func setPlaybackActivityEnabled(_ enabled: Bool) async {
+        playbackActivityEnabled = enabled
+        if !enabled {
+            await applyStreamClear(roles: [StreamRole.player.rawValue])
+        }
+    }
 
     /// Map a server timestamp into the local scheduling domain, applying output delay once.
     /// Server-domain metadata and correction cursors continue to use the original timestamp.
@@ -1402,7 +1410,8 @@ actor AudioEngine {
                 }
             }
 
-            guard chunk.generation == currentGeneration else { continue }
+            guard playbackActivityEnabled, chunk.generation == currentGeneration,
+                  chunk.generation >= discardBeforeGeneration else { continue }
             let requestedAt = MonotonicClock.absoluteMicroseconds()
             try? await output.playPCM(
                 chunk.pcmData,

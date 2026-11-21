@@ -259,7 +259,7 @@ struct SendspinClientTests {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         await noiseReadbackRegistry.insert(server, for: transport)
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
@@ -366,7 +366,7 @@ struct SendspinClientTests {
         }
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         await noiseReadbackRegistry.insert(server, for: transport)
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
@@ -697,7 +697,7 @@ struct SendspinClientTests {
         let events = client.events()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         await transport.installEncryptedTextSender(server.encryptedTextSender())
         await transport.installEncryptedBinarySender(server.encryptedBinarySender())

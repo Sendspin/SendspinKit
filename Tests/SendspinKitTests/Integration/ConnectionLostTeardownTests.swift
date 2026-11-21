@@ -93,7 +93,7 @@ struct ConnectionLostTeardownTests {
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
         async let acceptB: Void = client.acceptConnection(transportB)
-        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await acceptB
 
         // Verify B is now live
@@ -202,7 +202,7 @@ struct ConnectionLostTeardownTests {
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
         async let acceptB: Void = client.acceptConnection(transportB)
-        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await acceptB
         let admittedServerId = await mockB.serverId
 

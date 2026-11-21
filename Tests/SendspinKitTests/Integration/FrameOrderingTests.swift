@@ -466,7 +466,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -518,7 +518,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -573,7 +573,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -635,7 +635,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.
@@ -693,7 +693,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.
@@ -750,7 +750,7 @@ struct FrameOrderingTests {
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.

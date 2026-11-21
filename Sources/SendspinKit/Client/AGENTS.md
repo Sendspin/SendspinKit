@@ -38,7 +38,10 @@ for SwiftUI.
 - Internal `audioOutputFactory` injection follows the facade's setup-to-connection engine handoff;
   the engine owns the output, and protocol fixtures substitute hardware-free output.
 - Binaries are dropped while the last successfully published `client/state` reports
-  `available: false`, without disconnecting.
+  `available: false`, without disconnecting. Player/visualizer data also requires playback activity;
+  losing playback clears buffered output without ending protocol streams. Artwork remains independent.
+- Role-bearing JSON filters inactive built-in role objects before typed decoding. Only built-in v1
+  handlers execute; arbitrary role identifiers do not provide custom JSON or binary dispatch.
 - **Activation admission:** long-term PSKs admit empty or playback activities; pairing PSKs and
   Sentinel also admit pairing and combined playback/pairing, with playback requiring unpaired access.
   Adding pairing does not quiesce playback; omitted roles persist subject to the session's rules.

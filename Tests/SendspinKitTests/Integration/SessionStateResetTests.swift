@@ -452,7 +452,7 @@ struct SessionStateResetTests {
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
         async let accepted: Void = client.acceptConnection(transportB)
-        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await accepted
         let admittedServerId = await mockB.serverId
 

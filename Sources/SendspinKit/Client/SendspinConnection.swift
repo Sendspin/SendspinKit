@@ -542,6 +542,7 @@ actor SendspinConnection {
         supervisorSpawnCount += 1
 
         supervisorTask = Task {
+            await audioEngine.setPlaybackActivityEnabled(activities.contains(.playback))
             if let initialPairingActivation {
                 self.initialPairingActivation = nil
                 await applyInitialPairingActivation(initialPairingActivation)

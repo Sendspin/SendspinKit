@@ -87,7 +87,7 @@ struct ConcurrentPairingTests {
             }
         }
 
-        try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+        try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1, .metadataV1])
 
         #expect(await waitUntil(timeout: .seconds(3)) {
             await MainActor.run {
@@ -239,7 +239,7 @@ struct ConcurrentPairingTests {
         let client = try SendspinClient(
             identity: .generate(),
             name: "Concurrent Pairing Client",
-            roles: [.playerV1, .controllerV1],
+            roles: [.playerV1, .controllerV1, .metadataV1],
             playerConfig: PlayerConfiguration(
                 bufferCapacity: 65_536,
                 supportedFormats: [AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16)],
@@ -259,7 +259,7 @@ struct ConcurrentPairingTests {
             audioOutputFactory: { _, _ in NoOpAudioOutput() }
         )
         let events = client.events()
-        let primary = try await connectClient(client, activeRoles: [.playerV1, .controllerV1], activities: [.playback])
+        let primary = try await connectClient(client, activeRoles: [.playerV1, .controllerV1, .metadataV1], activities: [.playback])
         let primaryConnection = client.connection
         return Session(client: client, primary: primary, events: events, primaryConnection: primaryConnection)
     }
@@ -277,7 +277,7 @@ struct ConcurrentPairingTests {
 }
 
 private func sideTransportActivation(from side: MockNoiseServer) async throws {
-    try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+    try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1, .metadataV1])
 }
 
 private func sendDynamicPairingActivation(to server: MockNoiseServer) async throws {
