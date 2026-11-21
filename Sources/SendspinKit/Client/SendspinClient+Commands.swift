@@ -2,6 +2,7 @@ import Foundation
 
 // MARK: - External source
 
+@MainActor
 extension SendspinClient {
     /// Signal that this client's output is in use by an external source.
     ///
@@ -23,7 +24,6 @@ extension SendspinClient {
     ///
     /// - Throws: ``SendspinClientError/notConnected`` if not connected,
     ///   or ``SendspinClientError/sendFailed(_:)`` if the server notification fails.
-    @MainActor
     public func enterExternalSource() async throws {
         try await transitionOperationalState(to: .externalSource)
         // Signal engine to suppress underrun telemetry only after the server
@@ -42,7 +42,6 @@ extension SendspinClient {
     ///
     /// - Throws: ``SendspinClientError/notConnected`` if not connected,
     ///   or ``SendspinClientError/sendFailed(_:)`` if the server notification fails.
-    @MainActor
     public func exitExternalSource() async throws {
         try await transitionOperationalState(to: .synchronized)
         // Signal engine to resume underrun monitoring only after the server
@@ -53,6 +52,7 @@ extension SendspinClient {
 
 // MARK: - Group membership
 
+@MainActor
 extension SendspinClient {
     /// Leave the current server group without changing local group state.
     ///
@@ -63,7 +63,6 @@ extension SendspinClient {
     /// - Throws: ``SendspinClientError/notConnected`` when disconnected,
     ///   ``SendspinClientError/handshakeIncomplete`` during re-handshake, or
     ///   ``SendspinClientError/sendFailed(_:)`` when the encrypted send fails.
-    @MainActor
     public func leaveGroup() async throws {
         try requireOpen()
         guard let connection else { throw SendspinClientError.notConnected }
@@ -73,9 +72,9 @@ extension SendspinClient {
 
 // MARK: - Dynamic player capabilities and format preference
 
+@MainActor
 extension SendspinClient {
     /// Update the commands the player currently accepts from the server.
-    @MainActor
     public func updatePlayerSupportedCommands(_ commands: Set<PlayerCommand>) async throws {
         try requireOpen()
         guard let connection else { throw SendspinClientError.notConnected }
@@ -83,7 +82,6 @@ extension SendspinClient {
     }
 
     /// Publish a preferred format in the player client/state object.
-    @MainActor
     public func setPlayerFormatPreference(_ format: AudioFormatSpec?) async throws {
         try requireOpen()
         guard roleSet.contains(.playerV1) else { throw SendspinClientError.roleNotActive(.playerV1) }
@@ -101,7 +99,6 @@ extension SendspinClient {
     }
 
     /// Select a preferred supported format by matching the supplied fields.
-    @MainActor
     public func setPlayerFormatPreference(
         codec: AudioCodec? = nil,
         channels: Int? = nil,
@@ -120,9 +117,9 @@ extension SendspinClient {
 
 // MARK: - Artwork state preference
 
+@MainActor
 extension SendspinClient {
     /// Publish one artwork channel's current preference in client/state.
-    @MainActor
     public func setArtworkChannelPreference(
         channel: Int,
         preference: ArtworkChannelPreference
@@ -136,9 +133,9 @@ extension SendspinClient {
     }
 }
 
+@MainActor
 extension SendspinClient {
     /// Publish the complete visualizer preference, including an empty types request to disable data.
-    @MainActor
     public func setVisualizerPreference(_ preference: VisualizerStateObject) async throws {
         try requireOpen()
         guard roleSet.contains(.visualizerV1) else { throw SendspinClientError.roleNotActive(.visualizerV1) }
@@ -150,6 +147,7 @@ extension SendspinClient {
 
 // MARK: - Controller commands
 
+@MainActor
 extension SendspinClient {
     /// Send a raw controller command to the server.
     ///
@@ -159,7 +157,6 @@ extension SendspinClient {
     /// Every typed command wrapper throws these controller snapshot errors.
     /// - Throws: ``SendspinClientError/controllerStateUnavailable`` before the first snapshot,
     ///   or ``SendspinClientError/controllerCommandUnsupported(_:)`` when the command is not listed.
-    @MainActor
     func sendCommand(
         _ command: ControllerCommandType,
         volume: Int? = nil,
@@ -181,11 +178,11 @@ extension SendspinClient {
     }
 }
 
+@MainActor
 extension SendspinClient {
     /// Only an operator gesture opens connection-scoped eligibility, not peer trust; attempts do not close it.
     /// Opening resets the device-wide 20-round budget, except when re-opening an open window after dynamic pair-init.
     /// Never invoke automatically or per attempt.
-    @MainActor
     public func openPairingWindow(for attemptID: PairingAttemptID) async throws {
         try requireOpen()
         let candidates = [connection, pairingConnection].compactMap(\.self)
@@ -201,7 +198,6 @@ extension SendspinClient {
     /// Cancel the attempt, or close the window identified by `pairingWindow.attemptID`.
     /// A window identity remains valid after its original attempt ends. Closing its window also
     /// ends any current attempt on the owning connection; it never targets another connection.
-    @MainActor
     public func cancelPairing(attemptID: PairingAttemptID) async throws {
         try requireOpen()
         let candidates = [connection, pairingConnection].compactMap(\.self)
@@ -223,35 +219,35 @@ extension SendspinClient {
     /// or ``SendspinClientError/controllerCommandUnsupported(_:)`` when it is not listed.
     ///
     /// - Throws: ``SendspinClientError/notConnected`` if not connected.
-    @MainActor public func play() async throws {
+    public func play() async throws {
         try await sendCommand(.play)
     }
 
     /// Pause playback.
     ///
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func pause() async throws {
+    public func pause() async throws {
         try await sendCommand(.pause)
     }
 
     /// Stop playback.
     ///
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func stopPlayback() async throws {
+    public func stopPlayback() async throws {
         try await sendCommand(.stop)
     }
 
     /// Skip to the next track.
     ///
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func next() async throws {
+    public func next() async throws {
         try await sendCommand(.next)
     }
 
     /// Skip to the previous track.
     ///
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func previous() async throws {
+    public func previous() async throws {
         try await sendCommand(.previous)
     }
 
@@ -263,7 +259,7 @@ extension SendspinClient {
     /// command is sent so SwiftUI bindings feel immediate; if the send fails, the
     /// previous controller state is restored and the error is rethrown.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func setGroupVolume(_ volume: Int) async throws {
+    public func setGroupVolume(_ volume: Int) async throws {
         let clamped = max(0, min(100, volume))
         let previous = currentControllerState
         if let previous {
@@ -291,7 +287,7 @@ extension SendspinClient {
     /// ``currentControllerState`` is updated optimistically before the command is sent;
     /// if the send fails, the previous controller state is restored and the error is rethrown.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func setGroupMute(_ muted: Bool) async throws {
+    public func setGroupMute(_ muted: Bool) async throws {
         let previous = currentControllerState
         if let previous {
             updateControllerState(ControllerState(
@@ -317,7 +313,7 @@ extension SendspinClient {
     ///   to zero; if the server reported ``ControllerState/seekMaxMs``, values above it are clamped
     ///   before sending. Servers still validate the command and may ignore unsupported targets per spec.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func seek(to positionMs: Int) async throws {
+    public func seek(to positionMs: Int) async throws {
         let clamped = min(max(positionMs, 0), currentControllerState?.seekMaxMs ?? Int.max)
         try await sendCommand(.seek, positionMs: clamped)
     }
@@ -328,7 +324,7 @@ extension SendspinClient {
     ///   negative values seek backward. The server clamps/applies the resulting position on a
     ///   best-effort basis per spec.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func seekRelative(by offsetMs: Int) async throws {
+    public func seekRelative(by offsetMs: Int) async throws {
         try await sendCommand(.seekRelative, offsetMs: offsetMs)
     }
 
@@ -337,7 +333,7 @@ extension SendspinClient {
     /// Maps directly to the individual repeat commands on the wire.
     /// Useful when binding a `Picker<RepeatMode>` in SwiftUI.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func setRepeatMode(_ mode: RepeatMode) async throws {
+    public func setRepeatMode(_ mode: RepeatMode) async throws {
         switch mode {
         case .off: try await sendCommand(.repeatOff)
         case .one: try await sendCommand(.repeatOne)
@@ -349,43 +345,43 @@ extension SendspinClient {
     ///
     /// Useful when binding a toggle in SwiftUI.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func setShuffle(_ enabled: Bool) async throws {
+    public func setShuffle(_ enabled: Bool) async throws {
         try await sendCommand(enabled ? .shuffle : .unshuffle)
     }
 
     /// Repeat off.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func repeatOff() async throws {
+    public func repeatOff() async throws {
         try await sendCommand(.repeatOff)
     }
 
     /// Repeat the current track.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func repeatOne() async throws {
+    public func repeatOne() async throws {
         try await sendCommand(.repeatOne)
     }
 
     /// Repeat all tracks in the queue.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func repeatAll() async throws {
+    public func repeatAll() async throws {
         try await sendCommand(.repeatAll)
     }
 
     /// Enable shuffle mode.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func shuffle() async throws {
+    public func shuffle() async throws {
         try await sendCommand(.shuffle)
     }
 
     /// Disable shuffle mode.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func unshuffle() async throws {
+    public func unshuffle() async throws {
         try await sendCommand(.unshuffle)
     }
 
     /// Switch to the next group.
     /// Requires the controller role. See ``play()`` for server support notes.
-    @MainActor public func switchGroup() async throws {
+    public func switchGroup() async throws {
         try await sendCommand(.switch)
     }
 }

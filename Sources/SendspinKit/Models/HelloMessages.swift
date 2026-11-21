@@ -61,19 +61,19 @@ public struct DeviceInfo: Codable, Equatable, Sendable {
 
     public static var current: DeviceInfo {
         #if os(iOS) || os(tvOS)
-            return DeviceInfo(
+            DeviceInfo(
                 productName: UIDevice.current.model,
                 manufacturer: "Apple",
                 softwareVersion: UIDevice.current.systemVersion
             )
         #elseif os(macOS)
-            return DeviceInfo(
+            DeviceInfo(
                 productName: "Mac",
                 manufacturer: "Apple",
                 softwareVersion: ProcessInfo.processInfo.operatingSystemVersionString
             )
         #else
-            return DeviceInfo(productName: nil, manufacturer: "Apple", softwareVersion: nil)
+            DeviceInfo(productName: nil, manufacturer: "Apple", softwareVersion: nil)
         #endif
     }
 }

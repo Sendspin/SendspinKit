@@ -20,12 +20,12 @@ enum OutputDeviceLatency {
     /// HAL buffer size, which is a property of the route rather than a constant.
     static func currentMicroseconds() -> Int64 {
         #if os(macOS)
-            return macOSOutputLatencyMicroseconds()
+            macOSOutputLatencyMicroseconds()
         #elseif canImport(AVFAudio)
             // `outputLatency` is seconds, and covers the same span the HAL sum does.
-            return Int64(AVAudioSession.sharedInstance().outputLatency * 1_000_000)
+            Int64(AVAudioSession.sharedInstance().outputLatency * 1_000_000)
         #else
-            return 0
+            0
         #endif
     }
 

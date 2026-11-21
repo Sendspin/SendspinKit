@@ -123,8 +123,8 @@ struct NoiseChannel: ~Copyable {
         let isLast = flags & NoiseFragmentFlags.last != 0
 
         if isFirst {
-            guard reassembly == nil else { throw NoiseError.fragmentationViolation }
-            guard let origType = body.dropFirst().first,
+            guard reassembly == nil,
+                  let origType = body.dropFirst().first,
                   origType != NoiseFrameType.fragment
             else { throw NoiseError.fragmentationViolation }
 

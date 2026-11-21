@@ -1,7 +1,7 @@
 import Foundation
 
+@MainActor
 extension SendspinClient {
-    @MainActor
     func applyPairingConnectionEvent(_ event: ConnectionEvent) {
         guard pairingConnection != nil else { return }
         switch event {
@@ -49,7 +49,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     func observePairingActivations(
         from gate: ConnectionActivationGate,
         connection side: SendspinConnection
@@ -73,7 +72,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     private func resolvePairingActivation(
         _ proposal: ConnectionActivationProposal,
         side: SendspinConnection,
@@ -109,7 +107,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     private func promotePairingConnection(
         _ side: SendspinConnection,
         primary: SendspinConnection,
@@ -165,7 +162,6 @@ extension SendspinClient {
         return true
     }
 
-    @MainActor
     func detachPairingConnection() -> SendspinConnection? {
         pairingConnectionDrainTask?.cancel()
         pairingConnectionDrainTask = nil
@@ -181,7 +177,6 @@ extension SendspinClient {
         return side
     }
 
-    @MainActor
     func dropPairingConnection(_ side: SendspinConnection) {
         guard pairingConnection === side else { return }
         if let pairingSideWindowID, pairingWindow?.attemptID == pairingSideWindowID {

@@ -193,11 +193,7 @@ extension SendspinClient {
         timeoutWait: (@Sendable () async throws -> Void)? = nil
     ) async {
         defer { admissionGate.release() }
-        guard advertiser === startedAdvertiser, advertisingAccepting else {
-            await transport.disconnect()
-            return
-        }
-        guard advertisingPendingIDs.count < clientAdvertiserPendingLimit else {
+        guard advertiser === startedAdvertiser, advertisingAccepting, advertisingPendingIDs.count < clientAdvertiserPendingLimit else {
             await transport.disconnect()
             return
         }
@@ -254,12 +250,8 @@ extension SendspinClient {
                     guard !Task.isCancelled,
                           let self,
                           self.advertiser === startedAdvertiser,
-                          self.advertisingAccepting
-                    else {
-                        await transport.disconnect()
-                        continue
-                    }
-                    guard admissionGate.tryAcquire() else {
+                          self.advertisingAccepting,
+                          admissionGate.tryAcquire() else {
                         await transport.disconnect()
                         continue
                     }

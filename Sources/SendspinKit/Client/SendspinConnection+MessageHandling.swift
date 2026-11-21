@@ -540,8 +540,8 @@ extension SendspinConnection {
             await abortPairingAttempt(reason: .methodNotSupported, attemptID: attemptID)
             return
         }
-        guard let authorizedAttemptID = pairingAttemptID else { return }
-        guard await dynamicPairingCodeIsOffered(format: selectedFormat), pairingAttemptID == authorizedAttemptID else { return }
+        guard let authorizedAttemptID = pairingAttemptID, await dynamicPairingCodeIsOffered(format: selectedFormat),
+              pairingAttemptID == authorizedAttemptID else { return }
         #if DEBUG
             let nonceB = nonceBOverride ?? Psk.generate().bytes
         #else
@@ -1109,8 +1109,7 @@ extension SendspinConnection {
         guard let attemptID, pairingAttemptID == attemptID else { return }
         // A stale wake (its handle was cancelled and replaced by a newer attempt
         // or teardown) must not detach the newer handle or abort the fresh attempt.
-        guard !Task.isCancelled else { return }
-        guard pendingPairingPsk != nil || dynamicPairingAttempt != nil || staticPairingAttempt != nil else { return }
+        guard !Task.isCancelled, pendingPairingPsk != nil || dynamicPairingAttempt != nil || staticPairingAttempt != nil else { return }
         // Detach this task's handle before clear: clearPairingAttempt cancels the
         // owned task, which would self-cancel the abort send below.
         pairingAttemptTask = nil
@@ -1512,10 +1511,9 @@ extension SendspinConnection {
         }
         let isFormatChange = previous.map { $0.format != format || $0.codecHeader != codecHeader } ?? false
         announcedPlayerStream = (format: format, codecHeader: codecHeader)
-        if outputSampleRatePolicy != .requireCurrentOutput, previous == nil || isFormatChange || pendingOutputFormatRequest != nil {
-            if case let .accepted(policy) = await handleOutputFormatStreamStart(format) {
-                transitionPolicy = policy
-            }
+        if outputSampleRatePolicy != .requireCurrentOutput, previous == nil || isFormatChange || pendingOutputFormatRequest != nil,
+           case let .accepted(policy) = await handleOutputFormatStreamStart(format) {
+            transitionPolicy = policy
         }
 
         let failed = if case .failed = playerStartState {
@@ -1764,8 +1762,7 @@ extension SendspinConnection {
     }
 
     private func channelIsEnabled(_ channel: Int) -> Bool {
-        guard artworkStateSent else { return false }
-        guard artworkStreamChannels.indices.contains(channel) else { return false }
+        guard artworkStateSent, artworkStreamChannels.indices.contains(channel) else { return false }
         return artworkStreamChannels[channel].source != .none
     }
 
@@ -1804,8 +1801,8 @@ extension SendspinConnection {
     }
 
     private func applyPendingArtwork(channel: Int, deliveryValidity: SessionValidityToken) {
-        guard deliveryValidity === artworkDeliveryValidity else { return }
-        guard let pending = artworkPending[channel], pending.localDisplayTime <= scheduleNow() else { return }
+        guard deliveryValidity === artworkDeliveryValidity, let pending = artworkPending[channel],
+              pending.localDisplayTime <= scheduleNow() else { return }
         artworkPending[channel] = nil
         artworkScheduleTasks[channel] = nil
         if let dataDelivery {

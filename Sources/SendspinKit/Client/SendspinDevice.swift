@@ -423,8 +423,7 @@ public final class SendspinDevice: @unchecked Sendable {
         try await transactionMutex.withLock {
             guard !stateLock.withLock({ invalidated || resetting }) else { throw SendspinDeviceError.deviceReset }
             var next = stateLock.withLock { state }
-            guard let index = next.records.firstIndex(where: { $0.pskId == pskId }) else { return }
-            guard !next.records[index].used else { return }
+            guard let index = next.records.firstIndex(where: { $0.pskId == pskId }), !next.records[index].used else { return }
             next.records[index].used = true
             try await commit(next)
         }

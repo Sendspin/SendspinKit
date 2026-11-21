@@ -924,8 +924,8 @@ public final class SendspinClient {
                 }
                 for await event in newConnection.events {
                     newConnection.controlSink.decrementDepth()
-                    guard let self else { return }
-                    guard !isTerminated,
+                    guard let self,
+                          !isTerminated,
                           pairingConnection === newConnection || connection === newConnection else { return }
                     if pairingConnection === newConnection || pairingPromotionInProgress {
                         if pairingPromotionInProgress {

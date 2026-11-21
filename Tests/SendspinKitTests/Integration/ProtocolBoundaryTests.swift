@@ -283,8 +283,7 @@ private func clientStateSnapshots(_ server: MockNoiseServer) async -> [ClientSta
 }
 
 private func protocolBoundaryOutboundKind(in message: Data) -> ProtocolBoundaryOutboundKind? {
-    guard message.first == NoiseFrameType.json else { return nil }
-    guard let decoded = try? JSONDecoder().decode(
+    guard message.first == NoiseFrameType.json, let decoded = try? JSONDecoder().decode(
         ProtocolBoundaryOutboundMessage.self,
         from: Data(message.dropFirst())
     ) else { return nil }

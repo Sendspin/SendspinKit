@@ -282,10 +282,10 @@ actor MockNoiseServer {
         pendingRehandshake = nil
         rehandshakeTarget = nil
         guard let reply = try? JSONDecoder().decode(
-            NoiseHandshakeMessage.self, from: Data(message.dropFirst())
-        ), let noiseBytes = Base64URL.decode(reply.payload.data),
-        let inner = try? handshake.readMessage2(noiseBytes, psk: target),
-        inner == noiseMessage2Payload
+                  NoiseHandshakeMessage.self, from: Data(message.dropFirst())
+              ), let noiseBytes = Base64URL.decode(reply.payload.data),
+              let inner = try? handshake.readMessage2(noiseBytes, psk: target),
+              inner == noiseMessage2Payload
         else { return }
         if mintStaleFrameBeforeSwap {
             var probe = Data([NoiseFrameType.json])

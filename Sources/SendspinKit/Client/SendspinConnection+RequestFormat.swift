@@ -321,10 +321,7 @@ extension SendspinConnection {
     }
 
     private func matchingEffectiveFormat(codec: AudioCodec?, channels: Int?, sampleRate: Int?, bitDepth: Int?) throws -> AudioFormatSpec {
-        guard codec != nil || channels != nil || sampleRate != nil || bitDepth != nil else {
-            throw OutputFormatError.noMatchingFormat
-        }
-        guard let format = effectivePlayerFormats?.first(where: { format in
+        guard codec != nil || channels != nil || sampleRate != nil || bitDepth != nil, let format = effectivePlayerFormats?.first(where: { format in
             (codec == nil || codec == format.codec)
                 && (channels == nil || channels == format.channels)
                 && (sampleRate == nil || sampleRate == format.sampleRate)

@@ -201,8 +201,7 @@ public actor ServerDiscovery {
         // Prevents connections stuck in .waiting from accumulating indefinitely.
         let timeoutTask = Task { [weak self] in
             try? await Task.sleep(for: Self.resolveTimeout)
-            guard !Task.isCancelled else { return }
-            guard await self?.isPendingResolve(connection) == true else { return }
+            guard !Task.isCancelled, await self?.isPendingResolve(connection) == true else { return }
             Log.discovery.warning("Resolve timed out for \(name)")
             connection.cancel()
         }
