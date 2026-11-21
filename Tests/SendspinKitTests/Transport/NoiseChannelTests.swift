@@ -51,14 +51,42 @@ private func makeChannelPair(
 /// Deliver every frame of an encrypted message; exactly the last one must complete.
 private func deliver(_ frames: [Data], to receiver: inout NoiseChannel) throws -> Data {
     for frame in frames.dropLast() {
-        #expect(try receiver.decryptFrame(frame) == nil)
+        #expect(try receiver.decryptFrame(frame, receivedAt: .now)?.payload == nil)
     }
-    let message = try receiver.decryptFrame(frames.last!)
+    let message = try receiver.decryptFrame(frames.last!, receivedAt: .now)?.payload
     return try #require(message)
 }
 
 @Suite("Noise channel framing", .timeLimit(.minutes(1)))
 struct NoiseChannelTests {
+    @Test("Reassembly keeps final-fragment delivery metadata, not processing time")
+    func reassemblyUsesFinalFragmentStamp() throws {
+        var pair = try makeChannelPair()
+        var payload = Data([NoiseFrameType.json])
+        payload.append(Data(repeating: 0x41, count: NoiseChannel.maxSinglePayload + 1))
+        let frames = try pair.server.encryptMessage(payload)
+        #expect(frames.count == 2)
+        let first = PresentationInstant.now.adding(.seconds(-2))
+        let final = first.adding(.milliseconds(100))
+        #expect(try pair.client.decryptFrame(frames[0], receivedAt: first) == nil)
+        let result = try pair.client.decryptFrame(frames[1], receivedAt: final)
+        let completed = try #require(result)
+        #expect(completed.payload == payload)
+        #expect(completed.receivedAt == final)
+    }
+
+    @Test("Unfragmented decryption preserves the supplied delivery stamp")
+    func receiveStampSurvivesDelayedDecrypt() throws {
+        var pair = try makeChannelPair()
+        let payload = Data([NoiseFrameType.json, 0x41])
+        let delivered = PresentationInstant.now.adding(.seconds(-1))
+        let frames = try pair.server.encryptMessage(payload)
+        let result = try pair.client.decryptFrame(frames[0], receivedAt: delivered)
+        let completed = try #require(result)
+        #expect(completed.payload == payload)
+        #expect(completed.receivedAt == delivered)
+    }
+
     @Test("Small message travels as a single frame and round-trips")
     func smallMessageSingleFrame() throws {
         var pair = try makeChannelPair()
@@ -113,13 +141,13 @@ struct NoiseChannelTests {
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, NoiseFrameType.json, 0x01])
         )
-        #expect(try client.decryptFrame(opening) == nil)
+        #expect(try client.decryptFrame(opening, receivedAt: .now)?.payload == nil)
         let duplicateOpening = try rogueServer.send.encrypt(
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, NoiseFrameType.json, 0x02])
         )
         #expect(throws: NoiseError.fragmentationViolation) {
-            _ = try client.decryptFrame(duplicateOpening)
+            _ = try client.decryptFrame(duplicateOpening, receivedAt: .now)?.payload
         }
     }
 
@@ -129,7 +157,7 @@ struct NoiseChannelTests {
         var client = NoiseChannel(transport: clientTransport)
         let payload = Data([id, 7, 0xA5])
         let frame = try rogueServer.send.encrypt(associatedData: Data(), plaintext: payload)
-        #expect(try client.decryptFrame(frame) == payload)
+        #expect(try client.decryptFrame(frame, receivedAt: .now)?.payload == payload)
     }
 
     @Test("Fragmented reserved core IDs reassemble and follow the unknown-ID path", arguments: BinaryMessageType.reservedCoreIDs)
@@ -141,8 +169,8 @@ struct NoiseChannelTests {
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, id, 0xA5])
         )
         let ending = try server.send.encrypt(associatedData: Data(), plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.last, 0x5A]))
-        #expect(try client.decryptFrame(opening) == nil)
-        let reassembled = try client.decryptFrame(ending)
+        #expect(try client.decryptFrame(opening, receivedAt: .now)?.payload == nil)
+        let reassembled = try client.decryptFrame(ending, receivedAt: .now)?.payload
         let message = try #require(reassembled)
         #expect(message == Data([id, 0xA5, 0x5A]))
         #expect(BinaryMessage(data: message) == nil)
@@ -183,7 +211,7 @@ struct NoiseChannelTests {
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.last, 0x00])
         )
         #expect(throws: NoiseError.fragmentationViolation) {
-            _ = try client.decryptFrame(rogue)
+            _ = try client.decryptFrame(rogue, receivedAt: .now)?.payload
         }
     }
 
@@ -195,13 +223,13 @@ struct NoiseChannelTests {
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, NoiseFrameType.json, 0x01])
         )
-        #expect(try client.decryptFrame(opening) == nil)
+        #expect(try client.decryptFrame(opening, receivedAt: .now)?.payload == nil)
         let interloper = try rogueServer.send.encrypt(
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.json, 0x02])
         )
         #expect(throws: NoiseError.fragmentationViolation) {
-            _ = try client.decryptFrame(interloper)
+            _ = try client.decryptFrame(interloper, receivedAt: .now)?.payload
         }
     }
 
@@ -223,7 +251,7 @@ struct NoiseChannelTests {
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, NoiseFrameType.fragment, 0x00])
         )
         #expect(throws: NoiseError.fragmentationViolation) {
-            _ = try client.decryptFrame(rogue)
+            _ = try client.decryptFrame(rogue, receivedAt: .now)?.payload
         }
     }
 
@@ -236,7 +264,7 @@ struct NoiseChannelTests {
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first | 0x04, NoiseFrameType.json])
         )
         #expect(throws: NoiseError.fragmentationViolation) {
-            _ = try client.decryptFrame(rogue)
+            _ = try client.decryptFrame(rogue, receivedAt: .now)?.payload
         }
     }
 
@@ -248,7 +276,7 @@ struct NoiseChannelTests {
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first | NoiseFragmentFlags.last, NoiseFrameType.json, 0x42])
         )
-        #expect(try client.decryptFrame(rogue) == Data([NoiseFrameType.json, 0x42]))
+        #expect(try client.decryptFrame(rogue, receivedAt: .now)?.payload == Data([NoiseFrameType.json, 0x42]))
     }
 
     @Test("Reassembly past the cap is rejected instead of buffering unbounded data")
@@ -259,7 +287,7 @@ struct NoiseChannelTests {
             associatedData: Data(),
             plaintext: Data([NoiseFrameType.fragment, NoiseFragmentFlags.first, NoiseFrameType.json])
         )
-        #expect(try client.decryptFrame(opening) == nil)
+        #expect(try client.decryptFrame(opening, receivedAt: .now)?.payload == nil)
         // Continuation chunks large enough to cross the cap in a bounded loop.
         var continuation = Data([NoiseFrameType.fragment, NoiseFragmentFlags.none])
         continuation.append(Data(repeating: 0xEE, count: NoiseChannel.maxSinglePayload))
@@ -268,7 +296,7 @@ struct NoiseChannelTests {
         while delivered <= NoiseChannel.maxReassembledSize {
             let frame = try rogueServer.send.encrypt(associatedData: Data(), plaintext: continuation)
             do {
-                _ = try client.decryptFrame(frame)
+                _ = try client.decryptFrame(frame, receivedAt: .now)?.payload
                 delivered += NoiseChannel.maxSinglePayload
             } catch let error as NoiseError {
                 #expect(error == .reassemblyLimitExceeded)
@@ -315,7 +343,7 @@ struct NoiseChannelTests {
         try pair.client.rekey(to: clientHandshake.makeTransport())
         try pair.server.rekey(to: serverHandshake.makeTransport())
         #expect(throws: NoiseError.decryptFailed) {
-            _ = try pair.client.decryptFrame(staleFrame)
+            _ = try pair.client.decryptFrame(staleFrame, receivedAt: .now)?.payload
         }
         #expect(pair.client.handshakeHash != firstHash)
 

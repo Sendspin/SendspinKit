@@ -218,10 +218,11 @@ enum HandshakeDriver {
     ) async throws -> Data {
         while true {
             let frame = try await nextFrame(from: transport, timeout: timeout)
-            guard case let .binary(ciphertext) = frame else {
+            guard case let .binary(ciphertext, receivedAt) = frame else {
                 throw HandshakeDriverError.protocolError
             }
-            guard let plaintext = try channel.decryptFrame(ciphertext) else { continue }
+            guard let message = try channel.decryptFrame(ciphertext, receivedAt: receivedAt) else { continue }
+            let plaintext = message.payload
             guard plaintext.first == NoiseFrameType.json else {
                 throw HandshakeDriverError.protocolError
             }

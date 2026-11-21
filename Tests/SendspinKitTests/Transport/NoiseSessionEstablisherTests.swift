@@ -141,11 +141,11 @@ struct NoiseSessionEstablisherTests {
         var serverMessage = Data([NoiseFrameType.json])
         serverMessage.append(Data("{\"type\":\"server/hello\"}".utf8))
         try await server.sendEncrypted(serverMessage)
-        guard case let .binary(frame) = await transport.nextFrame() else {
+        guard case let .binary(frame, receivedAt) = await transport.nextFrame() else {
             Issue.record("expected a binary frame")
             return
         }
-        #expect(try outcome.channel.decryptFrame(frame) == serverMessage)
+        #expect(try outcome.channel.decryptFrame(frame, receivedAt: receivedAt)?.payload == serverMessage)
 
         // Client → server, including a fragmented message.
         var clientMessage = Data([NoiseFrameType.json])

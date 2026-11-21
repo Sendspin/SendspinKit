@@ -277,7 +277,7 @@ enum NoiseSessionEstablisher {
             }
 
             switch frame {
-            case let .text(text):
+            case let .text(text, _):
                 return Data(text.utf8)
             case .binary:
                 throw HandshakeError.malformed

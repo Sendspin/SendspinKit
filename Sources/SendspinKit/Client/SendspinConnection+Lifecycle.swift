@@ -4,7 +4,7 @@ import os
 extension SendspinConnection {
     // MARK: - Message loop
 
-    /// Ordered message loop: pull frames, stamp arrival, classify, route.
+    /// Ordered message loop: pull stamped frames, decrypt, classify, route.
     ///
     /// Exits when the transport returns nil (close), triggering supervisor teardown.
     func messageLoop() async {
@@ -36,14 +36,15 @@ extension SendspinConnection {
         }
 
         while let frame = await transport.nextFrame() {
-            let clientReceived = MonotonicClock.nowMicroseconds()
-            guard case let .binary(ciphertext) = frame else {
+            guard case let .binary(ciphertext, receivedAt) = frame else {
                 disconnectReason = .incompatibleServer
                 await transport.disconnect()
                 return
             }
             do {
-                guard let plaintext = try channel.decryptFrame(ciphertext) else { continue }
+                guard let message = try channel.decryptFrame(ciphertext, receivedAt: receivedAt) else { continue }
+                let plaintext = message.payload
+                let clientReceived = message.receivedAt.rawMicroseconds - MonotonicClock.epochAnchorMicroseconds
                 guard let type = plaintext.first else { throw NoiseError.malformedMessage }
                 // Ordered decryption/routing and rekey's receive-transport swap make every post-swap frame new-key.
                 // Only server/activate is allowed before activation; old-key frames fail AEAD before this guard.
@@ -54,7 +55,7 @@ extension SendspinConnection {
                     await transport.disconnect()
                     return
                 }
-                let applicationArrival = MonotonicClock.absoluteMicroseconds()
+                let applicationArrival = message.receivedAt.rawMicroseconds
                 if type == NoiseFrameType.json {
                     await route(text: String(bytes: plaintext.dropFirst(), encoding: .utf8) ?? "", clientReceived: clientReceived)
                 } else if type == BinaryMessageType.audioChunk.rawValue {

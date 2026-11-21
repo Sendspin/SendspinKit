@@ -128,12 +128,15 @@ struct MinBufferDerivationTests {
         oversized.append(Data(bytes: &timestamp, count: MemoryLayout<Int64>.size))
         oversized.append(Data(bytes: &sendAhead, count: MemoryLayout<UInt32>.size))
         oversized.append(Data(repeating: 0x7F, count: NoiseChannel.maxSinglePayload))
-        try await fixture.server.sendEncrypted(oversized)
+        let expectedTransmit: Int64 = 900_000
+        let finalArrival = PresentationInstant(rawMicroseconds: expectedTransmit + 12_345)
+        try await fixture.server.sendEncrypted(oversized, receivedAt: [finalArrival.adding(.milliseconds(-1)), finalArrival])
         let connection = fixture.connection
         #expect(
             await waitUntil(timeout: .seconds(2)) { await connection.arrivalDelaySamples.count == 1 },
             "arrival delay is measured once after fragmented reassembly"
         )
+        #expect(await connection.arrivalDelaySamples == [12_345])
         await fixture.connection.shutdown()
     }
 

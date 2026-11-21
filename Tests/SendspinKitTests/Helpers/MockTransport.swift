@@ -76,7 +76,7 @@ actor MockTransport: ClientDialingTransport {
         }
         await suspendOutboundFrameIfArmed()
         sentTextMessages.append(Data(text.utf8))
-        outbox.yield(.text(text))
+        outbox.yield(.text(text, receivedAt: .now))
     }
 
     func sendBinary(_ data: Data) async throws {
@@ -91,7 +91,7 @@ actor MockTransport: ClientDialingTransport {
         }
         await suspendOutboundFrameIfArmed()
         sentBinaryMessages.append(data)
-        outbox.yield(.binary(data))
+        outbox.yield(.binary(data, receivedAt: .now))
     }
 
     private func suspendOutboundFrameIfArmed() async {
@@ -134,13 +134,17 @@ actor MockTransport: ClientDialingTransport {
         if let sender = encryptedTextSender {
             try? await sender(json)
         } else {
-            inbox.yield(.text(json))
+            inbox.yield(.text(json, receivedAt: .now))
         }
     }
 
     /// Inject raw binary data as if the server sent it.
     func injectBinary(_ data: Data) {
-        inbox.yield(.binary(data))
+        injectBinary(data, receivedAt: .now)
+    }
+
+    func injectBinary(_ data: Data, receivedAt: PresentationInstant) {
+        inbox.yield(.binary(data, receivedAt: receivedAt))
     }
 
     func installEncryptedBinarySender(_ sender: @escaping @Sendable (Data) async throws -> Void) {
