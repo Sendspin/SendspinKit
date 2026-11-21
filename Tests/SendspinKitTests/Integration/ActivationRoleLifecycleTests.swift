@@ -95,6 +95,33 @@ struct ActivationRoleLifecycleTests {
         await fixture.connection.shutdown()
     }
 
+    @Test
+    func combinedPairingActivationPreservesPlaybackStateAndFrameValidity() async throws {
+        let runtime = PairingConfigurationRuntime(configuration: PairingManagementConfiguration(
+            pairingPsk: Psk.generate(), pairingPskEnabled: true, unpairedAccessEnabled: true
+        ))
+        let fixture = try await makeEstablishedConnection(
+            activities: [.playback], activeRoles: allRoles, pskCategory: .pairing, pairingConfigurationRuntime: runtime,
+            roles: allRoles,
+            initialArtworkState: ArtworkStateObject(channels: [ArtworkStateChannel(source: .album, format: .jpeg, width: 64, height: 64)]),
+            initialVisualizerState: VisualizerStateObject(types: [.loudness], rateMax: 30), startConnection: false
+        )
+        await fixture.connection.seedActivationState()
+        let validity = await fixture.connection.visualizerFrameValidity
+        let activation = ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback, .pairing], activeRoles: nil, pairing: PairingDirective(method: PairMethod.pairingPsk)
+        ))
+        try await fixture.server.injectText(#require(String(data: JSONEncoder().encode(activation), encoding: .utf8)))
+        await fixture.connection.start()
+        let connection = fixture.connection
+        #expect(await waitUntil { await connection.activities.contains(.pairing) })
+        let state = await connection.activationState()
+        #expect(state.player && state.visualizer && state.artwork && state.metadata && state.transfer)
+        #expect(validity.isValid)
+        #expect(await connection.audioEngine.appliedCommandKinds().contains(.streamClear) == false)
+        await connection.shutdown()
+    }
+
     @MainActor @Test
     func metadataRemovalClearsFacadeAndEmitsEvent() async throws {
         let client = try makeTestClient(roles: [.metadataV1])

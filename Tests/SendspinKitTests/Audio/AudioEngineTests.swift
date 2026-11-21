@@ -370,6 +370,110 @@ actor SpyAudioOutput: AudioOutput {
 
 @Suite("AudioEngine isolation")
 struct AudioEngineTests {
+    @Test
+    func playbackLossClearsStartupPCM() async throws {
+        let time = VirtualStartupClock()
+        let clock = StubClock(anchorToNow: true, absoluteAnchorMicroseconds: time.anchor)
+        let output = SpyAudioOutput()
+        let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 30, now: time.now)
+        let engine = AudioEngine(
+            output: output,
+            scheduler: scheduler,
+            clock: clock,
+            enableStartupBuffering: true,
+            startupNow: time.now,
+            startupSleep: time.sleep
+        )
+        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+        let retired = Data(repeating: 1, count: 192)
+        let fresh = Data(repeating: 2, count: 192)
+        await engine.start()
+        engine.enqueueStreamStart(format: format, codecHeader: nil)
+        await output.setDecodeOutput(retired, pcm: retired)
+        engine.enqueueAudioChunk(data: retired, timestamp: 1_000_000)
+        #expect(await waitUntil { await output.decodedInputs.contains(retired) })
+        #expect(await output.playedPCMData.isEmpty)
+        await engine.setPlaybackActivityEnabled(false)
+        await engine.setPlaybackActivityEnabled(true)
+        await output.setDecodeOutput(fresh, pcm: fresh)
+        engine.enqueueAudioChunk(data: fresh, timestamp: 2_000_000)
+        await time.releaseSleeps()
+        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.playedPCMData.contains(fresh) })
+        #expect(await output.playedPCMData == [fresh])
+        await engine.shutdown()
+    }
+
+    @Test
+    func disabledPlaybackRejectsBackendSubmission() async throws {
+        let clock = StubClock(anchorToNow: true, absoluteAnchorMicroseconds: 0)
+        let output = SpyAudioOutput()
+        let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 30, now: { 0 })
+        let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
+        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+        let held = Data([0xB3, 0x33])
+        let fresh = Data([0xB4, 0x44])
+        await engine.start()
+        engine.enqueueStreamStart(format: format, codecHeader: nil, startGeneration: 1)
+        #expect(await waitUntil { await output.recordedCalls.contains("start(pcm)") })
+        await engine.setPlaybackActivityEnabled(false)
+        await output.setDecodeOutput(held, pcm: held)
+        engine.commands.enqueue(.chunk(held, ts: 0))
+        #expect(await waitUntil { await scheduler.stats.received == 1 })
+        await scheduler.checkQueue()
+        #expect(await scheduler.stats.played == 1)
+        try await Task.sleep(for: .milliseconds(30))
+        #expect(await output.playedPCMData.isEmpty)
+        await engine.setPlaybackActivityEnabled(true)
+        await output.setDecodeOutput(fresh, pcm: fresh)
+        engine.commands.enqueue(.chunk(fresh, ts: 0))
+        #expect(await waitUntil { await output.playedPCMData.contains(fresh) })
+        #expect(await output.playedPCMData == [fresh])
+        await engine.shutdown()
+    }
+
+    @Test
+    func playbackLossRetiresSuspendedFormatOutput() async throws {
+        let clock = StubClock(anchorToNow: true)
+        let output = SpyAudioOutput()
+        let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 30)
+        let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
+        let initial = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+        let changed = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
+        let retired = Data([0xB1, 0x11])
+        let fresh = Data([0xB2, 0x22])
+        let reports = Task { () -> [EngineReport] in
+            var values: [EngineReport] = []
+            for await report in engine.reports {
+                values.append(report)
+            }
+            return values
+        }
+        await engine.start()
+        engine.enqueueStreamStart(format: initial, codecHeader: nil, startGeneration: 1)
+        await output.blockNextSwitch()
+        engine.commands.enqueue(.withStartGeneration(2, .formatChange(changed, codecHeader: nil)))
+        await output.setDecodeOutput(retired, pcm: retired)
+        engine.commands.enqueue(.chunk(retired, ts: 0))
+        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("switchHardwareFormat(pcm)") })
+        await engine.setPlaybackActivityEnabled(false)
+        #expect(await output.recordedCalls.contains("clearBuffer()"))
+        await output.releaseBlockedSwitch()
+        await engine.setPlaybackActivityEnabled(true)
+        engine.enqueueStreamStart(format: initial, codecHeader: nil, startGeneration: 3)
+        await output.setDecodeOutput(fresh, pcm: fresh)
+        engine.commands.enqueue(.chunk(fresh, ts: 0))
+        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.playedPCMData.contains(fresh) })
+        await engine.shutdown()
+        #expect(await output.playedPCMData == [fresh])
+        let outcomes = await reports.value
+        #expect(!outcomes.contains { report in
+            switch report {
+            case let .formatApplied(_, startGeneration), let .started(_, startGeneration): startGeneration == 2
+            default: false
+            }
+        })
+    }
+
     /// AudioEngine processes commands in isolation and reports when rendering starts.
     @Test("streamStart and chunks yield EngineReport.started")
     func basicStreamStartAndChunks() async throws {
