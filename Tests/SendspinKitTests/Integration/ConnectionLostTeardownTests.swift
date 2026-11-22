@@ -63,10 +63,10 @@ struct ConnectionLostTeardownTests {
         let mock = try await connectClient(client)
 
         try await mock.injectText(metadataJSON(title: "Now Playing"))
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen"))
+        try await mock.injectText(groupUpdateJSON(groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", groupName: "Kitchen"))
         _ = await waitUntil {
             await MainActor.run {
-                client.currentMetadata?.title == "Now Playing" && client.currentGroup?.groupId == "g1"
+                client.currentMetadata?.title == "Now Playing" && client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             }
         }
 
@@ -76,7 +76,7 @@ struct ConnectionLostTeardownTests {
         // A transient drop must not blank the UI: last-known state stays observable
         // until the next connection replaces it.
         #expect(client.currentMetadata?.title == "Now Playing", "Metadata must survive a transient drop")
-        #expect(client.currentGroup?.groupId == "g1", "Group must survive a transient drop")
+        #expect(client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Group must survive a transient drop")
     }
 
     // MARK: Generation guard

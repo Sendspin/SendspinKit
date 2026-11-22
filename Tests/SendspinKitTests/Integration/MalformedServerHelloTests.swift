@@ -31,9 +31,7 @@ struct MalformedServerHelloTests {
         garbage.append(contentsOf: Data("{".utf8))
         try await mock.sendEncrypted(garbage)
 
-        // Unknown or malformed application messages are logged and ignored; the
-        // established session remains usable because only activation decode failures
-        // terminate the transport.
-        #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
+        // ID0 envelope validation applies even after activation and before dispatch.
+        #expect(await waitUntil { await MainActor.run { client.connectionState == .disconnected } })
     }
 }

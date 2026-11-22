@@ -1,0 +1,119 @@
+import Foundation
+
+/// Fixed wire bounds are checked only after irrelevant role objects are removed.
+enum WireValidation {
+    static let nameBytes = 64
+    static let metadataBytes = 255
+    static let artworkURLBytes = 2_048
+    static let pendingMessageBytes = 200
+    static let groupIDBytes = 43
+    static let helloBytes = 16_384
+    static let helloDepth = 10
+    static let audioHeaderBytes = 13
+    static let visualizerHeaderBytes = 9
+
+    enum Failure: Error {
+        case invalidField
+    }
+
+    static func validate(_ data: Data, messageType: String, commands: Set<PlayerCommand> = []) throws {
+        guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = envelope["payload"] as? [String: Any] else { throw Failure.invalidField }
+        switch messageType {
+        case ServerHelloMessage.typeString:
+            try text(payload, "name", maximum: nameBytes)
+        case GroupUpdateMessage.typeString:
+            try text(payload, "group_name", maximum: nameBytes)
+            if let id = payload["group_id"] as? String {
+                let bytes = Array(id.utf8)
+                guard bytes.count == groupIDBytes, bytes.allSatisfy({
+                    (65 ... 90).contains($0) || (97 ... 122).contains($0)
+                        || (48 ... 57).contains($0) || $0 == 45 || $0 == 95
+                }) else { throw Failure.invalidField }
+            }
+        case ServerStateMessage.typeString:
+            if let metadata = payload["metadata"] as? [String: Any] {
+                for key in ["title", "artist", "album_artist", "album"] {
+                    try text(metadata, key, maximum: metadataBytes)
+                }
+                try text(metadata, "artwork_url", maximum: artworkURLBytes)
+                try number(metadata, "track", minimum: 1)
+            }
+            if let controller = payload["controller"] as? [String: Any] {
+                try number(controller, "volume", minimum: 0, maximum: 100)
+            }
+        case ServerCommandMessage.typeString:
+            if let player = payload["player"] as? [String: Any],
+               let command = player["command"] as? String,
+               let known = PlayerCommand(rawValue: command), commands.contains(known) {
+                try number(player, "volume", minimum: 0, maximum: 100)
+                try number(player, "output_delay_ms", minimum: 0, maximum: maxOutputDelayMs)
+            }
+        default:
+            break
+        }
+    }
+
+    static func localDisplay(name: String, deviceInfo: DeviceInfo?) throws(ConfigurationError) {
+        let strings = [
+            name,
+            deviceInfo?.productName,
+            deviceInfo?.manufacturer,
+            deviceInfo?.softwareVersion,
+            deviceInfo?.macAddress
+        ].compactMap(\.self)
+        guard strings.allSatisfy({ $0.utf8.count <= nameBytes }) else {
+            throw .invalidClientHello
+        }
+    }
+
+    static func outbound(_ data: Data) throws {
+        if SendspinEncoding.messageType(of: data) == ClientHelloMessage.typeString {
+            try clientHello(data)
+        }
+        if SendspinEncoding.messageType(of: data) == ClientPairPendingMessage.typeString,
+           let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let payload = envelope["payload"] as? [String: Any],
+           let message = payload["message"] as? String,
+           message.utf8.count > pendingMessageBytes {
+            throw ConfigurationError.pairingMessageTooLong
+        }
+    }
+
+    static func clientHello(_ data: Data) throws {
+        guard data.count <= helloBytes,
+              let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let payload = envelope["payload"] as? [String: Any],
+              depth(envelope) <= helloDepth,
+              let name = payload["name"] as? String, name.utf8.count <= nameBytes else {
+            throw ConfigurationError.invalidClientHello
+        }
+        if let info = payload["device_info"] as? [String: Any],
+           info.values.contains(where: { ($0 as? String)?.utf8.count ?? 0 > nameBytes }) {
+            throw ConfigurationError.invalidClientHello
+        }
+    }
+
+    private static func depth(_ value: Any) -> Int {
+        if let object = value as? [String: Any] {
+            return 1 + (object.values.map { depth($0) }.max() ?? 0)
+        }
+        if let array = value as? [Any] {
+            return 1 + (array.map { depth($0) }.max() ?? 0)
+        }
+        return 0
+    }
+
+    private static func text(_ object: [String: Any], _ key: String, maximum: Int) throws {
+        if let value = object[key] as? String, value.utf8.count > maximum {
+            throw Failure.invalidField
+        }
+    }
+
+    private static func number(_ object: [String: Any], _ key: String, minimum: Int, maximum: Int = .max) throws {
+        if let value = object[key] as? NSNumber,
+           value.doubleValue < Double(minimum) || value.doubleValue > Double(maximum) {
+            throw Failure.invalidField
+        }
+    }
+}

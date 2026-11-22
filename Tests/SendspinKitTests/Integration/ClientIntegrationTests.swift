@@ -881,7 +881,7 @@ struct ClientIntegrationTests {
         }
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -900,7 +900,7 @@ struct ClientIntegrationTests {
         let mock = try await connectClient(client)
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -910,7 +910,7 @@ struct ClientIntegrationTests {
         #expect(saved, "Admitted playback activation must persist the last-played server_id")
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -928,7 +928,7 @@ struct ClientIntegrationTests {
         let mock = try await connectClient(client, activities: [])
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .stopped
         ))
@@ -1230,7 +1230,7 @@ struct ClientIntegrationTests {
         try await mock2.beginAdmission(name: "Kitchen")
         try await mock2.sendActivation(activities: [.playback], activeRoles: [.playerV1, .controllerV1])
         try await mock2.injectText(groupUpdateJSON(
-            groupId: "group-2",
+            groupId: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
             groupName: "Kitchen",
             playbackState: .playing
         ))
@@ -1573,28 +1573,13 @@ struct ClientIntegrationTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
         let connection = try #require(client.connection)
-        let maxDelayMs = maxOutputDelayMs
-        let eventTask = Task {
-            await collectEvent(from: client) { event in
-                if case .outputDelayChanged = event {
-                    return true
-                }
-                return false
-            }
-        }
-
-        // Inject malformed input as raw JSON because the typed fixture rejects it before transport.
+        // Fixed-range violations close the session rather than clamp or ignore the command.
         await mock.injectText("""
-        {"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":\(maxDelayMs + 1_000)}}}
+        {"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":\(maxOutputDelayMs + 1)}}}
         """)
-        // A valid command is an ordered barrier: seeing its event proves the malformed command
-        // was already decoded and ignored by the message loop.
-        try await mock.injectText(setOutputDelayCommandJSON(250))
-
-        let event = await eventTask.value
-        #expect(event == .outputDelayChanged(milliseconds: 250))
-        #expect(client.outputDelayMs == 250)
-        #expect(await waitUntil { await connection.currentOutputDelayMs == 250 })
+        #expect(await waitUntil { await mock.disconnectCalled })
+        #expect(await connection.currentOutputDelayMs == 0)
+        #expect(client.outputDelayMs == 0)
 
         await client.disconnect()
     }

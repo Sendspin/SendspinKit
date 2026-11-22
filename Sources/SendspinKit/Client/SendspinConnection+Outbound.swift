@@ -104,6 +104,7 @@ extension SendspinConnection {
             }
         }
         let data = try SendspinEncoding.makeEncoder().encode(message)
+        try WireValidation.outbound(data)
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(data)
         do {
@@ -211,7 +212,7 @@ extension SendspinConnection {
                     outputDelayMs: currentOutputDelayMs,
                     supportedCommands: commands,
                     requiredLeadTimeMs: requiredLeadTimeMs,
-                    minBufferMs: max(minBufferMs, derivedMinBufferMs),
+                    minBufferMs: min(maxMinBufferMs, max(0, max(minBufferMs, derivedMinBufferMs))),
                     format: preferredPlayerFormat
                 )
             } catch {

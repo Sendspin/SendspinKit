@@ -25,7 +25,11 @@ struct ClientPairPendingMessage: SendspinMessage, Equatable {
 
 struct ClientPairPendingPayload: Codable, Equatable, Sendable {
     let pairingIndex: UInt32
-    enum CodingKeys: String, CodingKey { case pairingIndex = "pairing_index" }
+    var message: String?
+    enum CodingKeys: String, CodingKey {
+        case pairingIndex = "pairing_index"
+        case message
+    }
 }
 
 /// `client/pair-init` starts a code-based pairing attempt.

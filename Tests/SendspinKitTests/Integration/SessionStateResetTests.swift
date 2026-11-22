@@ -310,19 +310,27 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .stopped))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .stopped
+        ))
         let gotInitial = await waitUntil {
             await MainActor.run {
-                client.currentGroup?.groupId == "g1" && client.currentGroup?.groupName == "Kitchen"
+                client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" && client.currentGroup?.groupName == "Kitchen"
                     && client.currentGroup?.playbackState == .stopped
             }
         }
         #expect(gotInitial)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g2", groupName: "Office", playbackState: .playing))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            groupName: "Office",
+            playbackState: .playing
+        ))
         let replacedGroup = await waitUntil {
             await MainActor.run {
-                client.currentGroup?.groupId == "g2" && client.currentGroup?.groupName == "Office"
+                client.currentGroup?.groupId == "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" && client.currentGroup?.groupName == "Office"
                     && client.currentGroup?.playbackState == .playing
             }
         }
@@ -340,14 +348,18 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock1 = try await connectClient(client)
 
-        try await mock1.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .playing))
-        let gotGroup = await waitUntil { await MainActor.run { client.currentGroup?.groupId == "g1" } }
+        try await mock1.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .playing
+        ))
+        let gotGroup = await waitUntil { await MainActor.run { client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" } }
         #expect(gotGroup)
 
         await loseConnection(client, mock1)
 
         _ = try await connectClient(client)
-        #expect(client.currentGroup?.groupId == "g1", "Group membership must survive a reconnect (spec)")
+        #expect(client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Group membership must survive a reconnect (spec)")
         #expect(client.currentGroup?.groupName == "Kitchen")
         // Observe the cleared state with bounded polling so the check does not depend on
         // task scheduling around connection setup.
@@ -364,7 +376,11 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .playing))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .playing
+        ))
         let gotPlaying = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .playing } }
         #expect(gotPlaying)
 
@@ -374,7 +390,11 @@ struct SessionStateResetTests {
         let gotPaused = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .paused } }
         #expect(gotPaused)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .stopped))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .stopped
+        ))
         let gotStopped = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .stopped } }
         #expect(gotStopped)
 
@@ -386,14 +406,22 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .stopped))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .stopped
+        ))
         try await mock.injectText(serverStateMetadataJSON(
             progress: .value(MetadataProgress(trackProgress: 32_000, trackDuration: 312_000, playbackSpeed: 0))
         ))
         let gotStopped = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .stopped } }
         #expect(gotStopped)
 
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen", playbackState: .playing))
+        try await mock.injectText(groupUpdateJSON(
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            groupName: "Kitchen",
+            playbackState: .playing
+        ))
         let staleProgressMakesPaused = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .paused } }
         #expect(staleProgressMakesPaused)
 

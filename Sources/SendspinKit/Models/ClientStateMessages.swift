@@ -93,6 +93,9 @@ struct PlayerStateObject: Codable, Equatable {
         guard outputDelayMs >= 0, outputDelayMs <= maxOutputDelayMs else {
             throw .outputDelayOutOfRange(outputDelayMs)
         }
+        guard requiredLeadTimeMs >= 0 else { throw .negativeRequiredLeadTime(requiredLeadTimeMs) }
+        guard minBufferMs >= 0 else { throw .negativeMinBuffer(minBufferMs) }
+        guard minBufferMs <= maxMinBufferMs else { throw .minBufferOutOfRange(minBufferMs) }
         if let volume {
             guard volume >= 0, volume <= 100 else { throw .volumeOutOfRange(volume) }
         }
@@ -121,6 +124,9 @@ struct PlayerStateObject: Codable, Equatable {
         minBufferMs = try container.decode(Int.self, forKey: .minBufferMs)
         format = try container.decodeIfPresent(AudioFormatSpec.self, forKey: .format)
         do {
+            guard requiredLeadTimeMs >= 0 else { throw ConfigurationError.negativeRequiredLeadTime(requiredLeadTimeMs) }
+            guard minBufferMs >= 0 else { throw ConfigurationError.negativeMinBuffer(minBufferMs) }
+            guard minBufferMs <= maxMinBufferMs else { throw ConfigurationError.minBufferOutOfRange(minBufferMs) }
             guard outputDelayMs >= 0, outputDelayMs <= maxOutputDelayMs else { throw ConfigurationError.outputDelayOutOfRange(outputDelayMs) }
             if supportedCommands.contains(.volume), volume == nil {
                 throw ConfigurationError.missingRequiredStateField("volume")

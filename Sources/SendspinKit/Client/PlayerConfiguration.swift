@@ -10,9 +10,11 @@ public let defaultRequiredLeadTimeMs: Int = 100
 /// Sent to the server in the `client/state` player object.
 public let defaultMinBufferMs: Int = 500
 
-/// Maximum output delay in milliseconds. Server-provided and local `setOutputDelay`
-/// values are clamped to `0...maxOutputDelayMs` rather than trusted blindly.
+/// Maximum output delay in milliseconds for local and remote configuration.
 public let maxOutputDelayMs: Int = 5_000
+
+/// Maximum requested minimum buffer duration in milliseconds.
+public let maxMinBufferMs: Int = 5_000
 
 /// Controls how the player's supported sample-rate formats are ordered against the
 /// current output route. The policy never invents formats or changes the application's
@@ -242,6 +244,7 @@ public struct PlayerConfiguration: Sendable {
         }
         guard requiredLeadTimeMs >= 0 else { throw .negativeRequiredLeadTime(requiredLeadTimeMs) }
         guard minBufferMs >= 0 else { throw .negativeMinBuffer(minBufferMs) }
+        guard minBufferMs <= maxMinBufferMs else { throw .minBufferOutOfRange(minBufferMs) }
 
         self.bufferCapacity = bufferCapacity
         self.supportedFormats = supportedFormats

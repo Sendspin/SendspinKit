@@ -30,6 +30,12 @@ public enum ConfigurationError: SendspinError, Hashable {
     case negativeRequiredLeadTime(Int)
     /// Minimum buffer must be non-negative.
     case negativeMinBuffer(Int)
+    /// Minimum buffer duration must not exceed ``maxMinBufferMs``.
+    case minBufferOutOfRange(Int)
+    /// The encoded client hello exceeds a protocol limit or contains an oversized display string.
+    case invalidClientHello
+    /// Pairing instructions must fit the protocol's UTF-8 byte limit.
+    case pairingMessageTooLong
 
     // MARK: - ArtworkConfiguration / ArtworkChannel
 
@@ -97,6 +103,12 @@ extension ConfigurationError: LocalizedError {
             "Required lead time must be non-negative, got \(v)"
         case let .negativeMinBuffer(v):
             "Minimum buffer must be non-negative, got \(v)"
+        case let .minBufferOutOfRange(v):
+            "Minimum buffer must be 0–5000 ms, got \(v)"
+        case .invalidClientHello:
+            "Client hello exceeds a protocol size, depth, or display-string limit"
+        case .pairingMessageTooLong:
+            "Pairing instructions exceed the protocol UTF-8 byte limit"
         case .emptyArtworkChannels:
             "Must have at least one artwork channel"
         case let .tooManyArtworkChannels(v):

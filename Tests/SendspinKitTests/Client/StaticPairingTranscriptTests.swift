@@ -154,7 +154,7 @@ private func waitForStaticClientMessage(
 
 @MainActor
 private func pairingWireBarrier(_ session: StaticTestSession) async throws {
-    let marker = UUID().uuidString
+    let marker = Base64URL.encode(Psk.generate().bytes)
     try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(GroupUpdateMessage(
         payload: GroupUpdatePayload(playbackState: .stopped, groupId: marker, groupName: marker)
     )), encoding: .utf8)))
@@ -225,7 +225,7 @@ struct StaticPairingWindowTests {
         let id = try #require(session.client.currentPairing?.id)
         try await session.client.cancelPairing(attemptID: id)
         _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
-        try await session.server.sendJSON("{\"type\":\"\(ServerPairAuthMessage.typeString)\",\"payload\":\"garbage\"}")
+        try await session.server.sendJSON("{\"type\":\"\(ServerPairAuthMessage.typeString)\",\"payload\":{\"pake_msg1\":false}}")
         try await pairingWireBarrier(session)
         #expect(session.client.connectionState == .connected)
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == 1)

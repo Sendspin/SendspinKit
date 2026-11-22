@@ -203,6 +203,9 @@ enum HandshakeDriver {
     ) async throws {
         let encoder = SendspinEncoding.makeEncoder()
         let json = try encoder.encode(message)
+        if message is ClientHelloMessage {
+            try WireValidation.clientHello(json)
+        }
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(json)
         for frame in try channel.encryptMessage(plaintext) {
@@ -230,6 +233,7 @@ enum HandshakeDriver {
             guard SendspinEncoding.messageType(of: json) == expected else {
                 throw HandshakeDriverError.protocolError
             }
+            try WireValidation.validate(json, messageType: expected)
             return json
         }
     }

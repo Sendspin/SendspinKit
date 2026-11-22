@@ -23,7 +23,7 @@ extension SendspinConnection {
         guard let data = text.data(using: .utf8) else { return }
 
         guard let msgType = SendspinEncoding.messageType(of: data) else {
-            Log.client.error("Message missing 'type' field: \(text.prefix(200))")
+            await rejectProtocolMessage()
             return
         }
 
@@ -34,9 +34,10 @@ extension SendspinConnection {
         Log.client.debug("RX \(msgType)")
 
         let decoder = inboundDecoder
-        let context = RoleDecodeContext(activeRoles: activeRoles, activities: activities)
+        let context = RoleDecodeContext(activeRoles: activeRoles, activities: activities, supportedCommands: advertisedCommands)
         do {
             let data = try context.filtering(data, messageType: msgType)
+            try WireValidation.validate(data, messageType: msgType, commands: advertisedCommands)
             switch msgType {
             case "server/activate":
                 try await handleServerActivate(decoder.decode(ServerActivateMessage.self, from: data))
@@ -68,7 +69,9 @@ extension SendspinConnection {
                     clearPairingAttempt(reason: abort.payload.reason)
                 }
 
-            case "client/pair-pending", "client/pair-init", "client/pair-auth", "client/pair-retry", "client/pair-confirm":
+            case "client/pair-pending", "client/pair-init", "client/pair-auth", "client/pair-retry", "client/pair-confirm",
+                 "client/pair-finalize", "client/hello", "client/init", "client/time", "client/state", "client/command",
+                 "client/goodbye", "client/leave", "server/init", "server/error":
                 throw PairingProtocolError.invalidSequence
 
             case "server/time":
@@ -101,18 +104,27 @@ extension SendspinConnection {
         } catch {
             Log.client.error("Failed to decode '\(msgType)': \(error.localizedDescription)")
 
-            if msgType == ServerActivateMessage.typeString
-                || msgType == NoiseHandshakeMessage.typeString
-                || pairingMessageTypes.contains(msgType)
-                || (msgType == ServerHelloMessage.typeString && awaitingRehandshakeActivation) {
-                disconnectReason = .incompatibleServer
-                await transport.disconnect()
-            }
+            await rejectProtocolMessage()
         }
+    }
+
+    func rejectProtocolMessage() async {
+        disconnectReason = .incompatibleServer
+        await transport.disconnect()
     }
 
     /// Route a binary frame to the matching role data stream if its stream gate is open.
     func route(binary data: Data, arrival: Int64 = MonotonicClock.absoluteMicroseconds()) async {
+        guard let type = data.first else {
+            await rejectProtocolMessage()
+            return
+        }
+        if let recognized = BinaryMessageType(rawValue: type),
+           (recognized == .audioChunk && data.count < WireValidation.audioHeaderBytes)
+           || (recognized.visualizerType != nil && data.count < WireValidation.visualizerHeaderBytes) {
+            await rejectProtocolMessage()
+            return
+        }
         if let type = data.first,
            type >= BinaryMessageType.artworkChannel0.rawValue,
            type <= BinaryMessageType.artworkChannel3.rawValue {
@@ -1845,7 +1857,7 @@ extension SendspinConnection {
         let sorted = arrivalDelaySamples.sorted()
         let index = min(sorted.count - 1, (sorted.count * 95) / 100)
         let estimateMs = max(0, Int((sorted[index] + 999) / 1_000))
-        let target = max(minBufferMs, estimateMs)
+        let target = min(maxMinBufferMs, max(minBufferMs, estimateMs))
         if target == lastPublishedMinBufferMs {
             minBufferPersistenceCount = 0
             return

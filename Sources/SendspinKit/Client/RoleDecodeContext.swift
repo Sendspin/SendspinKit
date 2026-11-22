@@ -3,6 +3,7 @@ import Foundation
 struct RoleDecodeContext {
     let activeRoles: Set<VersionedRole>
     let activities: Set<Activity>
+    var supportedCommands: Set<PlayerCommand>?
 
     func filtering(_ data: Data, messageType: String) throws -> Data {
         let candidates: [(String, VersionedRole)]
@@ -23,6 +24,13 @@ struct RoleDecodeContext {
             if !activeRoles.contains(role) || (needsPlayback && !activities.contains(.playback)) {
                 payload.removeValue(forKey: key)
             }
+        }
+        if messageType == ServerCommandMessage.typeString,
+           let supportedCommands,
+           let player = payload["player"] as? [String: Any],
+           let rawCommand = player["command"] as? String,
+           !supportedCommands.contains(where: { $0.rawValue == rawCommand }) {
+            payload.removeValue(forKey: "player")
         }
         envelope["payload"] = payload
         return try JSONSerialization.data(withJSONObject: envelope)
