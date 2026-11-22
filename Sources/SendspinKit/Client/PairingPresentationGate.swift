@@ -1,0 +1,26 @@
+import Foundation
+
+final class PairingPresentationGate: @unchecked Sendable {
+    private let lock = NSRecursiveLock()
+    private var hold: PairingOutputHoldID?
+    private var validity = SessionValidityToken()
+
+    var isHeld: Bool {
+        lock.withLock { hold != nil }
+    }
+
+    func transition(to hold: PairingOutputHoldID?) {
+        lock.withLock {
+            validity.invalidate()
+            validity = SessionValidityToken()
+            self.hold = hold
+        }
+    }
+
+    func performIfUnheld(_ operation: (SessionValidityToken) -> Void) {
+        lock.withLock {
+            guard hold == nil else { return }
+            operation(validity)
+        }
+    }
+}

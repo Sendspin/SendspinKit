@@ -822,9 +822,11 @@ public final class SendspinClient {
         let deliveryArtworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void) = { [weak self] artwork, deliveryValidity in
             Task { @MainActor [weak self] in
                 await observerWillApply?()
-                deliveryValidity.performIfValid {
-                    validity.performIfValid {
-                        self?.currentArtwork = artwork.clearsArtwork ? nil : artwork
+                artwork.presentationValidity?.performIfValid {
+                    deliveryValidity.performIfValid {
+                        validity.performIfValid {
+                            self?.currentArtwork = artwork.clearsArtwork ? nil : artwork
+                        }
                     }
                 }
                 await observerDidApply?()

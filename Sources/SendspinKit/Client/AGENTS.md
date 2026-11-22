@@ -116,8 +116,10 @@ for SwiftUI.
 - **The encoder has no key strategy.** Every outbound `Codable` model declares explicit `CodingKeys`,
   including keys whose wire spelling differs from Swift naming; never rely on encoder key-strategy
   configuration for protocol output.
-- **The `currentArtwork` MainActor observer honors `SessionValidityToken`** just like the public
-  binary yields — a retired connection's in-flight artwork must not mutate facade state.
+- **The `currentArtwork` MainActor observer honors session and presentation validity tokens.**
+  `ConnectionDataDelivery` can retire a presentation generation independently of primary/parked mode;
+  retained audio/artwork/visualizer values and queued artwork observers cannot survive that transition.
+  Device-runtime transitions do not yet invoke this component; dynamic pairing remains fail-closed.
 
 ## Invariants
 - The connection never references the facade or any `@MainActor` type (one-way dependency).

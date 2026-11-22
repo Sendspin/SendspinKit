@@ -11,6 +11,14 @@ enum ConnectionDeliveryMode: Sendable {
 final class ConnectionDataDelivery: @unchecked Sendable {
     private let lock = NSLock()
     private var mode: ConnectionDeliveryMode = .parked
+    private let presentationGate = PairingPresentationGate()
+
+    func setOutputHold(_ hold: PairingOutputHoldID?) {
+        lock.withLock {
+            presentationGate.transition(to: hold)
+            visualizer.clear()
+        }
+    }
 
     private let audio: AsyncStream<AudioChunk>.Continuation
     private let artwork: AsyncStream<ArtworkData>.Continuation
@@ -40,16 +48,25 @@ final class ConnectionDataDelivery: @unchecked Sendable {
     func yieldAudioIfValid(_ value: AudioChunk, validity: SessionValidityToken) {
         lock.withLock {
             guard mode == .primary else { return }
-            validity.yieldIfValid(value, to: audio)
+            presentationGate.performIfUnheld { token in
+                var value = value
+                value.presentationValidity = token
+                validity.yieldIfValid(value, to: audio)
+            }
         }
     }
 
     func yieldArtworkIfValid(_ value: ArtworkData, validity: SessionValidityToken, deliveryValidity: SessionValidityToken) {
         lock.withLock {
             guard mode == .primary else { return }
-            artworkObserver?(value, deliveryValidity)
-            deliveryValidity.performSendableIfValid {
-                validity.yieldIfValid(value, to: artwork)
+            presentationGate.performIfUnheld { token in
+                var value = value
+                value.presentationValidity = token
+                let delivered = value
+                artworkObserver?(delivered, deliveryValidity)
+                deliveryValidity.performSendableIfValid {
+                    validity.yieldIfValid(delivered, to: artwork)
+                }
             }
         }
     }
@@ -57,7 +74,11 @@ final class ConnectionDataDelivery: @unchecked Sendable {
     func offerVisualizerIfValid(_ value: VisualizerFrame, validity: SessionValidityToken) {
         lock.withLock {
             guard mode == .primary else { return }
-            validity.offerIfValid(value, to: visualizer)
+            presentationGate.performIfUnheld { token in
+                var value = value
+                value.presentationValidity = token
+                validity.offerIfValid(value, to: visualizer)
+            }
         }
     }
 

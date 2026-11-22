@@ -101,10 +101,11 @@ public struct AudioChunk: Sendable, Equatable {
     /// Server-reported lead time in microseconds, used for arrival-delay measurement only.
     public let sendAhead: UInt32
     var receiptSegment: MediaReceiptSegment?
+    var presentationValidity: SessionValidityToken?
 
     /// Check under the host's submission barrier; validity cannot retract committed audio.
     public var isValid: Bool {
-        receiptSegment?.contains(serverTimestamp) ?? true
+        (presentationValidity?.isValid ?? true) && (receiptSegment?.contains(serverTimestamp) ?? true)
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -135,6 +136,15 @@ public struct ArtworkData: Sendable, Equatable {
 
     /// Local absolute display time in microseconds, or `nil` when clock sync is not ready.
     public let localDisplayTime: Int64?
+    var presentationValidity: SessionValidityToken?
+
+    public var isValid: Bool {
+        presentationValidity?.isValid ?? true
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.channel == rhs.channel && lhs.data == rhs.data && lhs.localDisplayTime == rhs.localDisplayTime
+    }
 }
 
 /// The server-negotiated visualizer stream configuration from `stream/start`.
@@ -248,12 +258,13 @@ public struct VisualizerFrame: Sendable, Equatable {
     private let validity: VisualizerFrameValidity
     public let serverTimestamp: Int64
     var receiptSegment: MediaReceiptSegment?
+    var presentationValidity: SessionValidityToken?
 
     /// Whether this frame belongs to the active visualizer stream.
     /// Check immediately before presenting; a late frame can remain `isValid`.
     /// Lateness is scheduling eligibility, not stream lifetime.
     public var isValid: Bool {
-        validity.isValid && (receiptSegment?.contains(serverTimestamp) ?? true)
+        validity.isValid && (presentationValidity?.isValid ?? true) && (receiptSegment?.contains(serverTimestamp) ?? true)
     }
 
     /// Whether this frame may be submitted to a future display schedule at `instant`.
