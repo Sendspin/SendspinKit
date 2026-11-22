@@ -129,6 +129,7 @@ struct FacadeAdmissionTests {
         #expect(await side.pairingAttemptSnapshot()?.id == attempt)
         try await sideServer.sendActivation(activities: [.playback], activeRoles: [])
         try #require(await waitUntil { await side.activities == [.playback] })
+        try #require(await waitUntil { await MainActor.run { client.currentActivities == [.playback] } })
         #expect(client.connection === side)
         #expect(client.currentActivities == [.playback])
         await client.disconnect()

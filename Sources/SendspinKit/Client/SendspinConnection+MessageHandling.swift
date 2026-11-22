@@ -673,6 +673,10 @@ extension SendspinConnection {
             await abortPairingAttempt(reason: .userCancelled, attemptID: attemptID)
             return
         }
+        if pairingInitRetryClaim != nil {
+            pairingInitMissedReconcile = pairingAttemptID
+            return
+        }
         await retryWindowPairingInit()
     }
 
@@ -686,6 +690,13 @@ extension SendspinConnection {
         defer {
             if pairingInitRetryClaim == claim {
                 pairingInitRetryClaim = nil
+                if pairingInitMissedReconcile == attemptID {
+                    pairingInitMissedReconcile = nil
+                    Task {
+                        guard self.pairingAttemptID == attemptID else { return }
+                        await self.reconcilePairingWindowAuthorization()
+                    }
+                }
             }
         }
         func current() -> Bool {
@@ -715,6 +726,7 @@ extension SendspinConnection {
         }
         pairingWindowReservation = reservation
         pairingInitRetryClaim = nil
+        pairingInitMissedReconcile = nil
         if dynamicPairingAttempt != nil {
             await sendDynamicPairInit(attemptID: attemptID)
         } else {
@@ -1095,6 +1107,7 @@ extension SendspinConnection {
 
     func clearPairingAttempt(reason: PairAbortReason? = nil, emitCodeRemoval: Bool = true) {
         pairingInitRetryClaim = nil
+        pairingInitMissedReconcile = nil
         if let reservation = pairingWindowReservation {
             pairingWindowRuntime.initAuthorization.invalidateDelivery(reservation)
             let runtime = pairingWindowRuntime

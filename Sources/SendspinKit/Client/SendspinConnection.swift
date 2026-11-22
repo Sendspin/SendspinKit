@@ -173,6 +173,7 @@ actor SendspinConnection {
     let pairingWindowRuntime: PairingWindowRuntime
     var pairingWindowReservation: PairingInitAuthorization.Reservation?
     var pairingInitRetryClaim: UUID?
+    var pairingInitMissedReconcile: PairingAttemptID?
     #if DEBUG
         var pairingInitRetryGate: (@Sendable () async -> Void)?
         func setPairingInitRetryGate(_ gate: (@Sendable () async -> Void)?) {

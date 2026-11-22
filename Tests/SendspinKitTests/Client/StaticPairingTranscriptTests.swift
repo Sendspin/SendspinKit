@@ -420,6 +420,97 @@ struct StaticPairingWindowTests {
         await session.client.disconnect()
     }
 
+    @Test("window opening during pending completion is replayed once")
+    func pendingCompletionReplaysAuthorization() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let attempt = try #require(await connection.pairingAttemptID)
+        #expect(await connection.pairingInitRetryClaim != nil)
+        #expect(await connection.pairingAttemptTask == nil)
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingInitMissedReconcile == attempt })
+        #expect(await connection.pairingWindowReservation == nil)
+        await session.transport.releaseOutboundCompletion()
+        let initialized = await waitUntil {
+            await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1
+        }
+        #expect(initialized)
+        if initialized {
+            try await pairingWireBarrier(session)
+            #expect(await connection.pairingAttemptTask != nil)
+            #expect(await session.client.pairingWindow?.failedStaticAttempts == 0)
+            #expect(await session.client.pairingWindow?.failedDynamicRounds == 0)
+            #expect(await pairingWireTypes(session.server) == [
+                ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString
+            ])
+        }
+        try await session.client.cancelPairingWindow(window)
+        await session.client.disconnect()
+    }
+
+    @Test("clearing held pending attempt discards its missed authorization wake")
+    func clearedPendingCompletionDiscardsWake() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let attempt = try #require(await connection.pairingAttemptID)
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingInitMissedReconcile == attempt })
+        let cancelling = Task { try await session.client.cancelPairing(attemptID: attempt) }
+        try #require(await waitUntil { await connection.pairingAttemptID == nil })
+        #expect(await connection.pairingInitMissedReconcile == nil)
+        await session.transport.releaseOutboundCompletion()
+        try await cancelling.value
+        _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        try await pairingWireBarrier(session)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        try await session.client.cancelPairingWindow(window)
+        await session.client.disconnect()
+    }
+
+    @Test("unauthorized pending completion does not retry without a window transition")
+    func pendingCompletionWithoutAuthorizationDoesNotStorm() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        await session.transport.releaseOutboundCompletion()
+        try #require(await waitUntil { await connection.pairingInitRetryClaim == nil })
+        try await pairingWireBarrier(session)
+        try await pairingWireBarrier(session)
+        #expect(await pairingWireTypes(session.server) == [ClientPairPendingMessage.typeString])
+        #expect(await connection.pairingAttemptTask == nil)
+        #expect(await connection.pairingWindowReservation == nil)
+        #expect(await session.client.pairingWindow == nil)
+        await session.client.disconnect()
+    }
+
     @Test("queued init loses cancelled window and uses replacement at FIFO commitment")
     func queuedInitCancelReopen() async throws {
         let session = try await makeStaticTestSession()
