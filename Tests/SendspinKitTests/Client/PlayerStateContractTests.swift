@@ -9,7 +9,6 @@ struct PlayerStateContractTests {
         let fixture = try await makeEstablishedConnection(advertisedCommands: [.setOutputDelay])
         let connection = fixture.connection
         let server = fixture.server
-        try await server.injectText(serverHelloJSON())
         try await server.injectText(serverActivateJSON(activeRoles: [.playerV1]))
         #expect(await waitUntil(timeout: .seconds(3)) { await stateMessages(server).isEmpty == false })
 
@@ -34,7 +33,6 @@ struct PlayerStateContractTests {
         let fixture = try await makeEstablishedConnection(advertisedCommands: [.volume, .setOutputDelay])
         let connection = fixture.connection
         let server = fixture.server
-        try await server.injectText(serverHelloJSON())
         try await server.injectText(serverActivateJSON(activeRoles: [.playerV1]))
         #expect(await waitUntil(timeout: .seconds(3)) { await stateMessages(server).isEmpty == false })
 

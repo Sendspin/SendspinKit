@@ -46,7 +46,7 @@ extension SendspinConnection {
                 try await handleRehandshake(decoder.decode(NoiseHandshakeMessage.self, from: data))
 
             case "server/hello":
-                try await handleServerHello(decoder.decode(ServerHelloMessage.self, from: data))
+                throw PairingProtocolError.invalidSequence
 
             case "server/unpair":
                 try await handleServerUnpair(decoder.decode(ServerUnpairMessage.self, from: data))

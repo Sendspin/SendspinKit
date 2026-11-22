@@ -35,7 +35,6 @@ struct SendspinConnectionTests {
         let (connection, _, engine, _, _) = try await makeConnectionWithSpyEngine(clock, transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Sync the clock so audio chunks pass the pre-sync gate and reach the engine.
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
@@ -109,7 +108,6 @@ struct SendspinConnectionTests {
         }
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
         try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
         try await transport.injectText(streamStartJSON())
@@ -140,7 +138,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         await transport.finishStreams()
 
@@ -183,7 +180,6 @@ struct SendspinConnectionTests {
         let connection = fixture.connection
 
         await connection.start()
-        try await fixture.server.sendJSON(serverHelloJSON())
 
         // Single consumer of the control stream: when `.serverConnected` arrives the
         // message loop has provably run past `audioEngine.start()` and re-parked on
@@ -252,7 +248,6 @@ struct SendspinConnectionTests {
         let token = SessionValidityToken()
         let connection = try await makeConnectionWithTransport(transport, validity: token)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Run two shutdown() calls concurrently
         async let shutdown1: Void = connection.shutdown()
@@ -282,7 +277,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         await connection.disconnect(reason: .userRequest)
 
@@ -299,7 +293,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         async let firstDisconnect: Void = connection.disconnect(reason: .userRequest)
         async let secondDisconnect: Void = connection.disconnect(reason: .shutdown)
@@ -317,7 +310,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         await transport.finishStreams()
 
@@ -342,7 +334,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         try #require(await waitUntil { await connection.clockSyncTask != nil })
         await connection.clockSyncTask?.cancel()
@@ -402,7 +393,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         await connection.disconnect(reason: .userRequest)
 
@@ -486,7 +476,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         await transport.finishStreams()
 
@@ -524,8 +513,6 @@ struct SendspinConnectionTests {
         let clock = RecordingClockSynchronizer()
         let connection = try await makeConnectionWithClockAndTransport(clock, transport)
         await connection.start()
-
-        try await transport.injectText(serverHelloJSON())
 
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
         let sampleTimestamps: [
@@ -584,7 +571,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Inject stream/start with unknown codec
         try await transport.injectText(
@@ -611,7 +597,6 @@ struct SendspinConnectionTests {
         let connection = try await makeConnectionWithTransport(transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Inject invalid format
         try await transport.injectText(streamStartJSON(codec: "unknownCodec"))
@@ -684,7 +669,6 @@ struct SendspinConnectionTests {
         }
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // The first player client/state is emitted after clock synchronization; the
         // command below provides the first state transition in this fixture.
@@ -714,7 +698,6 @@ struct SendspinConnectionTests {
             let original = await connection.currentVolume
 
             await connection.start()
-            try await transport.injectText(serverHelloJSON())
             try await transport.injectText(
                 serverCommandJSON(PlayerCommandObject(command: .volume, volume: sent))
             )
@@ -745,7 +728,6 @@ struct SendspinConnectionTests {
         let (connection, _, engine, _, server) = try await makeConnectionWithSpyEngine(clock, transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
 
         // PRE-SYNC: inject a chunk before any server/time, then a marker behind it. The
@@ -797,7 +779,6 @@ struct SendspinConnectionTests {
         let (connection, output, _, _, _) = try await makeConnectionWithSpyEngine(clock, transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
         try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
@@ -837,7 +818,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Inject stream/start with zero channels (invalid format)
         let invalidStartJSON = """
@@ -861,7 +841,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Inject invalid stream/start
         let invalidStartJSON = """
@@ -902,7 +881,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // A present-but-undecodable codec_header is corrupt, not absent: it must
         // surface as a format error rather than silently starting headerless
@@ -934,7 +912,6 @@ struct SendspinConnectionTests {
         await output.setForcedStartThrow(StartError())
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         let now = MonotonicClock.nowMicroseconds()
         try await transport.injectText(serverTimeJSON(
             clientTransmitted: now,
@@ -991,7 +968,6 @@ struct SendspinConnectionTests {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         // Inject invalid stream/start (bad codec)
         try await transport.injectText(streamStartJSON(codec: "unknownCodec"))
@@ -1035,7 +1011,6 @@ struct SendspinConnectionTests {
         let (connection, output, _, _, _) = try await makeConnectionWithSpyEngine(clock, transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await Task.sleep(for: .milliseconds(50))
 
         let calls = await output.recordedCalls
@@ -1057,7 +1032,6 @@ struct SendspinConnectionTests {
         )
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         #expect(
             await waitUntil {
                 let calls = await output.recordedCalls
@@ -1082,7 +1056,6 @@ struct SendspinConnectionTests {
         let (connection, _, engine, _, server) = try await makeConnectionWithSpyEngine(clock, transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         // Sync the clock so chunks pass the gate and reach the engine.
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
         try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
@@ -1140,7 +1113,6 @@ struct SendspinConnectionTests {
             connectionRef = connection
 
             await connection.start()
-            try await fixture.server.sendJSON(serverHelloJSON())
 
             await connection.shutdown()
         }
@@ -1187,7 +1159,6 @@ struct SendspinConnectionTests {
         let connection = try await makeConnectionWithTransport(transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
 
         // Inject a chunk immediately before closing
@@ -1218,8 +1189,8 @@ struct SendspinConnectionTests {
 
     // MARK: - Handshake ordering
 
-    @Test("client/hello is the first message and client/time is gated on server/hello")
-    func helloIsFirstAndClockSyncGatedOnServerHello() async throws {
+    @Test("admitted sessions start clock sync and reject a repeated hello")
+    func admittedSessionRejectsRepeatedHello() async throws {
         let transport = MockTransport()
         let connection = try await makeConnectionWithTransport(transport, startConnection: false)
         await connection.start()
@@ -1233,12 +1204,8 @@ struct SendspinConnectionTests {
             "client/time must flow for an admitted session"
         )
 
-        // A duplicate server/hello is not part of the connection contract.
         try await transport.injectText(serverHelloJSON())
-        #expect(
-            await waitForSentMessage(ofType: clientTimeType, on: transport),
-            "client/time must flow once the handshake completes"
-        )
+        #expect(await waitUntil { await connection.disconnectReason == .incompatibleServer })
 
         await connection.shutdown()
     }
@@ -1263,7 +1230,6 @@ struct SendspinConnectionSessionTests {
         let headerB = Data("streaminfo-B".utf8).base64EncodedString()
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON(codecHeader: headerA))
         #expect(
             await waitUntil { await engine.appliedCommandKinds().contains(.streamStart) },
@@ -1289,7 +1255,6 @@ struct SendspinConnectionSessionTests {
         let transport = MockTransport()
         let (connection, _, engine, _, _) = try await makeConnectionWithSpyEngine(StubClock(), transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await engine.appliedCommandKinds().contains(.streamStart) })
         try await connection.sendClientState()
@@ -1313,7 +1278,6 @@ struct SendspinConnectionSessionTests {
         let transport = MockTransport()
         let (connection, _, engine, _, _) = try await makeConnectionWithSpyEngine(StubClock(), transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await engine.appliedCommandKinds().contains(.streamStart) })
         await connection.armRouteInvalidationForTesting()
@@ -1331,7 +1295,6 @@ struct SendspinConnectionSessionTests {
         // Boundary attribution does not depend on real-time scheduler lateness under suite load.
         let (connection, output, engine, _, _) = try await makeConnectionWithSpyEngine(clock, transport, playbackWindow: 30)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await connection.playerStartState == .started(1) })
         let header = Data("new-header".utf8).base64EncodedString()
@@ -1356,7 +1319,6 @@ struct SendspinConnectionSessionTests {
         await output.setForcedStartThrow(StreamingError.audioStartFailed("slow failure"))
         await output.blockNextStart()
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await connection.playerStartState == .pending(1) })
         let header = Data("new-header".utf8).base64EncodedString()
@@ -1381,7 +1343,6 @@ struct SendspinConnectionSessionTests {
         let transport = MockTransport()
         let (connection, _, engine, _, _) = try await makeConnectionWithSpyEngine(StubClock(), transport)
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await connection.playerStartState == .started(1) })
         try await transport.injectText(streamStartJSON(codecHeader: "not-base64!"))
@@ -1399,7 +1360,6 @@ struct SendspinConnectionSessionTests {
         let (connection, output, engine, _, _) = try await makeConnectionWithSpyEngine(StubClock(), transport)
         await output.setForcedStartThrow(StreamingError.audioStartFailed("test failure"))
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON())
         #expect(await waitUntil { await connection.clientOperationalState == .error })
         await output.setForcedStartThrow(nil)
@@ -1418,7 +1378,6 @@ struct SendspinConnectionSessionTests {
         let header = Data("streaminfo-A".utf8).base64EncodedString()
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON(codecHeader: header))
         try await transport.injectText(streamStartJSON(codecHeader: header))
         try await transport.injectText(streamEndJSON())
@@ -1445,7 +1404,6 @@ struct SendspinConnectionSessionTests {
         let headerB = Data("streaminfo-B".utf8).base64EncodedString()
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         try await transport.injectText(streamStartJSON(codecHeader: headerA))
         try await transport.injectText(streamEndJSON())
         try await transport.injectText(streamStartJSON(codecHeader: headerB))
@@ -1478,7 +1436,6 @@ struct SendspinConnectionSessionTests {
         )
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
 
         #expect(
             await waitUntil {
@@ -1502,7 +1459,6 @@ struct SendspinConnectionSessionTests {
         let connection = try await makeConnectionWithTransport(transport)
 
         await connection.start()
-        try await transport.injectText(serverHelloJSON())
         #expect(
             await waitUntil { connection.controlSink.depth > 0 },
             "control events yielded with no consumer must register as depth"

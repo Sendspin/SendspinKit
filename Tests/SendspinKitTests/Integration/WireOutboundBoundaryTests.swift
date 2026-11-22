@@ -46,6 +46,41 @@ private enum JSONValue: Codable, Sendable {
 }
 
 struct WireOutboundBoundaryTests {
+    @Test
+    func initialTypedOversizedHelloIsNotSent() async throws {
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+        let hello = ClientHelloPayload(
+            name: "Valid name", deviceInfo: nil, supportedPairMethods: [:],
+            unpairedAccess: UnpairedAccessAdvertisement(enabled: true), supportedRoles: [.playerV1],
+            playerV1Support: PlayerSupport(supportedFormats: Array(repeating: format, count: 400), bufferCapacity: 100_000),
+            visualizerV1Support: nil
+        )
+        #expect(try SendspinEncoding.makeEncoder().encode(ClientHelloMessage(payload: hello)).count > WireValidation.helloBytes)
+        let peer = Task {
+            try await server.respondToHandshake()
+            await server.startReadback()
+            try await server.sendJSON(#"{"type":"server/hello","payload":{"name":"Valid server"}}"#)
+            try await server.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+        }
+        do {
+            _ = try await HandshakeDriver.establish(
+                on: transport,
+                configuration: HandshakeDriver.Configuration(
+                    identity: .generate(), candidates: [PskCandidate(psk: .sentinel, category: .sentinel)],
+                    clientHello: hello, supportedRoles: [.playerV1], unpairedAccessEnabled: true
+                )
+            )
+            Issue.record("Oversized concrete initial hello must fail establishment")
+        } catch {
+            #expect(error as? ConfigurationError == .invalidClientHello)
+        }
+        try await peer.value
+        #expect(await server.clientJSONMessages(ofType: ClientHelloMessage.typeString).isEmpty)
+        await transport.disconnect()
+    }
+
     @Test(arguments: [false, true])
     func encodedHelloSizeCheckedBeforeSend(_ exceeds: Bool) async throws {
         let fixture = try await makeEstablishedConnection()

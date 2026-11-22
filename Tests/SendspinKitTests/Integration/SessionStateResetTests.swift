@@ -433,11 +433,7 @@ struct SessionStateResetTests {
     }
 
     @Test
-    func sameConnectionRehelloPreservesMetadata() async throws {
-        // A server may re-send server/hello on the *same* connection (e.g. to
-        // restart clock sync). That is not a new session, so accumulated metadata
-        // must survive — this is why the session reset lives in setupConnection,
-        // not handleServerHello.
+    func sameConnectionRehelloClosesConnection() async throws {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
 
@@ -445,14 +441,11 @@ struct SessionStateResetTests {
         let got = await waitUntil { await MainActor.run { client.currentMetadata?.title == "Now Playing" } }
         #expect(got)
 
-        // Duplicate server/hello on the same established connection is ignored.
         try await mock.injectText(serverHelloJSON(serverId: "server-after-rehello"))
-        let processed = await waitUntil(timeout: .milliseconds(300)) {
-            await MainActor.run { client.currentServerId == "server-after-rehello" }
+        let closed = await waitUntil {
+            await MainActor.run { client.connectionState == .disconnected }
         }
-        #expect(!processed, "Duplicate same-connection server/hello should be ignored")
-
-        #expect(client.currentMetadata?.title == "Now Playing", "Ignored duplicate server/hello must not wipe accumulated metadata")
+        #expect(closed, "A bounded repeated server/hello must close the established encrypted connection")
 
         await client.disconnect()
     }

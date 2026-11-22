@@ -112,6 +112,37 @@ struct MinBufferDerivationTests {
         await fixture.connection.shutdown()
     }
 
+    @Test("arrival-derived buffer saturates while required lead time remains uncapped")
+    func derivedBufferSaturatesOnWire() async throws {
+        let lead = maxMinBufferMs + 1_000
+        let fixture = try await makeEstablishedConnection(
+            clock: MockClockSynchronizer(offset: 0, drift: 0), requiredLeadTimeMs: lead, minBufferMs: 1
+        )
+        await fixture.connection.handleServerTime(
+            ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
+            clientReceived: 0
+        )
+        await fixture.connection.handleStreamStart(validStreamStart())
+        let delay = Int64(maxMinBufferMs + 1_000) * 1_000
+        for index in 0 ..< 20 {
+            let timestamp = Int64(100_000 + index)
+            await fixture.connection.handleAudioChunk(
+                audioMessage(timestamp: timestamp, sendAhead: 10_000),
+                arrival: timestamp - 10_000 + delay
+            )
+        }
+        #expect(await fixture.connection.arrivalDelaySamples.allSatisfy { $0 == delay })
+        #expect(await fixture.connection.derivedMinBufferMs == maxMinBufferMs)
+        #expect(await fixture.connection.lastPublishedMinBufferMs == maxMinBufferMs)
+        let server = fixture.server
+        #expect(await waitUntil {
+            await lastClientState(server)?.payload.player?.minBufferMs == maxMinBufferMs
+        })
+        let state = try #require(await lastClientState(server))
+        #expect(state.payload.player?.requiredLeadTimeMs == lead)
+        await fixture.connection.shutdown()
+    }
+
     @Test("fragmented audio is measured once after Noise reassembly")
     func fragmentedAudioArrivalMeasurementUsesCompletedMessage() async throws {
         let fixture = try await makeEstablishedConnection(clock: MockClockSynchronizer(offset: 0, drift: 0), minBufferMs: 1)
