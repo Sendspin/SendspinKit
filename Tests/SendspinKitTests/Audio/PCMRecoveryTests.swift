@@ -257,9 +257,9 @@ struct PCMRecoveryTests {
         output.withUnsafeMutableBytes {
             _ = state.fillFrames(into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: $0.count)
         }
-        #expect(output == [4, 5])
-        #expect(state.cursorMicroseconds == 1_005_000)
-        #expect(render(&state, now: 1_005_000, frames: 3, depth: 0) == [6, 0, 0])
+        #expect(output == [5, 6])
+        #expect(state.cursorMicroseconds == 1_006_000)
+        #expect(render(&state, now: 1_006_000, frames: 3, depth: 0) == [0, 0, 0])
         #expect(state.cursorMicroseconds == 1_006_000)
         #expect(state.timestampSpans.count == 0)
     }

@@ -19,13 +19,21 @@ struct AudioRenderState: @unchecked Sendable {
     private var committedSampleRate = 0
     var replacementFloor: (time: Int64, remainder: Int64, rate: Int)?
 
-    init(pcmRingBuffer: PCMRingBuffer) {
+    private let nowMicroseconds: @Sendable () -> Int64
+
+    init(pcmRingBuffer: PCMRingBuffer, nowMicroseconds: @escaping @Sendable () -> Int64 = { PresentationInstant.now.rawMicroseconds }) {
+        self.nowMicroseconds = nowMicroseconds
+        disturbance = PlaybackDisturbance(now: nowMicroseconds())
         self.pcmRingBuffer = pcmRingBuffer
         // Reject new PCM before either bounded store would overflow.
         timestampSpans = PCMTimestampSpans(capacity: min(pcmRingBuffer.capacity, 4_096))
     }
 
-    mutating func clearPCM() {
+    mutating func clearPCM(markDisturbance: Bool = true) {
+        if markDisturbance {
+            disturbance.mark(.fullClear, now: nowMicroseconds())
+        }
+        preservesStartupDisturbance = !markDisturbance
         pcmRingBuffer.reset()
         timestampSpans.reset()
         acceptedEnd = nil
@@ -121,6 +129,13 @@ struct AudioRenderState: @unchecked Sendable {
         }
         guard timestampSpans.canAppend(span, sampleRate: sampleRate) else { return 0 }
         if timestampSpans.first == nil {
+            if acceptedEnd == nil, !preservesStartupDisturbance {
+                disturbance.mark(.emptyStreamStart, now: nowMicroseconds())
+            } else if recoveringUnderrun {
+                disturbance.mark(.underrunRecovery, now: nowMicroseconds())
+            }
+            recoveringUnderrun = false
+            preservesStartupDisturbance = false
             needsPlacement = true
             if !continuous {
                 resetCorrection()
@@ -168,6 +183,16 @@ struct AudioRenderState: @unchecked Sendable {
             + Double(span.remainder) / Double(sampleRate)
             - Double(renderLocalRemainder) / Double(sampleRate) * scale
         guard delta > 1 else { return 0 }
+        if startupOffsetUs != nil {
+            let error = delta >= Double(Int64.max) ? Int64.min : -Int64(delta)
+            let schedule = syncPlanner.plan(
+                errorMicroseconds: error,
+                sampleRate: UInt32(sampleRate),
+                currentlyCorrecting: true,
+                steadyState: disturbance.isSteady(now: nowMicroseconds())
+            )
+            guard schedule.reanchor else { return 0 }
+        }
         return max(1, Int(min(Double(remaining), ceil(delta * Double(sampleRate) / (1_000_000 * scale)))))
     }
 
@@ -177,6 +202,15 @@ struct AudioRenderState: @unchecked Sendable {
             let target = snapshot.localTimeToServer(localTarget.saturatingAdding(outputDelayUs).saturatingSubtracting(span.timelineAdjustmentUs ?? 0))
             let gap = target.saturatingSubtracting(span.serverTime)
             guard gap > 0 else { break }
+            if startupOffsetUs != nil {
+                let schedule = syncPlanner.plan(
+                    errorMicroseconds: gap,
+                    sampleRate: UInt32(sampleRate),
+                    currentlyCorrecting: true,
+                    steadyState: disturbance.isSteady(now: nowMicroseconds())
+                )
+                guard schedule.reanchor else { break }
+            }
             let boundedGap = min(gap, Int64(span.frames) * 1_000_000 / Int64(sampleRate) + 1)
             let numerator = boundedGap * Int64(sampleRate) - span.remainder
             guard numerator > Int64(sampleRate) else { break }
@@ -201,6 +235,21 @@ struct AudioRenderState: @unchecked Sendable {
     var dropCounter: UInt32 = 0
     var insertCounter: UInt32 = 0
     var syncPlanner = CorrectionPlanner()
+    var disturbance: PlaybackDisturbance
+    private var correctionCooldown: UInt32 = 0
+    private var recoveringUnderrun = false
+    private var preservesStartupDisturbance = false
+    mutating func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot, now: Int64) {
+        if let previous = timeSnapshot, cursorMicroseconds > 0 {
+            let local = previous.serverTimeToLocal(cursorMicroseconds)
+            let error = snapshot.localTimeToServer(local).saturatingSubtracting(cursorMicroseconds)
+            if error > CorrectionPlanner.accuracyFloorUs || error < -CorrectionPlanner.accuracyFloorUs {
+                disturbance.mark(.timeFilter, now: now)
+            }
+        }
+        timeSnapshot = snapshot
+    }
+
     var timeSnapshot: TimeFilterSnapshot?
     var lastSyncErrorUs: Int64 = 0
     var pendingReanchorServerTime: Int64 = 0
@@ -211,6 +260,13 @@ struct AudioRenderState: @unchecked Sendable {
     var cursorRemainder: Int64 = 0
     var sampleRate: Int = 0
     var framesConsumed: Int64 = 0
+    mutating func updateDeviceLatency(_ latency: Int64, now: Int64) {
+        if deviceLatencyUs != latency {
+            disturbance.mark(.outputDeviceOrLatency, now: now)
+            deviceLatencyUs = latency
+        }
+    }
+
     var deviceLatencyUs: Int64 = 0
     var outputDelayUs: Int64 = 0
     var queueStartAbsoluteUs: Int64 = 0
@@ -312,7 +368,8 @@ struct AudioRenderState: @unchecked Sendable {
             syncPlanner.plan(
                 errorMicroseconds: syncErrorUs,
                 sampleRate: UInt32(sampleRate),
-                currentlyCorrecting: correctionSchedule.isCorrecting
+                currentlyCorrecting: correctionSchedule.isCorrecting,
+                steadyState: disturbance.isSteady(now: localNow)
             )
         }
 
@@ -334,6 +391,7 @@ struct AudioRenderState: @unchecked Sendable {
     }
 
     private mutating func advanceRenderTime(_ frames: Int) {
+        correctionCooldown -= min(correctionCooldown, UInt32(clamping: frames))
         guard let renderLocalTime else { return }
         let total = renderLocalRemainder + Int64(frames) * 1_000_000
         self.renderLocalTime = renderLocalTime.saturatingAdding(total / Int64(sampleRate))
@@ -373,7 +431,8 @@ struct AudioRenderState: @unchecked Sendable {
                 dropCounter = dropCounter > 0 ? dropCounter - 1 : 0
                 if dropCounter == 0 {
                     dropCounter = correctionSchedule.dropEveryNFrames
-                    if pcmRingBuffer.availableToRead >= fs {
+                    if pcmRingBuffer.availableToRead >= 2 * fs, correctionCooldown == 0 {
+                        correctionCooldown = CorrectionPlanner.minimumInterval(sampleRate: UInt32(sampleRate))
                         pcmRingBuffer.skip(fs)
                         flowDiagnostics.correctionDrops += 1
                         consumeTimestamp(1)
@@ -387,8 +446,9 @@ struct AudioRenderState: @unchecked Sendable {
 
             if correctionSchedule.insertEveryNFrames > 0 {
                 insertCounter = insertCounter > 0 ? insertCounter - 1 : 0
-                if insertCounter == 0 {
+                if insertCounter == 0, correctionCooldown == 0, pcmRingBuffer.availableToRead >= fs {
                     insertCounter = correctionSchedule.insertEveryNFrames
+                    correctionCooldown = CorrectionPlanner.minimumInterval(sampleRate: UInt32(sampleRate))
                     if lastFrameValid {
                         memcpy(dest + outOffset, lastFrameStorage.baseAddress!, fs)
                     } else {
@@ -415,6 +475,7 @@ struct AudioRenderState: @unchecked Sendable {
                 outOffset += fs
             } else {
                 if !prewarming {
+                    recoveringUnderrun = true
                     recordMissingFrames(Int64((capacity - outOffset) / fs))
                 }
                 break

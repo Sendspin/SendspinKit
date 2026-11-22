@@ -275,7 +275,7 @@ actor AudioPlayer {
         Log.audio.info("output device: \(deviceDescription, privacy: .public) latency=\(deviceLatencyUs)us")
 
         lockedState.withLock { state in
-            state.deviceLatencyUs = deviceLatencyUs
+            state.updateDeviceLatency(deviceLatencyUs, now: PresentationInstant.now.rawMicroseconds)
             state.queueStartAbsoluteUs = 0
             state.spinUpUs = -1
             state.prewarming = true
@@ -292,7 +292,7 @@ actor AudioPlayer {
             state.processCallbackFormat = effectiveFormat
             state.lastFrameValid = false
             memset(state.lastFrameStorage.baseAddress!, 0, state.lastFrameStorage.count)
-            state.clearPCM()
+            state.clearPCM(markDisturbance: false)
             state.sampleRate = format.sampleRate
             state.cursorMicroseconds = 0
             state.cursorRemainder = 0
@@ -393,7 +393,13 @@ actor AudioPlayer {
     }
 
     func setOutputDelayMicroseconds(_ delay: Int64) {
-        lockedState.withLock { $0.outputDelayUs = max(0, delay) }
+        lockedState.withLock { state in
+            let value = max(0, delay)
+            if state.outputDelayUs != value {
+                state.disturbance.mark(.outputDelay, now: PresentationInstant.now.rawMicroseconds)
+                state.outputDelayUs = value
+            }
+        }
     }
 
     /// PCM release waits for the first device callback so the ring does not accumulate stale audio.
@@ -744,7 +750,8 @@ actor AudioPlayer {
     /// Called from the clock sync path whenever processServerTime updates the filter.
     /// Cleared back to nil by `stop()`.
     func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot) {
-        lockedState.withLock { $0.timeSnapshot = snapshot }
+        let now = PresentationInstant.now.rawMicroseconds
+        lockedState.withLock { $0.updateTimeSnapshot(snapshot, now: now) }
     }
 
     /// Reanchor the playback cursor to a new server time position.

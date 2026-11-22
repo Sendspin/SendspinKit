@@ -188,9 +188,19 @@ struct CorrectionPlanner {
     /// large discontinuities, not the normal steady-state correction mechanism.
     static let defaultDeadbandUs: Int64 = 100
     static let defaultEngageUs: Int64 = 500
-    static let defaultReanchorThresholdUs: Int64 = 500_000
+    static let recoverySeconds: Double = 10
+    static let accuracyFloorUs: Int64 = 1_000
+    static let defaultReanchorThresholdUs: Int64 = 51_000
     static let defaultTargetSeconds: Double = 2.0
     static let defaultMaxSpeedCorrection: Double = 0.005
+
+    /// Whole-frame corrections must fit even the window starting immediately before an event.
+    static func minimumInterval(sampleRate: UInt32) -> UInt32 {
+        let window = UInt64(sampleRate) * 150
+        let budget = window / 200_000
+        guard budget > 0 else { return UInt32.max }
+        return UInt32((window + budget * 1_000 - 1) / (budget * 1_000))
+    }
 
     let deadbandMicroseconds: Int64
     let engageMicroseconds: Int64
@@ -227,7 +237,7 @@ struct CorrectionPlanner {
     ///     drop frames to catch up; negative = cursor ahead, insert frames to slow down)
     ///   - sampleRate: Audio sample rate in Hz (must be > 0)
     ///   - currentlyCorrecting: Controls hysteresis; when true, the lower deadband threshold is used
-    func plan(errorMicroseconds: Int64, sampleRate: UInt32, currentlyCorrecting: Bool) -> CorrectionSchedule {
+    func plan(errorMicroseconds: Int64, sampleRate: UInt32, currentlyCorrecting: Bool, steadyState: Bool = false) -> CorrectionSchedule {
         precondition(sampleRate > 0, "sample rate must be positive")
 
         // abs(Int64.min) traps in Swift; saturate to max, which triggers reanchor.
@@ -244,7 +254,9 @@ struct CorrectionPlanner {
             return CorrectionSchedule()
         }
 
-        if absError >= reanchorThresholdMicroseconds {
+        let effectiveSpeed = min(maxSpeedCorrection, 1 / Double(Self.minimumInterval(sampleRate: sampleRate)))
+        let recoveryLimit = Double(Self.accuracyFloorUs) + effectiveSpeed * Self.recoverySeconds * 1_000_000
+        if !steadyState, Double(absError) > recoveryLimit {
             return CorrectionSchedule(reanchor: true)
         }
 
@@ -253,7 +265,10 @@ struct CorrectionPlanner {
         let desiredCorrectionsPerSec = abs(framesError) / targetSeconds
         let maxCorrectionsPerSec = sampleRateF * maxSpeedCorrection
         let correctionsPerSec = min(desiredCorrectionsPerSec, maxCorrectionsPerSec)
-        let intervalFrames = UInt32((sampleRateF / correctionsPerSec).rounded(.toNearestOrAwayFromZero))
+        let intervalFrames = max(
+            UInt32(min(Double(UInt32.max), ceil(sampleRateF / correctionsPerSec))),
+            Self.minimumInterval(sampleRate: sampleRate)
+        )
 
         if errorMicroseconds > 0 {
             return CorrectionSchedule(dropEveryNFrames: max(intervalFrames, 1))

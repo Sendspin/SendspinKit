@@ -24,10 +24,10 @@ struct AudioRenderStateTests {
         state.correctionSchedule = CorrectionSchedule(dropEveryNFrames: 2)
         state.dropCounter = 2
 
-        #expect(render(&state, frames: 4) == [1, 3, 4, 6])
-        expectCursor(state, consumed: 6)
-        #expect(state.flowDiagnostics.correctionDrops == 2)
-        #expect(state.pcmRingBuffer.availableToRead == 0)
+        #expect(render(&state, frames: 4) == [1, 3, 4, 5])
+        expectCursor(state, consumed: 5)
+        #expect(state.flowDiagnostics.correctionDrops == 1)
+        #expect(state.pcmRingBuffer.availableToRead == frameSize)
     }
 
     @Test func insertsRepeatLastSampleAcrossCallbacksWithoutAdvancingCursor() {
@@ -36,8 +36,8 @@ struct AudioRenderStateTests {
         state.correctionSchedule = CorrectionSchedule(insertEveryNFrames: 2)
         state.insertCounter = 2
 
-        #expect(render(&state, frames: 3) == [1, 1, 2])
-        #expect(render(&state, frames: 3) == [2, 3, 3])
+        #expect(render(&state, frames: 1) == [1])
+        #expect(render(&state, frames: 3) == [1, 2, 3])
         expectCursor(state, consumed: 3)
         #expect(state.pcmRingBuffer.availableToRead == 0)
         #expect(state.underrunCount == 0)
