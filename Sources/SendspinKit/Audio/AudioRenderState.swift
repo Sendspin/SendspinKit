@@ -44,6 +44,7 @@ struct AudioRenderState: @unchecked Sendable {
 
     mutating func clearPCM(fromTimestamp timestamp: Int64) {
         guard frameSize > 0, sampleRate > 0 else { return }
+        replacementFloor = nil
         if let committedEnd, committedSampleRate > 0 {
             replacementFloor = (committedEnd.serverTime, committedEnd.remainder, committedSampleRate)
         }

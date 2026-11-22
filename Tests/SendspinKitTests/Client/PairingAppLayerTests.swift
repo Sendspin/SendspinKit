@@ -17,7 +17,9 @@ struct PairingAppLayerTests {
         let abort = try await waitForMessage(session.server, type: PairAbortMessage.typeString)
         #expect(try JSONDecoder().decode(PairAbortMessage.self, from: abort).payload.reason == .userCancelled)
         #expect(session.client.currentPairing?.id == attempt.id)
-        #expect(session.client.currentPairing?.phase == .ended(.userCancelled))
+        #expect(await waitUntil { await MainActor.run {
+            session.client.currentPairing?.phase == .ended(.userCancelled)
+        } })
         #expect(session.client.connection != nil)
         await session.client.disconnect()
     }
@@ -35,7 +37,9 @@ struct PairingAppLayerTests {
         #expect(try JSONDecoder().decode(PairAbortMessage.self, from: abort).payload.reason == .userCancelled)
         #expect(session.client.connection === primary)
         #expect(session.client.currentPairing?.id == attempt.id)
-        #expect(session.client.currentPairing?.phase == .ended(.userCancelled))
+        #expect(await waitUntil { await MainActor.run {
+            session.client.currentPairing?.phase == .ended(.userCancelled)
+        } })
         await session.client.disconnect()
     }
 
@@ -229,7 +233,13 @@ struct PairingAppLayerTests {
         try await server.establishSession(activities: [], activeRoles: [])
         try await accepted
         try await activatePairing(server)
-        #expect(await waitUntil { await MainActor.run { client.currentPairing != nil } })
+        #expect(await waitUntil { @MainActor in
+            guard let snapshot = client.currentPairing, snapshot.phase == .pending,
+                  let connection = client.connection else { return false }
+            let owned = await connection.pairingAttemptSnapshot()
+            let activities = await connection.activities
+            return owned?.id == snapshot.id && activities.contains(.pairing)
+        })
         return Session(client: client, server: server, events: events)
     }
 

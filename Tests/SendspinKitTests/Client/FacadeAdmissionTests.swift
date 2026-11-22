@@ -244,7 +244,7 @@ struct FacadeAdmissionTests {
             try #require(await waitUntil { await side.activities == [.playback] })
         }
         #expect(client.connection === side)
-        #expect(client.currentActivities == [.playback])
+        #expect(await waitUntil { await MainActor.run { client.currentActivities == [.playback] } })
         await client.disconnect()
     }
 

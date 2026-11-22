@@ -238,6 +238,7 @@ actor SpyAudioOutput: AudioOutput {
     }
 
     func start(format: AudioFormatSpec, codecHeader _: Data?) throws {
+        decoderFormat = format
         recordedCalls.append("start(\(format.codec))")
         let capturedError = forcedStartThrow
         if shouldBlockNextStart {

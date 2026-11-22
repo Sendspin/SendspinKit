@@ -31,6 +31,23 @@ struct PCMRecoveryTests {
         return output
     }
 
+    @Test(arguments: [false, true])
+    func repeatedUnrenderedCutsRecomputeRetainedFloor(shortenedPrefix: Bool) {
+        var state = state()
+        defer { state.deallocateResources() }
+        state.timeSnapshot = nil
+        if shortenedPrefix {
+            enqueue([1, 2], at: 1_000_000, into: &state)
+        }
+        enqueue([11, 12, 13], at: 1_010_000, into: &state)
+        enqueue([21, 22, 23], at: 1_020_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_020_000)
+        state.clearPCM(fromTimestamp: 1_010_000)
+        enqueue([31, 32, 33], at: 1_010_000, into: &state)
+        let expected: [Int16] = shortenedPrefix ? [1, 2, 31, 32, 33] : [31, 32, 33]
+        #expect(render(&state, now: 1_000_000, frames: expected.count) == expected)
+    }
+
     @Test(arguments: [0, 250_000])
     func partialClearCommittedEndpointRetainsFractionAcrossRateChange(outputDelay: Int64) {
         var state = state(rate: 44_100)

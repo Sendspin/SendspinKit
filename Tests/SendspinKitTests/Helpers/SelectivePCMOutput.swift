@@ -13,6 +13,40 @@ actor SelectivePCMOutput: AudioOutput {
     private(set) var partialClears = 0
     private(set) var fullClears = 0
     private(set) var stops = 0
+    private var blockedTimestamp: Int64?
+    private var submissionWaiter: OutputDeviceLiveWaiter?
+    private(set) var suspendedTimestamp: Int64?
+    private(set) var submittedTimestamps: [Int64] = []
+
+    func suspendSubmission(at timestamp: Int64) {
+        blockedTimestamp = timestamp
+    }
+
+    func releaseSubmission() {
+        submissionWaiter?.resume()
+    }
+
+    func playPCM(
+        _ pcm: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?,
+        timelineAdjustmentUs: Int64?, receiptSegment: MediaReceiptSegment?
+    ) async throws {
+        if blockedTimestamp == serverTimestamp {
+            blockedTimestamp = nil
+            let waiter = OutputDeviceLiveWaiter()
+            submissionWaiter = waiter
+            suspendedTimestamp = serverTimestamp
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiter.install($0) }
+            } onCancel: {
+                waiter.resume()
+            }
+            submissionWaiter = nil
+            suspendedTimestamp = nil
+        }
+        guard receiptSegment?.contains(serverTimestamp) ?? true else { return }
+        playPCM(pcm, serverTimestamp: serverTimestamp, playTimeMicroseconds: playTimeMicroseconds, timelineAdjustmentUs: timelineAdjustmentUs)
+    }
+
     var telemetrySnapshot: AudioPlayer.TelemetrySnapshot {
         AudioPlayer.TelemetrySnapshot(
             cursorMicroseconds: 0, sampleRate: storage.state.sampleRate, syncErrorUs: 0,
@@ -32,8 +66,13 @@ actor SelectivePCMOutput: AudioOutput {
         isPlaying = true
     }
 
+    private var backendHoldUs: Int64 = 0
+    func setBackendHold(_ microseconds: Int64) {
+        backendHoldUs = microseconds
+    }
+
     func pipelineLatencyMicroseconds() -> Int64 {
-        0
+        backendHoldUs
     }
 
     func startupLeadMicroseconds() -> Int64 {
@@ -71,6 +110,7 @@ actor SelectivePCMOutput: AudioOutput {
             timelineAdjustmentUs: timelineAdjustmentUs
         )
         handoffs += 1
+        submittedTimestamps.append(serverTimestamp)
     }
 
     func clearBuffer() {
