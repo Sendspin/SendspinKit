@@ -2,10 +2,11 @@ import Foundation
 
 @MainActor
 extension SendspinClient {
-    func setupOwnsConnection(_ candidate: SendspinConnection, epoch: Int) -> Bool {
-        !isTerminated && !Task.isCancelled && sessionEpoch == epoch
+    func setupOwnsConnection(_ candidate: SendspinConnection, validity: SessionValidityToken) -> Bool {
+        !isTerminated && !Task.isCancelled && validity.isValid
             && admissionCoordinator.contains(id: candidate.admissionID)
-            && (connection === candidate || pairingConnection === candidate)
+            && ((connection === candidate && sessionValidity === validity)
+                || (pairingConnection === candidate && pairingSessionValidity === validity))
     }
 
     func abandonSetup(_ candidate: SendspinConnection, validity: SessionValidityToken) async {

@@ -52,8 +52,12 @@ for SwiftUI.
   actual init-send reservation, survives an in-flight clear, and reconciles completion by attempt identity.
   A terminal primary retires only itself: an admitted side retains its transport, attempt, gate,
   delivery token and drain when promoted. Explicit client disconnect/close still retires both.
-  Every post-install setup suspension revalidates epoch, identity and admitted membership before
-  facade publication or drain assignment; abandoned setup invalidates and shuts down only its owner.
+  Pre-install setup uses an epoch claim; installed setup instead revalidates admitted identity and
+  its live validity token after every suspension. Projection promotion/demotion preserves that authority.
+  Completion uses the current slot, preserves transferred drains and never publishes side state over
+  a newer primary. Abandoned setup invalidates and shuts down only its owner. If a survivor terminates
+  while its promotion snapshot is pending, failed promotion finalizes an ownerless facade exactly once
+  without clearing a newer owner.
   Competing handshakes use one provisional slot; the first activation has an absolute deadline of
   the smaller of the configured timeout and thirty seconds. Unsupported-method retries after the
   first activation use the ordinary phase timeout. The future device-wide pairing window is separate

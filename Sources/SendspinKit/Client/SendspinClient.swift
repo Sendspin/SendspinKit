@@ -171,6 +171,8 @@ public final class SendspinClient {
         .makeProductionOutput
     @ObservationIgnored var activationSleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     @ObservationIgnored var initialStateWillPublish: (@Sendable () async -> Void)?
+    @ObservationIgnored var survivorSnapshotWillRead: (@Sendable () async -> Void)?
+    @ObservationIgnored var survivorPromotionDidFinish: (@Sendable () async -> Void)?
     @ObservationIgnored var artworkObserverWillApply: (@Sendable () async -> Void)?
     @ObservationIgnored var artworkObserverDidApply: (@Sendable () async -> Void)?
     @ObservationIgnored var clockSyncNow: @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() }
@@ -980,8 +982,7 @@ public final class SendspinClient {
 
         await completeConnectionSetup(
             newConnection, context: SetupCompletionContext(
-                validity: validity, setupEpoch: setupEpoch,
-                installAsPairingSide: installAsPairingSide, negotiation: negotiation,
+                validity: validity, negotiation: negotiation,
                 outcomePairing: outcomePairing, outcomeActiveRoles: outcomeActiveRoles,
                 outcomeServerId: outcomeServerId, outcomeActivities: outcomeActivities
             )
@@ -990,8 +991,6 @@ public final class SendspinClient {
 
     private struct SetupCompletionContext {
         let validity: SessionValidityToken
-        let setupEpoch: Int
-        let installAsPairingSide: Bool
         let negotiation: SessionFormatNegotiation
         let outcomePairing: PairingDirective?
         let outcomeActiveRoles: Set<VersionedRole>
@@ -1004,14 +1003,12 @@ public final class SendspinClient {
         context: SetupCompletionContext
     ) async {
         let validity = context.validity
-        let setupEpoch = context.setupEpoch
-        let installAsPairingSide = context.installAsPairingSide
         let negotiation = context.negotiation
         let outcomePairing = context.outcomePairing
         let outcomeActiveRoles = context.outcomeActiveRoles
         let outcomeServerId = context.outcomeServerId
         let outcomeActivities = context.outcomeActivities
-        guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+        guard setupOwnsConnection(newConnection, validity: validity) else {
             await abandonSetup(newConnection, validity: validity)
             return
         }
@@ -1020,68 +1017,68 @@ public final class SendspinClient {
         // complete so the live reader cannot race the initial activation replay.
         if let outcomePairing {
             await newConnection.prepareInitialPairingActivation(outcomePairing)
-            guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+            guard setupOwnsConnection(newConnection, validity: validity) else {
                 await abandonSetup(newConnection, validity: validity)
                 return
             }
         }
         await newConnection.start()
-        guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+        guard setupOwnsConnection(newConnection, validity: validity) else {
             await abandonSetup(newConnection, validity: validity)
             return
         }
         if !outcomeActiveRoles.isEmpty {
             await initialStateWillPublish?()
-            guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+            guard setupOwnsConnection(newConnection, validity: validity) else {
                 await abandonSetup(newConnection, validity: validity)
                 return
             }
             try? await newConnection.sendClientState()
-            guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+            guard setupOwnsConnection(newConnection, validity: validity) else {
                 await abandonSetup(newConnection, validity: validity)
                 return
             }
         }
-        if !installAsPairingSide {
+        if connection === newConnection {
             let snapshot = await newConnection.pairingAttemptSnapshot()
-            guard setupOwnsConnection(newConnection, epoch: setupEpoch) else {
+            guard setupOwnsConnection(newConnection, validity: validity) else {
                 await abandonSetup(newConnection, validity: validity)
                 return
             }
-            if let snapshot {
+            if connection === newConnection, let snapshot {
                 updateCurrentPairing(snapshot)
             }
         }
 
         // Drain control events without retaining the client: upgrade weak `self` per event.
         // Otherwise a parked task prevents deinit and its cleanup safety net.
-        guard !installAsPairingSide else { return }
-        drainConnectionEventsTask = Task { [weak self] in
-            guard newConnection === self?.connection else { return }
-            if let sequence = self?.audioOutputSnapshotSequence,
-               sequence > negotiation.outputSnapshotSequence,
-               let currentAudioOutput = self?.currentAudioOutput {
-                await newConnection.receiveAudioOutputSnapshot(
-                    currentAudioOutput,
-                    sequence: sequence
-                )
-            }
-            for await event in newConnection.events {
-                // The event left the control buffer regardless of what we do with it.
-                newConnection.controlSink.decrementDepth()
+        guard connection === newConnection else { return }
+        if drainConnectionEventsTask == nil {
+            drainConnectionEventsTask = Task { [weak self] in
+                guard newConnection === self?.connection else { return }
+                if let sequence = self?.audioOutputSnapshotSequence,
+                   sequence > negotiation.outputSnapshotSequence,
+                   let currentAudioOutput = self?.currentAudioOutput {
+                    await newConnection.receiveAudioOutputSnapshot(
+                        currentAudioOutput,
+                        sequence: sequence
+                    )
+                }
+                for await event in newConnection.events {
+                    // The event left the control buffer regardless of what we do with it.
+                    newConnection.controlSink.decrementDepth()
 
-                guard let self else { return }
-                // Identity guard: if connection was replaced, ignore this stale event.
-                guard newConnection === connection || newConnection === pairingConnection else { return }
-                if newConnection === connection {
-                    applyConnectionEvent(event)
-                } else {
-                    applyPairingConnectionEvent(event)
+                    guard let self else { return }
+                    // Identity guard: if connection was replaced, ignore this stale event.
+                    guard newConnection === connection || newConnection === pairingConnection else { return }
+                    if newConnection === connection {
+                        applyConnectionEvent(event)
+                    } else {
+                        applyPairingConnectionEvent(event)
+                    }
                 }
             }
         }
-
-        guard !installAsPairingSide else { return }
 
         // Set should-emit-raw-audio flag
         shouldEmitRawAudio = playerConfig?.emitRawAudioEvents ?? false
@@ -1504,10 +1501,20 @@ public final class SendspinClient {
             primaryActivationGate = nil
             sessionEpoch += 1
             let epoch = sessionEpoch
+            let snapshotWillRead = survivorSnapshotWillRead
+            let promotionDidFinish = survivorPromotionDidFinish
             Task { @MainActor [weak self] in
+                await snapshotWillRead?()
                 let snapshot = await side.projectionSnapshot()
-                guard let self, !isTerminated, sessionEpoch == epoch, connection == nil,
-                      pairingConnection === side, admissionCoordinator.contains(id: side.admissionID) else { return }
+                guard let self, !isTerminated else { return }
+                guard sessionEpoch == epoch, connection == nil,
+                      pairingConnection === side, admissionCoordinator.contains(id: side.admissionID) else {
+                    if connection == nil, pairingConnection == nil {
+                        applyDisconnected(reason: reason)
+                    }
+                    await promotionDidFinish?()
+                    return
+                }
                 connection = side
                 drainConnectionEventsTask = pairingConnectionDrainTask
                 sessionValidity = pairingSessionValidity
@@ -1521,6 +1528,7 @@ public final class SendspinClient {
                 primaryDataDelivery?.promoteToPrimary()
                 applyPromotedProjection(snapshot)
                 updateConnectionState(.connected)
+                await promotionDidFinish?()
             }
             return
         }

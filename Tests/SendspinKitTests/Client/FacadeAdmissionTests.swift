@@ -182,6 +182,141 @@ struct FacadeAdmissionTests {
         #expect(await old.lifecycle == .stopped)
     }
 
+    @Test("Suspended side setup follows retained ownership across promotion and demotion", arguments: [false, true])
+    func suspendedSideSetupFollowsOwnership(_ demote: Bool) async throws {
+        let client = try makeTestClient()
+        let primaryServer = try await connectClient(client, activities: demote ? [] : [.playback])
+        let originalPrimary = try #require(client.connection)
+        let suspension = AdmissionSuspensionGate()
+        client.initialStateWillPublish = { await suspension.wait() }
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let accepting = Task { try await client.acceptConnection(transport) }
+        try await server.establishSession(activities: [], activeRoles: [.metadataV1])
+        try #require(await waitUntil { await suspension.entered })
+        let side = try #require(client.pairingConnection)
+        let validity = try #require(client.pairingSessionValidity)
+        let activationGate = try #require(client.pairingActivationGate)
+        let drain = try #require(client.pairingConnectionDrainTask)
+        if demote {
+            try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
+        } else {
+            await primaryServer.transport.disconnect()
+        }
+        try #require(await waitUntil { await MainActor.run { client.connection === side } })
+        client.initialStateWillPublish = nil
+        var replacementDrain: Task<Void, Never>?
+        if demote {
+            try await server.sendActivation(activities: [], activeRoles: [.metadataV1])
+            try #require(await waitUntil { await side.activities.isEmpty })
+            try await primaryServer.sendActivation(activities: [.playback], activeRoles: [])
+            try #require(await waitUntil { await MainActor.run { client.connection === originalPrimary } })
+            replacementDrain = client.drainConnectionEventsTask
+            #expect(client.pairingConnection === side)
+        }
+        await suspension.release()
+        try await accepting.value
+        #expect(validity.isValid)
+        #expect(client.admissionCoordinator.contains(id: side.admissionID))
+        #expect(await transport.disconnectCalled == false)
+        if demote {
+            #expect(client.connection === originalPrimary)
+            #expect(client.drainConnectionEventsTask == replacementDrain)
+            #expect(client.pairingConnectionDrainTask == drain)
+            #expect(client.pairingSessionValidity === validity)
+            #expect(client.pairingActivationGate === activationGate)
+            #expect(client.currentActivities == [.playback])
+        } else {
+            #expect(client.connection === side)
+            #expect(client.drainConnectionEventsTask == drain)
+            #expect(client.sessionValidity === validity)
+            #expect(client.primaryActivationGate === activationGate)
+        }
+        try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
+        try #require(await waitUntil { await side.activities == [.playback] })
+        #expect(client.connection === side)
+        #expect(client.currentActivities == [.playback])
+        await client.disconnect()
+    }
+
+    @Test("Failed survivor promotion finalizes only an ownerless facade", arguments: [false, true])
+    func failedSurvivorPromotionFinalizesDisconnection(_ replace: Bool) async throws {
+        let client = try makeTestClient()
+        let events = Task { () -> [ClientEvent] in
+            var collected: [ClientEvent] = []
+            for await event in client.events() {
+                collected.append(event)
+            }
+            return collected
+        }
+        let primaryServer = try await connectClient(client, activities: [.playback])
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        async let accepted: Void = client.acceptConnection(transport)
+        try await server.establishSession(activities: [], activeRoles: [])
+        try await accepted
+        let side = try #require(client.pairingConnection)
+        let validity = try #require(client.pairingSessionValidity)
+        client.playerStreamActive = true
+        client.artworkStreamActive = true
+        let suspension = AdmissionSuspensionGate()
+        client.survivorSnapshotWillRead = { await suspension.wait() }
+        let completed = AdmissionSuspensionGate()
+        client.survivorPromotionDidFinish = { await completed.release() }
+        await primaryServer.transport.disconnect()
+        try #require(await waitUntil { await suspension.entered })
+        await transport.disconnect()
+        let peerCloseCount = await transport.disconnectCallCount
+        try #require(await waitUntil { await MainActor.run { client.pairingConnection == nil } })
+        if replace {
+            _ = try await connectClient(client, activities: [.playback])
+            let replacement = try #require(client.connection)
+            let replacementDrain = client.drainConnectionEventsTask
+            let replacementValidity = client.sessionValidity
+            await suspension.release()
+            await completed.wait()
+            #expect(client.connection === replacement)
+            #expect(client.drainConnectionEventsTask == replacementDrain)
+            #expect(client.sessionValidity === replacementValidity)
+            #expect(client.connectionState == .connected)
+            #expect(client.currentActivities == [.playback])
+            await client.close()
+            let terminal = await events.value.filter {
+                if case .disconnected = $0 {
+                    true
+                } else {
+                    false
+                }
+            }
+            #expect(terminal.isEmpty)
+            return
+        }
+        await suspension.release()
+        await completed.wait()
+        try #require(await waitUntil { await MainActor.run { client.connectionState == .disconnected } })
+        #expect(client.connection == nil)
+        #expect(client.pairingConnection == nil)
+        #expect(client.currentServerId == nil)
+        #expect(client.currentActivities.isEmpty)
+        #expect(client.currentStreamFormat == nil)
+        #expect(!client.playerStreamActive)
+        #expect(!client.artworkStreamActive)
+        #expect(client.drainConnectionEventsTask == nil)
+        #expect(client.pairingConnectionDrainTask == nil)
+        #expect(!validity.isValid)
+        #expect(await side.lifecycle == .stopped)
+        #expect(await transport.disconnectCallCount == peerCloseCount + 1)
+        await client.close()
+        let terminal = await events.value.filter {
+            if case .disconnected = $0 {
+                true
+            } else {
+                false
+            }
+        }
+        #expect(terminal.count == 1)
+    }
+
     @Test("First activation is bounded at thirty seconds and expiry releases the provisional slot")
     func firstActivationDeadlineReleasesCandidate() async throws {
         let client = try makeTestClient(handshakeTimeout: HandshakeDriver.firstActivationTimeout * 2)
