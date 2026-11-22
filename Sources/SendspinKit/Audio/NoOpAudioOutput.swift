@@ -68,6 +68,7 @@ actor NoOpAudioOutput: AudioOutput {
     ) async throws {}
 
     func clearBuffer() {}
+    func clearBuffer(fromTimestamp _: Int64) {}
 
     func setVolume(_: Float) {}
 

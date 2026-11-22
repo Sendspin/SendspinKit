@@ -331,6 +331,7 @@ extension SendspinConnection {
             if playerStreamActive {
                 controlSink.enqueue(.streamEnded(roles: [StreamRole.player.rawValue]))
             }
+            audioReceipts.clear(fromTimestamp: nil)
             playerStreamActive = false
             announcedPlayerStream = nil
             playerStartState = .none
@@ -1616,20 +1617,29 @@ extension SendspinConnection {
         let roles = message.payload.roles
 
         if roles == nil || roles?.contains("player") == true {
-            audioEngine.commands.enqueue(.streamClear(roles: roles))
+            audioReceipts.clear(fromTimestamp: message.payload.fromTimestamp)
+            audioEngine.commands.enqueue(.streamClear(roles: roles, fromTimestamp: message.payload.fromTimestamp))
         }
         if roles == nil || roles?.contains("visualizer") == true {
-            resetVisualizerDelivery(resetTimestampFloor: true)
+            visualizerReceipts.clear(fromTimestamp: message.payload.fromTimestamp)
+            if let cutoff = message.payload.fromTimestamp {
+                visualizerTimestampFloor = cutoff
+                dataDelivery?.discardInvalidVisualizer()
+                visualizerDelivery?.discardInvalid()
+            } else {
+                resetVisualizerDelivery(resetTimestampFloor: true)
+            }
         }
         // stream/clear invalidates queued visualizer frames without ending the negotiated stream.
 
-        controlSink.enqueue(.streamCleared(roles: roles))
+        controlSink.enqueue(.streamCleared(roles: roles, fromTimestamp: message.payload.fromTimestamp))
     }
 
     func handleStreamEnd(_ message: StreamEndMessage) async {
         let endedRoles = message.payload.roles
 
         if endedRoles == nil || endedRoles?.contains("player") == true {
+            audioReceipts.clear(fromTimestamp: nil)
             playerStreamActive = false
             audioEngine.enqueueStreamEnd(roles: endedRoles)
             announcedPlayerStream = nil
@@ -1734,11 +1744,12 @@ extension SendspinConnection {
         await recordArrivalDelay(message: message, arrival: arrival)
 
         if emitRawAudio {
-            let chunk = AudioChunk(
+            var chunk = AudioChunk(
                 data: message.data,
                 serverTimestamp: message.timestamp,
                 sendAhead: message.sendAhead
             )
+            chunk.receiptSegment = audioReceipts.current
             if let dataDelivery {
                 dataDelivery.yieldAudioIfValid(chunk, validity: validity)
             } else {
@@ -1942,19 +1953,21 @@ extension SendspinConnection {
             Log.client.warning("Discarding stale visualizer binary")
             return
         }
-        if let floor = visualizerTimestampFloor, localDisplayTime < floor {
+        if let floor = visualizerTimestampFloor, message.timestamp < floor {
             Log.client.warning("Discarding out-of-order visualizer binary")
             return
         }
-        visualizerTimestampFloor = localDisplayTime
+        visualizerTimestampFloor = message.timestamp
         guard publishedAvailability else { return }
-        let visualizerData = VisualizerFrame(
+        var visualizerData = VisualizerFrame(
             type: type,
             data: message.data,
             presentationTime: PresentationInstant(rawMicroseconds: localDisplayTime),
+            serverTimestamp: message.timestamp,
             configuration: configuration,
             validity: visualizerFrameValidity
         )
+        visualizerData.receiptSegment = visualizerReceipts.current
         if let dataDelivery {
             dataDelivery.offerVisualizerIfValid(visualizerData, validity: validity)
         } else if let visualizerDelivery {
@@ -1965,6 +1978,7 @@ extension SendspinConnection {
     }
 
     private func resetVisualizerDelivery(resetTimestampFloor: Bool) {
+        visualizerReceipts.clear(fromTimestamp: nil)
         visualizerFrameValidity.invalidate()
         visualizerFrameValidity = VisualizerFrameValidity()
         if let dataDelivery {

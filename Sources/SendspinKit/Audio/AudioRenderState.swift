@@ -15,6 +15,9 @@ struct AudioRenderState: @unchecked Sendable {
     private var renderLocalRemainder: Int64 = 0
     private var needsPlacement = false
     private var acceptedEnd: PCMTimestampSpan?
+    private var committedEnd: PCMTimestampSpan?
+    private var committedSampleRate = 0
+    var replacementFloor: (time: Int64, remainder: Int64, rate: Int)?
 
     init(pcmRingBuffer: PCMRingBuffer) {
         self.pcmRingBuffer = pcmRingBuffer
@@ -26,6 +29,8 @@ struct AudioRenderState: @unchecked Sendable {
         pcmRingBuffer.reset()
         timestampSpans.reset()
         acceptedEnd = nil
+        committedEnd = nil
+        replacementFloor = nil
         mappingGeneration &+= 1
         cursorMicroseconds = 0
         cursorRemainder = 0
@@ -39,11 +44,23 @@ struct AudioRenderState: @unchecked Sendable {
 
     mutating func clearPCM(fromTimestamp timestamp: Int64) {
         guard frameSize > 0, sampleRate > 0 else { return }
+        if let committedEnd, committedSampleRate > 0 {
+            replacementFloor = (committedEnd.serverTime, committedEnd.remainder, committedSampleRate)
+        }
         let discarded = timestampSpans.discardChunks(from: timestamp, frameSize: frameSize, ring: &pcmRingBuffer)
         flowDiagnostics.clearedFrames += Int64(discarded)
         acceptedEnd = timestampSpans.end
         if let end = acceptedEnd {
             acceptedEnd?.advance(end.frames, sampleRate: sampleRate)
+        }
+        if let end = acceptedEnd {
+            let retained = (time: end.serverTime, remainder: end.remainder, rate: sampleRate)
+            if replacementFloor.map({ floor in
+                retained.time > floor
+                    .time || (retained.time == floor.time && retained.remainder * Int64(floor.rate) > floor.remainder * Int64(retained.rate))
+            }) ?? true {
+                replacementFloor = retained
+            }
         }
         if let first = timestampSpans.first {
             cursorMicroseconds = first.serverTime
@@ -61,7 +78,28 @@ struct AudioRenderState: @unchecked Sendable {
     @discardableResult
     mutating func enqueuePCM(_ data: Data, serverTimestamp: Int64, localPlayTime _: Int64? = nil, timelineAdjustmentUs: Int64? = nil) -> Int {
         guard frameSize > 0, sampleRate > 0 else { return 0 }
-        let frames = min(data.count / frameSize, pcmRingBuffer.availableToWrite / frameSize)
+        let availableFrames = data.count / frameSize
+        let skipped: Int
+        if let floor = replacementFloor {
+            let delta = floor.time.saturatingSubtracting(serverTimestamp)
+            if delta < 0 {
+                skipped = 0
+            } else {
+                let rate = Int64(sampleRate)
+                let whole = delta.multipliedReportingOverflow(by: rate)
+                let fractional = (floor.remainder * rate + Int64(floor.rate) - 1) / Int64(floor.rate)
+                let numerator = whole.partialValue.addingReportingOverflow(fractional)
+                if whole.overflow || numerator.overflow {
+                    skipped = availableFrames
+                } else {
+                    let frames = numerator.partialValue / 1_000_000 + (numerator.partialValue % 1_000_000 == 0 ? 0 : 1)
+                    skipped = min(availableFrames, Int(frames))
+                }
+            }
+        } else {
+            skipped = 0
+        }
+        let frames = min(availableFrames - skipped, pcmRingBuffer.availableToWrite / frameSize)
         guard frames > 0 else { return 0 }
         // Reject an unrepresentable source endpoint before writing either bounded store.
         let duration = Int64(frames) * 1_000_000
@@ -71,6 +109,10 @@ struct AudioRenderState: @unchecked Sendable {
             frames: frames, serverTime: serverTimestamp, originalTimestamp: serverTimestamp, timelineAdjustmentUs: timelineAdjustmentUs,
             generation: mappingGeneration
         )
+        if skipped > 0 {
+            span.frames += skipped
+            span.advance(skipped, sampleRate: sampleRate)
+        }
         let continuous = acceptedEnd.map { PCMTimestampSpans.isContinuous(span, after: $0, sampleRate: sampleRate) } ?? false
         if continuous, let acceptedEnd {
             span.serverTime = acceptedEnd.serverTime
@@ -84,7 +126,7 @@ struct AudioRenderState: @unchecked Sendable {
             }
         }
         let written = data.withUnsafeBytes { bytes in
-            pcmRingBuffer.write(from: bytes.baseAddress!, count: frames * frameSize)
+            pcmRingBuffer.write(from: bytes.baseAddress! + skipped * frameSize, count: frames * frameSize)
         }
         timestampSpans.append(span, sampleRate: sampleRate)
         acceptedEnd = span
@@ -361,6 +403,11 @@ struct AudioRenderState: @unchecked Sendable {
                 pcmRingBuffer.read(into: dest + outOffset, count: fs)
                 memcpy(lastFrameStorage.baseAddress!, dest + outOffset, fs)
                 lastFrameValid = true
+                if var renderedEnd = timestampSpans.first {
+                    renderedEnd.advance(1, sampleRate: sampleRate)
+                    committedEnd = renderedEnd
+                    committedSampleRate = sampleRate
+                }
                 consumeTimestamp(1)
                 checkEligibility = needsPlacement
                 advanceRenderTime(1)

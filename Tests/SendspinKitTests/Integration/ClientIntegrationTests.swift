@@ -887,7 +887,7 @@ struct ClientIntegrationTests {
         try await mock.injectText(streamClearJSON())
 
         let event = await eventTask.value
-        #expect(event == .streamCleared(roles: nil))
+        #expect(event == .streamCleared(roles: nil, fromTimestamp: nil))
 
         await client.disconnect()
     }

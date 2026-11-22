@@ -605,7 +605,9 @@ actor AudioPlayer {
         guard queueIdentity == identity, audioQueue != nil, _isPlaying else {
             throw AudioPlayerError.notStarted
         }
+        let replacementFloor = lockedState.withLock { $0.replacementFloor }
         try prepareHardwareQueue(format: format)
+        lockedState.withLock { $0.replacementFloor = replacementFloor }
         try startPrepared()
         switched = true
     }
@@ -632,11 +634,25 @@ actor AudioPlayer {
         playTimeMicroseconds: Int64? = nil,
         timelineAdjustmentUs: Int64? = nil
     ) async throws {
+        try await playPCM(
+            pcmData,
+            serverTimestamp: serverTimestamp,
+            playTimeMicroseconds: playTimeMicroseconds,
+            timelineAdjustmentUs: timelineAdjustmentUs,
+            receiptSegment: nil
+        )
+    }
+
+    func playPCM(
+        _ pcmData: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?,
+        timelineAdjustmentUs: Int64?, receiptSegment: MediaReceiptSegment?
+    ) async throws {
         guard audioQueue != nil, currentFormat != nil else {
             throw AudioPlayerError.notStarted
         }
 
         lockedState.withLock { state in
+            guard receiptSegment?.contains(serverTimestamp) ?? true else { return }
             state.prewarming = false
             let written = state.enqueuePCM(
                 pcmData, serverTimestamp: serverTimestamp, localPlayTime: playTimeMicroseconds,
@@ -871,6 +887,10 @@ actor AudioPlayer {
             state.flowDiagnostics.clearedFrames += Int64(state.pcmRingBuffer.availableToRead / max(1, state.frameSize))
             state.clearPCM()
         }
+    }
+
+    func clearBuffer(fromTimestamp: Int64) {
+        lockedState.withLock { $0.clearPCM(fromTimestamp: fromTimestamp) }
     }
 
     // MARK: - AudioQueue callback (runs on audio thread)

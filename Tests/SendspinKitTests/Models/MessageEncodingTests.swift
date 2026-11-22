@@ -267,7 +267,7 @@ struct MessageEncodingTests {
     @Test
     func streamClear_decodesWithRoles() throws {
         let json = """
-        {"type": "stream/clear", "payload": {"roles": ["player", "visualizer"]}}
+        {"type": "stream/clear", "payload": {"server_transmitted": 100, "roles": ["player", "visualizer"]}}
         """
         let data = try #require(json.data(using: .utf8))
         let message = try JSONDecoder().decode(StreamClearMessage.self, from: data)
@@ -282,7 +282,7 @@ struct MessageEncodingTests {
     @Test
     func streamClear_decodesWithoutRolesClearsAll() throws {
         let json = """
-        {"type": "stream/clear", "payload": {}}
+        {"type": "stream/clear", "payload": {"server_transmitted": 100}}
         """
         let data = try #require(json.data(using: .utf8))
         let message = try JSONDecoder().decode(StreamClearMessage.self, from: data)

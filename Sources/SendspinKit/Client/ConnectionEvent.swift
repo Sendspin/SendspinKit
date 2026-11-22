@@ -57,7 +57,7 @@ enum ConnectionEvent: Equatable {
     case streamEnded(roles: [String]?)
 
     /// Audio stream cleared (buffers flushed without ending), roles optional
-    case streamCleared(roles: [String]?)
+    case streamCleared(roles: [String]?, fromTimestamp: Int64?)
 
     /// Output delay changed (command from server)
     case outputDelayChanged(milliseconds: Int)

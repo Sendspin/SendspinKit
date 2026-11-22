@@ -100,6 +100,16 @@ public struct AudioChunk: Sendable, Equatable {
     public let serverTimestamp: Int64
     /// Server-reported lead time in microseconds, used for arrival-delay measurement only.
     public let sendAhead: UInt32
+    var receiptSegment: MediaReceiptSegment?
+
+    /// Check under the host's submission barrier; validity cannot retract committed audio.
+    public var isValid: Bool {
+        receiptSegment?.contains(serverTimestamp) ?? true
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.data == rhs.data && lhs.serverTimestamp == rhs.serverTimestamp && lhs.sendAhead == rhs.sendAhead
+    }
 
     public init(data: Data, serverTimestamp: Int64, sendAhead: UInt32 = 0) {
         self.data = data
@@ -236,24 +246,26 @@ public struct VisualizerFrame: Sendable, Equatable {
     public let configuration: VisualizerStreamConfiguration
 
     private let validity: VisualizerFrameValidity
+    public let serverTimestamp: Int64
+    var receiptSegment: MediaReceiptSegment?
 
     /// Whether this frame belongs to the active visualizer stream.
     /// Check immediately before presenting; a late frame can remain `isValid`.
     /// Lateness is scheduling eligibility, not stream lifetime.
     public var isValid: Bool {
-        validity.isValid
+        validity.isValid && (receiptSegment?.contains(serverTimestamp) ?? true)
     }
 
     /// Whether this frame may be submitted to a future display schedule at `instant`.
     /// The deadline check is intentionally separate from ``isValid`` at presentation.
     public func eligibilityForScheduling(at instant: PresentationInstant) -> Bool {
-        validity.isValid && presentationTime > instant
+        isValid && presentationTime > instant
     }
 
     /// Explicit payload comparison that excludes stream-generation lifetime.
     public func matchesPayload(_ other: VisualizerFrame) -> Bool {
         type == other.type && data == other.data && presentationTime == other.presentationTime
-            && configuration == other.configuration
+            && configuration == other.configuration && serverTimestamp == other.serverTimestamp
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -264,11 +276,13 @@ public struct VisualizerFrame: Sendable, Equatable {
         type: VisualizerType,
         data: Data,
         presentationTime: PresentationInstant,
+        serverTimestamp: Int64,
         configuration: VisualizerStreamConfiguration
     ) {
         self.type = type
         self.data = data
         self.presentationTime = presentationTime
+        self.serverTimestamp = serverTimestamp
         self.configuration = configuration
         validity = VisualizerFrameValidity()
     }
@@ -277,12 +291,14 @@ public struct VisualizerFrame: Sendable, Equatable {
         type: VisualizerType,
         data: Data,
         presentationTime: PresentationInstant,
+        serverTimestamp: Int64,
         configuration: VisualizerStreamConfiguration,
         validity: VisualizerFrameValidity
     ) {
         self.type = type
         self.data = data
         self.presentationTime = presentationTime
+        self.serverTimestamp = serverTimestamp
         self.configuration = configuration
         self.validity = validity
     }
@@ -395,7 +411,7 @@ public enum ClientEvent: Sendable, Equatable {
     ///
     /// `roles` contains the roles that were cleared, or `nil` if all roles
     /// were cleared (matching the wire format's semantics).
-    case streamCleared(roles: [String]?)
+    case streamCleared(roles: [String]?, fromTimestamp: Int64?)
     case groupUpdated(GroupInfo)
     case metadataReceived(TrackMetadata)
     case controllerStateUpdated(ControllerState)

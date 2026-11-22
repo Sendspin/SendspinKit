@@ -341,6 +341,10 @@ actor SpyAudioOutput: AudioOutput {
         }
     }
 
+    func clearBuffer(fromTimestamp: Int64) {
+        recordedCalls.append("clearBuffer(\(fromTimestamp))")
+    }
+
     func clearBuffer() {
         recordedCalls.append("clearBuffer()")
     }

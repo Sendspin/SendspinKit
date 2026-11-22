@@ -61,6 +61,13 @@ final class ConnectionDataDelivery: @unchecked Sendable {
         }
     }
 
+    func discardInvalidVisualizer() {
+        lock.withLock {
+            guard mode == .primary else { return }
+            visualizer.discardInvalid()
+        }
+    }
+
     func clearVisualizer() {
         lock.withLock {
             guard mode == .primary else { return }

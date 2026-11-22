@@ -286,8 +286,8 @@ private final class VisualizerAppModel {
                     if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                         clearPresentedVisualizer()
                     }
-                case let .streamCleared(roles):
-                    if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
+                case let .streamCleared(roles, fromTimestamp):
+                    if fromTimestamp == nil, roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                         clearPresentedVisualizer()
                     }
                 case let .paired(snapshot):

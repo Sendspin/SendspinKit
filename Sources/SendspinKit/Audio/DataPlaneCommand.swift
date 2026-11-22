@@ -108,7 +108,7 @@ enum DataPlaneCommand: Sendable {
     case chunkAtGenerationWithSendAhead(Data, ts: Int64, sendAhead: UInt32, generation: UInt64)
 
     /// Clear buffered audio for the given roles (nil = all roles).
-    case streamClear(roles: [String]?)
+    case streamClear(roles: [String]?, fromTimestamp: Int64? = nil)
 
     /// End the audio stream, truncating unplayed audio for the given roles (nil = all roles).
     case streamEnd(roles: [String]?)
@@ -165,6 +165,7 @@ extension DataPlaneCommand {
 
 /// Report emitted by the AudioEngine upward to the client for lifecycle and state transitions.
 enum EngineReport {
+    case backendLeadTime(Int)
     /// Audio stream started successfully with the applied format.
     case started(AudioFormatSpec, startGeneration: UInt64 = 0)
 

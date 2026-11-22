@@ -31,6 +31,53 @@ struct PCMRecoveryTests {
         return output
     }
 
+    @Test(arguments: [0, 250_000])
+    func partialClearCommittedEndpointRetainsFractionAcrossRateChange(outputDelay: Int64) {
+        var state = state(rate: 44_100)
+        defer { state.deallocateResources() }
+        state.outputDelayUs = outputDelay
+        state.timeSnapshot = nil
+        enqueue([11], at: 1_000_000, into: &state)
+        var first: [Int16] = [0]
+        first.withUnsafeMutableBytes {
+            _ = state.fillFrames(into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: $0.count)
+        }
+        #expect(first == [11])
+        state.clearPCM(fromTimestamp: 1_000_000)
+        state.sampleRate = 48_000
+        #expect(enqueue([21, 22, 23, 24], at: 1_000_000, into: &state) == 4)
+        #expect(state.timestampSpans.first?.serverTime == 1_000_041)
+        #expect(state.timestampSpans.first?.remainder == 32_000)
+        #expect(render(&state, now: 1_000_000, frames: 2, depth: 0) == [23, 24])
+    }
+
+    @Test func partialClearDropsReplacementThroughCommittedEnd() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        #expect(render(&state, now: 1_000_000, frames: 4, depth: 0) == [11, 12, 13, 14])
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([31, 32, 33, 34], at: 1_002_000, into: &state) == 4)
+        #expect(state.timestampSpans.first?.originalTimestamp == 1_002_000)
+        #expect(state.timestampSpans.first?.serverTime == 1_004_000)
+        #expect(render(&state, now: 1_004_000, frames: 2, depth: 0) == [33, 34])
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([41, 42], at: 1_004_000, into: &state) == 0)
+        state.clearPCM()
+        #expect(enqueue([51, 52], at: 1_004_000, into: &state) == 4)
+    }
+
+    @Test func partialClearRetainedStraddlerSuppressesReplacementPrefix() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([31, 32, 33, 34], at: 1_002_000, into: &state) == 4)
+        #expect(render(&state, now: 1_000_000, frames: 6, depth: 0) == [11, 12, 13, 14, 33, 34])
+    }
+
     @Test func partialClearPreservesOriginalStraddlingChunkAndRewindsReplacement() {
         var state = state()
         defer { state.deallocateResources() }

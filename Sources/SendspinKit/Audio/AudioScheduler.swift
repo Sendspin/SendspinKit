@@ -25,6 +25,11 @@ struct ScheduledChunk {
     /// Stream generation — incremented on format changes so the output loop
     /// can distinguish old-format from new-format chunks.
     let generation: UInt64
+    var receiptSegment: MediaReceiptSegment?
+
+    var isValid: Bool {
+        receiptSegment?.contains(originalTimestamp) ?? true
+    }
 }
 
 /// Actor managing timestamp-based audio playback scheduling
@@ -36,6 +41,7 @@ actor AudioScheduler {
     /// How far ahead of nominal play time chunks are released to the output ring.
     private let releaseLeadTimeUs: Int64
     private var queue: [ScheduledChunk] = []
+    private let receipts = MediaReceiptSegments()
     /// Index of the next chunk to consume. Using an index avoids O(n) shifts
     /// from `removeFirst()`. The prefix is compacted when it exceeds half the
     /// array to prevent unbounded growth.
@@ -79,14 +85,16 @@ actor AudioScheduler {
         serverTimestamp: Int64,
         playTimeMicroseconds: Int64,
         timelineAdjustmentUs: Int64? = nil,
-        generation: UInt64 = 0
+        generation: UInt64 = 0,
+        receiptSegment: MediaReceiptSegment? = nil
     ) {
         let chunk = ScheduledChunk(
             pcmData: pcm,
             playTimeMicroseconds: playTimeMicroseconds,
             originalTimestamp: serverTimestamp,
             timelineAdjustmentUs: timelineAdjustmentUs,
-            generation: generation
+            generation: generation,
+            receiptSegment: receiptSegment ?? receipts.current
         )
 
         // No queue size limit: the server already respects our buffer_capacity
@@ -204,10 +212,9 @@ actor AudioScheduler {
         }
     }
 
-    /// Clear all queued chunks. Values already yielded by AsyncStream are rejected by the
-    /// engine lifecycle token; the scheduler itself has no format commit gate.
-    func clear() {
-        queue.removeAll()
+    func clear(fromTimestamp: Int64? = nil) {
+        receipts.clear(fromTimestamp: fromTimestamp)
+        queue = Array(queue.dropFirst(readIndex).filter(\.isValid))
         readIndex = 0
     }
 

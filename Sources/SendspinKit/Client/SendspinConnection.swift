@@ -106,6 +106,8 @@ actor SendspinConnection {
     var visualizerStreamConfiguration: VisualizerStreamConfiguration?
     /// Invalidates queued public frames when the visualizer stream boundary advances.
     var visualizerFrameValidity = VisualizerFrameValidity()
+    let audioReceipts = MediaReceiptSegments()
+    let visualizerReceipts = MediaReceiptSegments()
     /// Local display timestamps must not rewind during an in-place stream/start.
     var visualizerTimestampFloor: Int64?
     var artworkStateSent = false
@@ -260,6 +262,7 @@ actor SendspinConnection {
     var playerStateSent = false
     var visualizerStateSent = false
     let requiredLeadTimeMs: Int
+    var backendLeadTimeMs = 0
     let minBufferMs: Int
     var derivedMinBufferMs: Int
     var arrivalDelaySamples: [Int64] = []

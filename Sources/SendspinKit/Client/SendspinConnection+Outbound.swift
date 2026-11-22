@@ -265,7 +265,7 @@ extension SendspinConnection {
                     muted: currentMuted,
                     outputDelayMs: currentOutputDelayMs,
                     supportedCommands: commands,
-                    requiredLeadTimeMs: requiredLeadTimeMs,
+                    requiredLeadTimeMs: max(requiredLeadTimeMs, backendLeadTimeMs),
                     minBufferMs: min(maxMinBufferMs, max(0, max(minBufferMs, derivedMinBufferMs))),
                     format: preferredPlayerFormat
                 )

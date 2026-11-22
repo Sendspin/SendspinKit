@@ -93,6 +93,11 @@ for SwiftUI.
   nothing. State preference publication is valid even when no stream is active; the server applies the
   preference to the next stream and does not start one in response. `stream/clear` clears buffers
   WITHOUT ending the stream (spec): mirrors and format survive it on both sides.
+  Partial clears carry raw server-clock `fromTimestamp` through ordered engine commands and both
+  clear events. Receipt segments invalidate only preceding chunks/frames starting at or after the
+  cut; retained straddlers and later replacement receipts stay valid. Frame configuration is per
+  receipt. Backend rendering tracks committed ends and trims replacement prefixes to prevent overlap;
+  external renderers must apply the same rule under their own final submission barrier.
 - **Pairing configuration has one runtime source of truth.** `PairingConfigurationRuntime` supplies
   the snapshot shared by handshake candidates and active sessions; updates do not rely on
   stale copies held by individual connections.

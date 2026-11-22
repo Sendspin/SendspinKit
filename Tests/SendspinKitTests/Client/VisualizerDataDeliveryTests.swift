@@ -420,6 +420,7 @@ struct VisualizerFrameDeliveryTests {
             type: .loudness,
             data: Data([1, 2]),
             presentationTime: PresentationInstant(rawMicroseconds: .max),
+            serverTimestamp: .max,
             configuration: configuration
         )
 
@@ -510,6 +511,7 @@ struct VisualizerFrameDeliveryTests {
             type: type,
             data: Data([byte]),
             presentationTime: PresentationInstant(rawMicroseconds: microseconds),
+            serverTimestamp: microseconds,
             configuration: configuration,
             validity: validity
         )
@@ -586,6 +588,7 @@ private func offerTrackedFrame(_ probe: ByteReleaseProbe, to mailbox: Visualizer
         type: .loudness,
         data: data,
         presentationTime: PresentationInstant(rawMicroseconds: .max),
+        serverTimestamp: .max,
         configuration: VisualizerStreamConfiguration(types: [.loudness], rateMax: 60)
     )
     mailbox.offer(value, now: PresentationInstant(rawMicroseconds: 0))

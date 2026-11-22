@@ -159,6 +159,11 @@ extension SendspinConnection {
 
     func applyEngineReport(_ report: EngineReport) async {
         switch report {
+        case let .backendLeadTime(milliseconds):
+            guard milliseconds > backendLeadTimeMs else { return }
+            backendLeadTimeMs = milliseconds
+            try? await publishClientState()
+
         case let .operationalState(state):
             clientOperationalState = state
             controlSink.enqueue(.operationalState(state))
@@ -262,6 +267,8 @@ extension SendspinConnection {
 
         // Invalidate both the session and any queued visualizer frames.
         validity.invalidate()
+        audioReceipts.clear(fromTimestamp: nil)
+        visualizerReceipts.clear(fromTimestamp: nil)
         visualizerFrameValidity.invalidate()
         if let dataDelivery {
             dataDelivery.clearVisualizer()
@@ -318,6 +325,8 @@ extension SendspinConnection {
         stopOutputFormatNegotiation()
         lifecycle = .stopped
         validity.invalidate()
+        audioReceipts.clear(fromTimestamp: nil)
+        visualizerReceipts.clear(fromTimestamp: nil)
         visualizerFrameValidity.invalidate()
         if let lease = pairingProtectionLease {
             pairingProtectionLease = nil

@@ -668,9 +668,17 @@ protocol AudioOutput: Actor, Sendable {
     /// Queue a PCM chunk for playback at the given server timestamp and effective local play time.
     /// Throws if playback cannot continue (e.g., underrun recovery failing).
     func playPCM(_ pcm: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?, timelineAdjustmentUs: Int64?) async throws
+    func playPCM(
+        _ pcm: Data,
+        serverTimestamp: Int64,
+        playTimeMicroseconds: Int64?,
+        timelineAdjustmentUs: Int64?,
+        receiptSegment: MediaReceiptSegment?
+    ) async throws
 
     /// Clear buffered PCM without stopping playback (for stream clear or seek).
     func clearBuffer()
+    func clearBuffer(fromTimestamp: Int64)
 
     /// Set playback volume (0.0 = silent, 1.0 = full).
     func setVolume(_ gain: Float)

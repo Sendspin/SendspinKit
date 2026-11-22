@@ -1433,11 +1433,11 @@ public final class SendspinClient {
             }
             emitEvent(.streamEnded(roles: roles))
 
-        case let .streamCleared(roles):
+        case let .streamCleared(roles, fromTimestamp):
             // stream/clear clears buffers WITHOUT ending the stream (per spec):
             // no format reset and no gate change — the stream stays active and
             // chunks received after this message continue to play.
-            emitEvent(.streamCleared(roles: roles))
+            emitEvent(.streamCleared(roles: roles, fromTimestamp: fromTimestamp))
 
         case let .outputDelayChanged(milliseconds):
             outputDelayMs = milliseconds
