@@ -11,6 +11,7 @@ public actor ServerDiscovery {
     private var browser: NWBrowser?
     /// Keyed by Bonjour service name — the canonical DNS-SD identity within a service type.
     private var discoveries: [String: DiscoveredServer] = [:]
+    private var resolveGenerations: [String: UUID] = [:]
 
     /// Marked `nonisolated(unsafe)` because it is accessed in `deinit` (non-isolated).
     /// `AsyncStream.Continuation` is thread-safe; `finish()` is safe to call from any context.
@@ -82,6 +83,7 @@ public actor ServerDiscovery {
         browser?.cancel()
         browser = nil
         discoveries.removeAll()
+        resolveGenerations.removeAll()
         for connection in pendingResolves {
             connection.cancel()
         }
@@ -164,6 +166,8 @@ public actor ServerDiscovery {
             return
         }
 
+        let generation = UUID()
+        resolveGenerations[name] = generation
         // Create a temporary connection to resolve the service endpoint to host:port
         let descriptor = NWEndpoint.service(name: name, type: type, domain: domain, interface: interface)
         let connection = NWConnection(to: descriptor, using: .tcp)
@@ -174,7 +178,7 @@ public actor ServerDiscovery {
             switch state {
             case .ready:
                 Task {
-                    await self?.extractServerInfo(from: connection, result: result, name: name)
+                    await self?.extractServerInfo(from: connection, result: result, name: name, generation: generation)
                     connection.cancel()
                 }
             case .failed:
@@ -220,59 +224,6 @@ public actor ServerDiscovery {
         resolveTimeoutTasks.removeValue(forKey: id)
     }
 
-    /// Format an IPv6 address for use in a URL, wrapped in brackets per RFC 2732.
-    ///
-    /// Uses `inet_ntop` for stable formatting instead of `debugDescription`.
-    /// Note: `inet_ntop` strips zone IDs (e.g. `%en0`). Link-local addresses
-    /// will be formatted without zone scope, which may cause routing issues on
-    /// multi-interface hosts. The `interface` from the NWBrowser result provides
-    /// the correct scope when establishing the actual NWConnection.
-    private static func formatIPv6(_ address: IPv6Address) -> String? {
-        let raw = address.rawValue
-
-        // Check for link-local (fe80::/10) directly from raw bytes,
-        // avoiding platform-specific in6_addr layout.
-        if raw.count >= 2, raw[raw.startIndex] == 0xFE, (raw[raw.startIndex + 1] & 0xC0) == 0x80 {
-            Log.discovery.notice("Link-local IPv6 address detected; zone ID unavailable in URL")
-        }
-
-        var addr = in6_addr()
-        _ = withUnsafeMutableBytes(of: &addr) { dest in
-            raw.copyBytes(to: dest)
-        }
-
-        var buf = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
-        guard let formatted = inet_ntop(AF_INET6, &addr, &buf, socklen_t(buf.count)) else {
-            return nil
-        }
-        return "[\(String(cString: formatted))]"
-    }
-
-    /// Strip the interface scope ID suffix (e.g. "%en0") from an IP address string.
-    /// NWEndpoint's `debugDescription` includes the scope, which makes URLs invalid
-    /// because `%` is a reserved character in RFC 3986.
-    static func stripInterfaceScope(_ address: String) -> String {
-        if let percentIndex = address.firstIndex(of: "%") {
-            return String(address[..<percentIndex])
-        }
-        return address
-    }
-
-    /// Resolve a server-advertised TXT `path` into a usable WebSocket path.
-    ///
-    /// Only an absolute path (begins with "/") is accepted; any other value
-    /// (including `nil`) falls back to the spec default. This tolerates a
-    /// misconfigured server and, importantly, prevents a non-absolute value from
-    /// being parsed as URL authority — e.g. a path of `"@evil.host/"` would
-    /// otherwise turn `ws://host:port@evil.host/` into a dial to a *different*
-    /// host. A leading "/" terminates the authority, closing that vector.
-    static func resolvedWebSocketPath(_ advertised: String?) -> String {
-        guard let advertised, advertised.hasPrefix("/") else {
-            return SendspinDefaults.webSocketPath
-        }
-        return advertised
-    }
-
     /// Choose the user-facing display name from TXT metadata when supplied.
     static func displayName(serviceName: String, metadata: [String: String]) -> String {
         guard let txtName = metadata["name"], !txtName.isEmpty else {
@@ -281,66 +232,38 @@ public actor ServerDiscovery {
         return txtName
     }
 
-    private func extractServerInfo(from connection: NWConnection, result: NWBrowser.Result, name: String) {
-        guard case .service = result.endpoint else { return }
+    private func extractServerInfo(from connection: NWConnection, result: NWBrowser.Result, name: String, generation: UUID) {
+        guard case .service = result.endpoint, resolveGenerations[name] == generation,
+              case let .bonjour(txtRecord) = result.metadata,
+              let server = Self.resolvedServer(
+                  serviceName: name,
+                  remoteEndpoint: connection.currentPath?.remoteEndpoint,
+                  metadata: txtRecord.dictionary
+              )
+        else { return }
 
-        var hostname = "localhost"
-        var port = SendspinDefaults.serverPort
-
-        if case let .hostPort(host, portValue) = connection.currentPath?.remoteEndpoint {
-            switch host {
-            case let .name(hostName, _):
-                hostname = hostName
-            case let .ipv4(address):
-                // debugDescription may include a scope ID suffix (e.g. "192.168.1.5%en0")
-                // which makes the URL invalid. Strip everything after '%'.
-                hostname = Self.stripInterfaceScope(address.debugDescription)
-            case let .ipv6(address):
-                guard let formatted = Self.formatIPv6(address) else {
-                    Log.discovery.error("Could not format IPv6 address for \(name)")
-                    return
-                }
-                hostname = formatted
-            @unknown default:
-                break
-            }
-            port = portValue.rawValue
-        }
-
-        var metadata: [String: String] = [:]
-        var path = SendspinDefaults.webSocketPath
-
-        if case let .bonjour(txtRecord) = result.metadata {
-            metadata = txtRecord.dictionary
-            path = Self.resolvedWebSocketPath(metadata["path"])
-            if let advertised = metadata["path"], advertised != path {
-                Log.discovery.notice("Ignoring non-absolute TXT path; using default WebSocket path")
-            }
-        }
-
-        guard let url = URL(string: "ws://\(hostname):\(port)\(path)") else {
-            Log.discovery.error("Could not form URL for \(hostname, privacy: .public):\(port)\(path, privacy: .public)")
-            return
-        }
-
-        let server = DiscoveredServer(
-            serviceName: name,
-            name: Self.displayName(serviceName: name, metadata: metadata),
-            url: url,
-            hostname: hostname,
-            port: port,
-            metadata: metadata
-        )
-
-        // Key by service name — the canonical DNS-SD identity within a service type.
-        // If a service re-registers on a new port, this naturally updates the entry.
         discoveries[name] = server
         updateContinuation?.yield(sortedDiscoveries())
+    }
+
+    static func resolvedServer(serviceName: String, remoteEndpoint: NWEndpoint?, metadata: [String: String]) -> DiscoveredServer? {
+        guard let remoteEndpoint,
+              let endpoint = DiscoveredEndpoint.resolve([remoteEndpoint], path: metadata["path"])
+        else { return nil }
+        return DiscoveredServer(
+            serviceName: serviceName,
+            name: Self.displayName(serviceName: serviceName, metadata: metadata),
+            url: endpoint.url,
+            hostname: endpoint.hostname,
+            port: endpoint.port,
+            metadata: metadata
+        )
     }
 
     private func removeServer(for result: NWBrowser.Result) {
         guard case let .service(name, _, _, _) = result.endpoint else { return }
 
+        resolveGenerations.removeValue(forKey: name)
         if discoveries.removeValue(forKey: name) != nil {
             updateContinuation?.yield(sortedDiscoveries())
         }

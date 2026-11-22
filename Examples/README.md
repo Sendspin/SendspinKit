@@ -34,7 +34,7 @@ cd Examples/DiscoveryExample
 swift run
 ```
 
-All examples (except DiscoveryExample) accept `--server <url>` or `--discover` to find a server:
+Connection examples accept `--server <url>` or `--discover` to find a server, except ErrorRecovery, which requires `--server` so its retry loop never retains a stale discovery snapshot. DiscoveryExample only browses. See [discovery and host responsibilities](../docs/discovery-and-host-policy.md) for long-lived mDNS selection and retry policy:
 
 ```bash
 # Connect to a specific server

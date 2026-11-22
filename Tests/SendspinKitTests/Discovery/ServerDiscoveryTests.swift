@@ -134,53 +134,6 @@ struct ServerDiscoveryTests {
         #expect(server.metadata["name"] == "Living Room")
     }
 
-    // MARK: - Interface scope stripping
-
-    @Test
-    func stripInterfaceScope_removesPercentSuffix() {
-        // IPv4 with interface scope (common on macOS)
-        #expect(ServerDiscovery.stripInterfaceScope("192.168.1.181%en0") == "192.168.1.181")
-    }
-
-    @Test
-    func stripInterfaceScope_preservesBareAddress() {
-        // No scope — should pass through unchanged
-        #expect(ServerDiscovery.stripInterfaceScope("192.168.1.181") == "192.168.1.181")
-    }
-
-    @Test
-    func stripInterfaceScope_handlesIPv6WithScope() {
-        #expect(ServerDiscovery.stripInterfaceScope("fe80::1%en0") == "fe80::1")
-    }
-
-    @Test
-    func stripInterfaceScope_handlesEmptyString() {
-        #expect(ServerDiscovery.stripInterfaceScope("") == "")
-    }
-
-    // MARK: - Resolved WebSocket path (TXT record)
-
-    @Test
-    func resolvedWebSocketPath_acceptsAbsolutePaths() {
-        #expect(ServerDiscovery.resolvedWebSocketPath("/sendspin") == "/sendspin")
-        #expect(ServerDiscovery.resolvedWebSocketPath("/custom/ws") == "/custom/ws")
-    }
-
-    @Test
-    func resolvedWebSocketPath_fallsBackForNilOrEmpty() {
-        #expect(ServerDiscovery.resolvedWebSocketPath(nil) == SendspinDefaults.webSocketPath)
-        #expect(ServerDiscovery.resolvedWebSocketPath("") == SendspinDefaults.webSocketPath)
-    }
-
-    @Test
-    func resolvedWebSocketPath_rejectsNonAbsolutePaths() {
-        // Missing leading slash: malformed when concatenated onto host:port.
-        #expect(ServerDiscovery.resolvedWebSocketPath("sendspin") == SendspinDefaults.webSocketPath)
-        // Authority-injection attempt: "@host/" would otherwise redirect the dial
-        // to a different host. Rejecting non-absolute paths closes that vector.
-        #expect(ServerDiscovery.resolvedWebSocketPath("@evil.host/") == SendspinDefaults.webSocketPath)
-    }
-
     // MARK: - TerminatedError
 
     @Test

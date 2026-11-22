@@ -196,11 +196,47 @@ The SDK declares the used APIs below the package's macOS 14/iOS 17/tvOS 17/watch
 minimums. Older supported OS runtime metadata behavior is **not verified**; fail-closed
 behavior can prevent inbound acceptance if those runtimes omit the response headers.
 
-AC-10 is not closed: safe discovery destinations/paths, scoped IPv6 handling, host reconnect
-and plain-text contracts, and discovery/manual transport validation remain. External Python/
-C++ interoperability is **not run**; catalog/environment setup investigation remains pending,
-not an established unavailable prerequisite. AC-09's accepted software/hardware-pending
-status is unchanged. CHUNK11 remains unstarted; stop for independent review of this component.
+The Origin component remains accepted. The discovery and host-policy checkpoint below
+supersedes its remaining software-work list, not its runtime-verification limits.
+
+#### Discovery and host-policy checkpoint — AC-10 remains partial
+
+`DiscoveredEndpoint` validates numeric resolved addresses and RFC 3986 `path-absolute`
+before URL construction. IPv4/IPv6 loopback and unspecified addresses, including IPv4-mapped
+IPv6 variants, are skipped. Scoped IPv6 preserves its interface using the percent-encoded
+zone delimiter; unscoped link-local IPv6 is skipped. Scoped IPv4 is formatted from numeric
+address bytes rather than a debug description. Missing resolution or required TXT `path`
+never supplies localhost or a default path. Percent-encoded UTF-8 and encoded query/fragment
+characters remain encoded; raw Unicode, queries, fragments and malformed triplets are rejected.
+Unknown TXT keys cannot override the resolved address, port or `ws` transport.
+
+The production `ServerDiscovery.resolvedServer` boundary is exercised alongside endpoint
+validation, including failed/unresolved resolution and unknown TXT fields. Seven deleted tests
+asserted obsolete scope stripping or invalid-path fallback; their safe-path/address cases move
+to the endpoint suite and their unsafe expectations are replaced with rejection/preservation.
+Existing manual transport tests continue to prove `wss` uses TLS, independently of mDNS policy.
+Removal invalidates pending resolution generations so a late callback cannot republish a service.
+
+`docs/discovery-and-host-policy.md` documents mDNS removal cancellation, persistent user/yield
+suppression, shutdown retry eligibility, plain-text rendering and privacy responsibilities.
+ErrorRecovery now requires an explicit `--server`: a one-shot discovery snapshot cannot support
+safe long-lived retry. Its quit flag persists for explicit stops, while shutdown is retryable.
+No library reconnect daemon is introduced. The examples README documents this CLI distinction.
+
+Timed, pipefail verification passes: two full runs (1303 tests in 140 suites; 1.442 s and
+1.433 s), two strict-pool runs (same counts, zero issues; 2.080 s and 2.077 s), release build,
+all eight examples, full SwiftFormat lint and strict SwiftLint. Discovery language-server
+diagnostics and `git diff --check` are clean. Four restored mutations compile and fail:
+unsafe IPv4 acceptance (10 issues), path-validation bypass (5), IPv6 scope loss (2), and
+fabricated localhost fallback at server construction (19). The focused discovery/manual
+transport run passes 36 tests in five suites before mutation testing.
+
+AC-10 is not closed: independent review of this checkpoint and external Python/C++
+interoperability remain. External interoperability is **not run** in this bounded task;
+catalog/environment setup investigation remains pending, not an established unavailable
+prerequisite. Scoped URL behavior is verified on the current macOS runtime, not every supported
+OS runtime. AC-09's accepted software/hardware-pending status is unchanged. CHUNK11 remains
+unstarted. The prior implementation attempt ended in a harness failure, not a test failure.
 
 ### 11. Rendered correction quality and disturbance tracking
 
