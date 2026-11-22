@@ -173,8 +173,53 @@ struct InitialClientStateTests {
     }
 
     @Test
-    func metadataStateDoesNotWaitForClock() async throws {
-        let fixture = try await makeEstablishedConnection(activeRoles: [.metadataV1], roles: [.metadataV1])
+    func roleRemovalDuringDiagnosticPublishesCurrentNonPlayerState() async throws {
+        let clock = HeldDiagnosticClock()
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, activeRoles: [.playerV1, .metadataV1], roles: [.playerV1, .metadataV1]
+        )
+        let connection = fixture.connection
+        let server = fixture.server
+        await connection.clockSyncTask?.cancel()
+        await connection.clockSyncTask?.value
+        let publication = Task { try await connection.sendClientState() }
+        defer { publication.cancel() }
+        let entered = await waitUntil { await clock.entered }
+        if !entered {
+            await clock.release()
+            publication.cancel()
+        }
+        try #require(entered)
+        let removal = Task { await connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback], activeRoles: [.metadataV1]
+        ))) }
+        defer { removal.cancel() }
+        let removed = await waitUntil { await connection.activeRoles == [.metadataV1] }
+        // Isolate the held publication: the activation's redundant queued send
+        // must not hide a stale role decision when the diagnostic returns.
+        removal.cancel()
+        await removal.value
+        await clock.release()
+        try await publication.value
+        try #require(removed)
+        let published = await waitUntil { await states(server).isEmpty == false }
+        try #require(published)
+        let snapshots = await states(server)
+        #expect(snapshots.allSatisfy { $0.payload.player == nil && $0.payload.available })
+        #expect(await connection.clientStateClockReady == false)
+        #expect(await connection.clientStateDirty == false)
+        await connection.shutdown()
+    }
+
+    @Test(arguments: [VersionedRole.metadataV1, .artworkV1])
+    func nonPlayerStateDoesNotWaitForClock(role: VersionedRole) async throws {
+        let clock = ClockSynchronizer()
+        let artwork = try ArtworkStateObject(channels: [ArtworkStateChannel(source: .none)])
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, activeRoles: [role], roles: [role],
+            initialArtworkState: role == .artworkV1 ? artwork : nil
+        )
+        #expect(await clock.totalSamplesAccepted == 0)
         try await fixture.connection.sendClientState()
         let server = fixture.server
         let published = await waitUntil { await states(server).count == 1 }
