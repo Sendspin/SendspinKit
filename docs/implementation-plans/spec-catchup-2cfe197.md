@@ -358,6 +358,14 @@ Preparatory gates: debug build, two full 1205-test/129-suite runs, strict cooper
 
 **AC-06 is not complete.** Part6B must wire every admissible initial/later/rekey activation, correct pending-versus-started attempt snapshots and pre-admissibility effects, serialize authoritative decisions under concurrency, preserve nonconflicting session ownership/projections and device single-owner leases, send correct rejection/displacement messages, and persist later playback identity. Encrypted multi-session transcripts, cancellation/suspension/epoch races and the pairing-drop-only gate mutation remain unimplemented. Device-lifetime windows remain chunk 8. This preparatory slice stops for independent review, not CHUNK7.
 
+### Chunk 6 part6B ordering component — incomplete live integration
+
+`handleServerActivate` now waits for admissibility and the existing activation verdict before resetting/admitting pairing attempts or advancing the pairing activation counter. The encrypted `inadmissibleActivationHasNoPairingAdmissionEffects` regression configures the runtime access policy explicitly, sends a forbidden combined declaration, requires `pairing_required`, and verifies no index advance or pairing init/pending. Restoring the premature index increment fails the regression and is restored. The unsupported-method retry transcript now expects rejected declarations not to consume an index; retry, fresh supersession and abort counts remain asserted.
+
+Two existing fixture races surfaced in full/strict-pool runs and are resolved, not waived: FIFO publication tests wait for clock-task installation before cancelling/joining it, and the static activation helper waits for a fresh pending/init/abort response before callers use the new attempt identity. Two full 1206-test/129-suite runs, strict pool, release build, complete formatting/strict lint and all five changed Swift-file diagnostics pass. No public API changes; examples/hardware/real audio are not run. Logs use `/tmp/chunk6b-*.log` and `/tmp/sendspin-strictpool-chunk6b-ordering.log`.
+
+This component does not wire `MultiServerAdmission.evaluate`, install primary gates, correct actual-attempt protection, or implement authoritative atomic reservations and general two-session projection/ownership transitions. All part6B live arbitration/transcript/race requirements above remain open; AC-06 is incomplete. No chunk 7 work is included.
+
 ## Completion gates and local-only discipline
 
 * Re-read endpoint spec sections and compare every matrix row with implemented behavior, tests or documented role exclusion. Rebase the plan if local main changes; never assume `4554968` remains current.

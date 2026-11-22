@@ -95,6 +95,42 @@ struct LivePairingArbitrationTests {
         try await assertCompetingPairingIsRejected(for: .staticCode)
     }
 
+    @Test("Inadmissible pairing activation cannot admit or supersede an attempt")
+    func inadmissibleActivationHasNoPairingAdmissionEffects() async throws {
+        let psk = Psk.generate()
+        let pairing = PairingConfiguration(
+            presentation: .display, pairingPsk: psk,
+            store: InMemoryPairingRecordStore(pairingPsk: psk), unpairedAccessEnabled: false
+        )
+        let client = try SendspinClient(
+            identity: .generate(), name: "Admission Precedence", roles: [],
+            unpairedAccessEnabled: false,
+            pairing: pairing,
+            audioOutputCapabilityProvider: AudioOutputCapabilityService(), handshakeTimeout: .seconds(3)
+        )
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        async let accepted: Void = client.acceptConnection(transport)
+        try await server.beginAdmission()
+        try await server.sendActivation(activities: [], activeRoles: [])
+        try await accepted
+        let connection = try #require(client.connection)
+        let previousCounter = await connection.pairingActivateCounter
+        // Sentinel without unpaired access cannot declare combined playback/pairing.
+        let activation = ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback, .pairing], activeRoles: [],
+            pairing: PairingDirective(method: PairMethod.dynamicPairingCode, format: PairingCodeFormat.digits.rawValue)
+        ))
+        let data = try JSONEncoder().encode(activation)
+        try await server.sendJSON(#require(String(data: data, encoding: .utf8)))
+        let goodbyeData = try await waitForLivePairingMessage(server, type: ClientGoodbyeMessage.typeString)
+        #expect(try JSONDecoder().decode(ClientGoodbyeMessage.self, from: goodbyeData).payload.reason == .pairingRequired)
+        #expect(await connection.pairingActivateCounter == previousCounter)
+        #expect(await server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        #expect(await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).isEmpty)
+        await client.disconnect()
+    }
+
     private func makeClient(for kind: LivePairingAttemptKind) throws -> SendspinClient {
         try SendspinClient(
             identity: .generate(),

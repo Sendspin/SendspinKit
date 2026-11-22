@@ -128,6 +128,9 @@ private func makeStaticTestSession(
 }
 
 private func activateStatic(_ server: MockNoiseServer) async throws {
+    let previousMessages = await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
+        + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
+        + server.clientJSONMessages(ofType: PairAbortMessage.typeString).count
     let activation = ServerActivateMessage(payload: ServerActivatePayload(
         activities: [.pairing],
         activeRoles: [],
@@ -136,6 +139,11 @@ private func activateStatic(_ server: MockNoiseServer) async throws {
     let data = try JSONEncoder().encode(activation)
     let text = try #require(String(data: data, encoding: .utf8))
     try await server.sendJSON(text)
+    try #require(await waitUntil {
+        await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
+            + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
+            + server.clientJSONMessages(ofType: PairAbortMessage.typeString).count > previousMessages
+    })
 }
 
 private func waitForStaticClientMessage(

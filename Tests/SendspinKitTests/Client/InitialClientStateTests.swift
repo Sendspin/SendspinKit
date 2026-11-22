@@ -125,6 +125,7 @@ struct InitialClientStateTests {
         let connection = fixture.connection
         let transport = fixture.transport
         let server = fixture.server
+        try #require(await waitUntil { await connection.clockSyncTask != nil })
         await connection.clockSyncTask?.cancel()
         await connection.clockSyncTask?.value
         await transport.parkNextOutboundFrame()
@@ -152,6 +153,7 @@ struct InitialClientStateTests {
         let connection = fixture.connection
         let transport = fixture.transport
         let server = fixture.server
+        try #require(await waitUntil { await connection.clockSyncTask != nil })
         await connection.clockSyncTask?.cancel()
         await connection.clockSyncTask?.value
         await transport.parkNextOutboundFrame()

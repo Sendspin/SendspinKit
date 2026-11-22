@@ -381,10 +381,6 @@ extension SendspinConnection {
     }
 
     func handleServerActivate(_ message: ServerActivateMessage) async {
-        resetPairingForActivation()
-        if message.payload.activities.contains(.pairing), pairingAttemptID == nil {
-            admitPairingAttempt()
-        }
         let advertisement = await livePairingAdvertisement()
         sessionContext = ActivationAdmissibility.SessionContext(
             category: sessionContext.category,
@@ -393,9 +389,6 @@ extension SendspinConnection {
             offeredDynamicFormats: Set(advertisement.supportedPairMethods[PairMethod.dynamicPairingCode]?.formats ?? [])
         )
         let nextActivities = Set(message.payload.activities)
-        if nextActivities.contains(.pairing) {
-            pairingActivateCounter = pairingActivateCounter == .max ? 0 : pairingActivateCounter + 1
-        }
         let nextRoles: Set<VersionedRole> = if let announcedRoles = message.payload.activeRoles {
             Set(announcedRoles).intersection(roles)
         } else if ActivationAdmissibility.isPlaybackCapable(
@@ -428,6 +421,11 @@ extension SendspinConnection {
                     await transport.disconnect()
                     return
                 }
+            }
+            resetPairingForActivation()
+            if nextActivities.contains(.pairing) {
+                admitPairingAttempt()
+                pairingActivateCounter = pairingActivateCounter == .max ? 0 : pairingActivateCounter + 1
             }
             await applyPlaybackActivity(nextActivities)
             pairingAttemptActive = nextActivities.contains(.pairing)
