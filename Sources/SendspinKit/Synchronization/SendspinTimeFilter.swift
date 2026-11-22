@@ -10,7 +10,6 @@ import Foundation
 /// - `maxError` scaling (`maxErrorScale = 0.5` by default): `maxError` is a
 ///   worst-case bound (RTT/2), not a 1σ estimate, so using it unscaled
 ///   over-inflates the measurement variance and slows convergence.
-/// - RTT floor of 1μs to prevent zero-variance NaN on localhost.
 ///
 /// Units: all timestamps in microseconds (Int64), offset/drift in microseconds (Double).
 /// `processStdDev` is a diffusion coefficient with units μs/√μs; offset
@@ -124,23 +123,17 @@ struct SendspinTimeFilter {
     ///     Must be monotonically increasing.
     ///   - measurement: Measured clock offset (μs): server_time - client_time.
     ///   - maxError: Maximum measurement error (μs), typically RTT/2.
-    ///     Floored to 1μs internally to prevent zero-variance on localhost.
     mutating func update(timeAdded: Int64, measurement: Double, maxError: Double) {
-        // Guard: timestamps must be strictly monotonic
-        guard timeAdded > lastUpdate || count == 0 else { return }
-
-        // Floor maxError to 1μs to prevent zero measurement variance:
-        // localhost can produce maxError = 0, which would NaN the Kalman gain.
-        let clampedMaxError = max(maxError, 1.0)
+        guard timeAdded > lastUpdate, maxError > 0 else { return }
 
         // Scale before squaring: maxError is a worst-case bound (RTT/2), not
         // a 1σ estimate, so using it unscaled over-inflates R.
-        let updateStdDev = clampedMaxError * maxErrorScale
+        let updateStdDev = maxError * maxErrorScale
         let measurementVariance = updateStdDev * updateStdDev
 
-        // Subtract in `Double`: the `Int64` difference traps for far-apart timestamps.
-        // Defensive — `timeAdded` is our own monotonic clock, not wire data.
-        let dt = Double(timeAdded) - Double(lastUpdate)
+        // Admission guarantees 0 <= lastUpdate < timeAdded, so this subtraction
+        // is representable and preserves short intervals at large clock values.
+        let dt = Double(timeAdded - lastUpdate)
 
         // --- First measurement: initialize offset, no drift yet ---
         if count == 0 {
@@ -185,7 +178,7 @@ struct SendspinTimeFilter {
         if count < minSamplesForForgetting {
             count += 1
         } else {
-            let maxResidualCutoff = clampedMaxError * adaptiveForgettingCutoff
+            let maxResidualCutoff = maxError * adaptiveForgettingCutoff
             if abs(residual) > maxResidualCutoff {
                 // Inflate all three predicted covariances to allow faster adaptation
                 newDriftCovariance *= forgetVarianceFactor
