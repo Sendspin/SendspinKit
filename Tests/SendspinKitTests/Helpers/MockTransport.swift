@@ -40,6 +40,26 @@ actor MockTransport: ClientDialingTransport {
     private(set) var disconnectCallCount = 0
 
     /// When enabled, the next outbound frame suspends until ``releaseOutboundFrame()``.
+    private var outboundCompletionGateArmed = false
+    private var outboundCompletionGate: CheckedContinuation<Void, Error>?
+    var isOutboundCompletionHeld: Bool {
+        outboundCompletionGate != nil
+    }
+
+    func holdNextOutboundCompletion() {
+        outboundCompletionGateArmed = true
+    }
+
+    func releaseOutboundCompletion() {
+        outboundCompletionGate?.resume()
+        outboundCompletionGate = nil
+    }
+
+    private func cancelOutboundCompletion() {
+        outboundCompletionGate?.resume(throwing: CancellationError())
+        outboundCompletionGate = nil
+    }
+
     private var outboundFrameGateArmed = false
     private var outboundFrameGateContinuation: CheckedContinuation<Void, Never>?
     private(set) var parkedOutboundBinaryFrame: Data?
@@ -92,6 +112,15 @@ actor MockTransport: ClientDialingTransport {
         await suspendOutboundFrameIfArmed()
         sentBinaryMessages.append(data)
         outbox.yield(.binary(data, receivedAt: .now))
+        if outboundCompletionGateArmed {
+            outboundCompletionGateArmed = false
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await withCheckedThrowingContinuation { outboundCompletionGate = $0 }
+            } onCancel: {
+                Task { await self.cancelOutboundCompletion() }
+            }
+        }
     }
 
     private func suspendOutboundFrameIfArmed() async {

@@ -446,7 +446,7 @@ extension SendspinConnection {
                 visualizerStateSent = false
                 artworkStateSent = false
             }
-            if rolesChanged || !completedRehandshake {
+            if rolesChanged || !completedRehandshake || clientStateDirty {
                 try? await publishClientState(bypassRehandshakeGate: completedRehandshake)
             }
             if completedRehandshake {
@@ -1275,12 +1275,13 @@ extension SendspinConnection {
             serverTransmitted: message.payload.serverTransmitted,
             clientReceived: clientReceived
         )
-        // First-sync flip: once the filter converges, allow chunks through the gate
-        // and report readiness — `available` becomes true here, and the spec's
-        // initial client/state goes out on this transition.
         if !isClockSynced, await clock.hasSynced {
             isClockSynced = true
             controlSink.enqueue(.clockSyncEstablished)
+        }
+        // Initial role state needs one accepted measurement, independently of
+        // the two-sample synchronization event and operational availability.
+        if clientStateDirty {
             try? await publishClientState()
         }
 

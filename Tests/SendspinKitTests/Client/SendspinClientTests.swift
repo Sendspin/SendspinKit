@@ -1119,6 +1119,7 @@ struct SendspinClientTests {
         await transport.installEncryptedTextSender(server.encryptedTextSender())
         await transport.installEncryptedBinarySender(server.encryptedBinarySender())
         await noiseReadbackRegistry.insert(server, for: transport)
+        try await establishClockSync(client, via: server)
         return transport
     }
 

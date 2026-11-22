@@ -29,6 +29,7 @@ extension SendspinConnection {
     /// Non-synchronization fixtures use their injected clock double's established
     /// model without fabricating an unsolicited server/time wire response.
     func establishTestClockSync() async {
+        try? await sendClientState()
         await applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0

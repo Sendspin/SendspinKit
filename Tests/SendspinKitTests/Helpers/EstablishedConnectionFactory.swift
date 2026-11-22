@@ -19,7 +19,7 @@ final class EstablishedConnectionFixture {
 /// then transfer the encrypted channel to `SendspinConnection`.
 func makeEstablishedConnection(
     transport suppliedTransport: MockTransport? = nil,
-    clock: any ClockSyncProtocol = ClockSynchronizer(),
+    clock suppliedClock: (any ClockSyncProtocol)? = nil,
     clockSyncNow: @escaping @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() },
     clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
     activities: Set<Activity> = [.playback],
@@ -52,6 +52,18 @@ func makeEstablishedConnection(
     artworkObserver: (@Sendable (ArtworkData) -> Void)? = nil,
     startConnection: Bool = true
 ) async throws -> EstablishedConnectionFixture {
+    // Ordinary direct fixtures model an already-established session. Clock tests
+    // supply their own clock so their initial filter state remains meaningful.
+    let clock: any ClockSyncProtocol
+    if let suppliedClock {
+        clock = suppliedClock
+    } else {
+        let establishedClock = ClockSynchronizer()
+        await establishedClock.processServerTime(
+            clientTransmitted: 1, serverReceived: 2, serverTransmitted: 2, clientReceived: 3
+        )
+        clock = establishedClock
+    }
     let transport = suppliedTransport ?? MockTransport()
     let server = MockNoiseServer(transport: transport, psk: psk)
     let clientIdentity = SendspinIdentity.generate()

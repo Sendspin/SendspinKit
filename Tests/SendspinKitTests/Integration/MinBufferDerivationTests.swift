@@ -6,6 +6,7 @@ struct MinBufferDerivationTests {
     @Test("pre-sync chunks do not contribute arrival-delay samples")
     func preSyncChunksAreExcludedFromArrivalDelaySamples() async throws {
         let fixture = try await makeEstablishedConnection(clock: PreSyncClock(), minBufferMs: 1)
+        try await fixture.connection.sendClientState()
         await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         for index in 0 ..< 16 {
@@ -28,12 +29,13 @@ struct MinBufferDerivationTests {
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
+        try await fixture.connection.sendClientState()
         await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         let server = fixture.server
         #expect(
-            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 2 },
-            "The first-sync and explicit state publications must be observed before taking the baseline"
+            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 1 },
+            "The explicit state publication must be observed before taking the baseline"
         )
         let baseline = await clientStateCount(server)
 
@@ -68,12 +70,13 @@ struct MinBufferDerivationTests {
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
+        try await fixture.connection.sendClientState()
         await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         let server = fixture.server
         #expect(
-            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 2 },
-            "The first-sync and explicit state publications must be observed before taking the baseline"
+            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 1 },
+            "The explicit state publication must be observed before taking the baseline"
         )
         let baseline = await clientStateCount(server)
 
@@ -122,6 +125,7 @@ struct MinBufferDerivationTests {
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
+        try await fixture.connection.sendClientState()
         await fixture.connection.handleStreamStart(validStreamStart())
         let delay = Int64(maxMinBufferMs + 1_000) * 1_000
         for index in 0 ..< 20 {
@@ -150,6 +154,7 @@ struct MinBufferDerivationTests {
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
+        try await fixture.connection.sendClientState()
         await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
 

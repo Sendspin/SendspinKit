@@ -117,21 +117,15 @@ private actor AsyncVoidOutcomeBox {
 
 /// Accept a mock transport connection and wait for the handshake to complete.
 ///
-/// Injects a server/hello after the transport is accepted, then waits for
-/// `connectionState == .connected`. Returns the mock transport for further interaction.
-///
-/// `runClockSync` fires its first two client/time samples 10 ms apart, then
-/// settles into a 1 s cadence. We don't inject server/time responses here, so
-/// `isClockSynced` stays false, but `connectionState` becomes `.connected`
-/// immediately after server/hello is processed (the sync task is spawned
-/// detached; `handleServerHello` doesn't await it). The 3s timeout accommodates
-/// CI scheduling jitter.
+/// Establishes an encrypted session and answers clock bursts by default.
+/// Synchronization-focused tests opt out to inspect the unsampled filter.
 @MainActor
 func connectClient(
     _ client: SendspinClient,
     activeRoles: [VersionedRole] = [.playerV1, .controllerV1, .metadataV1],
     activities: Set<Activity> = [.playback],
-    connectionReason _: LegacyConnectionReason? = nil
+    connectionReason _: LegacyConnectionReason? = nil,
+    synchronizeClock: Bool = true
 ) async throws -> MockNoiseServer {
     let transport = MockTransport()
     let mock = MockNoiseServer(transport: transport, psk: .sentinel)
@@ -144,6 +138,9 @@ func connectClient(
     try await mock.establishSession(activities: activities, activeRoles: activeRoles)
     try await accepted
     try await waitForState(client, expected: .connected, timeout: .seconds(3))
+    if synchronizeClock {
+        try await establishClockSync(client, via: mock)
+    }
     return mock
 }
 
@@ -175,8 +172,8 @@ func waitForState(
 
 /// Drive a connected client to `isClockSynced == true`.
 ///
-/// Answers actual sequential clock requests with stamped encrypted replies and
-/// advances virtual time between bursts until the existing filter reports sync.
+/// Answers the client's sequential clock requests with stamped encrypted replies,
+/// advancing virtual time between bursts until the filter reports sync.
 ///
 /// Without this, `handleAudioChunk` drops every chunk before sync, so no
 /// `.chunk` command ever reaches the engine.

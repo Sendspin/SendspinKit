@@ -129,6 +129,7 @@ actor SendspinConnection {
     /// State publication is serialized by the actor; every publication is a full snapshot.
     var clientStateSendInFlight = false
     var clientStateDirty = false
+    var clientStateClockReady = false
     // Availability opens only after a successful client/state publication.
     var publishedAvailability = false
 

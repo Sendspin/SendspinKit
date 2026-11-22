@@ -203,11 +203,22 @@ extension SendspinConnection {
         clientStateSendInFlight = true
         defer { clientStateSendInFlight = false }
         while clientStateDirty {
+            await acquireOutboundSlot()
+            defer { releaseOutboundSlot() }
+            if activeRoles.contains(.playerV1), !clientStateClockReady {
+                clientStateClockReady = await (clock.diagnosticSnapshot()?.sampleCount ?? 0) >= 1
+            }
+            guard lifecycle == .running, bypassRehandshakeGate || !rehandshakeInProgress else {
+                throw SendspinClientError.handshakeIncomplete
+            }
+            // Roles can change during either actor hop. Build only the current
+            // snapshot after readiness and outbound ownership are established.
+            if activeRoles.contains(.playerV1), !clientStateClockReady {
+                return
+            }
             clientStateDirty = false
             let payload = currentClientStatePayload()
-            // Forward the rehandshake bypass: handleServerActivate publishes the
-            // post-swap full state while rehandshakeInProgress is still true.
-            try await sendWrapped(ClientStateMessage(payload: payload), bypassRehandshakeGate: bypassRehandshakeGate)
+            try await sendWrappedInOutboundSlot(ClientStateMessage(payload: payload), bypassRehandshakeGate: bypassRehandshakeGate)
             publishedAvailability = payload.available
             if payload.player != nil {
                 playerStateSent = true
@@ -256,7 +267,7 @@ extension SendspinConnection {
             visualizer = visualizerState
         }
         return ClientStatePayload(
-            available: isClockSynced && clientOperationalState != .externalSource,
+            available: clientOperationalState != .externalSource,
             player: player,
             artwork: artwork,
             visualizer: visualizer

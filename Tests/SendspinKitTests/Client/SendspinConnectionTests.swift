@@ -2189,6 +2189,10 @@ actor RecordingClockSynchronizer: ClockSyncProtocol {
     }
 
     func diagnosticSnapshot() -> ClockSynchronizer.DiagnosticSnapshot? {
-        nil
+        guard !recordedSamples.isEmpty else { return nil }
+        return ClockSynchronizer.DiagnosticSnapshot(
+            offset: 0, rtt: 0, rawRtt: 0, rawRttWasRejected: false,
+            drift: 0, estimatedError: 1, sampleCount: Int64(recordedSamples.count)
+        )
     }
 }

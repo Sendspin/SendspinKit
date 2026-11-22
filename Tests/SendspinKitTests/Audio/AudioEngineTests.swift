@@ -70,7 +70,7 @@ actor StubClock: ClockSyncProtocol {
             rawRttWasRejected: false,
             drift: 0.0,
             estimatedError: 100.0,
-            sampleCount: 0
+            sampleCount: 2
         )
     }
 }

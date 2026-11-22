@@ -242,6 +242,7 @@ struct FormatPreferenceTests {
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
+        try await establishClockSync(client, via: server)
         return server
     }
 

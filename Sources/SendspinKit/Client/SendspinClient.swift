@@ -166,6 +166,8 @@ public final class SendspinClient {
     var outboundTransportFactory: @Sendable (URL) -> any ClientDialingTransport
     var audioOutputFactory: @Sendable (PlayerConfiguration, (@Sendable (AudioOutputTransition) -> Void)?) -> any AudioOutput = AudioEngine
         .makeProductionOutput
+    @ObservationIgnored var artworkObserverWillApply: (@Sendable () async -> Void)?
+    @ObservationIgnored var artworkObserverDidApply: (@Sendable () async -> Void)?
     @ObservationIgnored var clockSyncNow: @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() }
     @ObservationIgnored var clockSyncSleep: @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) }
     let sessionNegotiationHook: @Sendable () async -> Void
@@ -804,13 +806,17 @@ public final class SendspinClient {
             sessionValidity = validity
         }
         let clockSync = ClockSynchronizer()
+        let observerWillApply = artworkObserverWillApply
+        let observerDidApply = artworkObserverDidApply
         let deliveryArtworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void) = { [weak self] artwork, deliveryValidity in
             Task { @MainActor [weak self] in
+                await observerWillApply?()
                 deliveryValidity.performIfValid {
                     validity.performIfValid {
                         self?.currentArtwork = artwork.clearsArtwork ? nil : artwork
                     }
                 }
+                await observerDidApply?()
             }
         }
         let dataDelivery = ConnectionDataDelivery(
@@ -955,6 +961,9 @@ public final class SendspinClient {
             await newConnection.prepareInitialPairingActivation(outcomePairing)
         }
         await newConnection.start()
+        if !outcomeActiveRoles.isEmpty {
+            try? await newConnection.sendClientState()
+        }
         if !installAsPairingSide, let snapshot = await newConnection.pairingAttemptSnapshot() {
             updateCurrentPairing(snapshot)
         }

@@ -413,7 +413,7 @@ struct FrameOrderingTests {
         // clock sync can translate their server timestamps to local display times.
         let visualizerConfig = try VisualizerConfiguration(types: [.loudness], rateMax: 30)
         let client = try makePlayerClient(roles: [.playerV1, .visualizerV1], visualizerConfig: visualizerConfig)
-        let mock = try await connectClient(client, activeRoles: [.playerV1, .visualizerV1])
+        let mock = try await connectClient(client, activeRoles: [.playerV1, .visualizerV1], synchronizeClock: false)
 
         let visualizerData = CollectedValues<VisualizerFrame>()
         let visualizerSubscription = try client.acquireVisualizerFrames()

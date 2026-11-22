@@ -70,10 +70,12 @@ struct RehandshakeTests {
                 PairingRecord(psk: seededLongTermPsk, serverId: seededLongTermShared ? nil : server.serverId)
             )
         }
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: activities, activeRoles: activeRoles)
         try await accepted
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
+        try await establishClockSync(client, via: server)
         let runtime = try #require(await MainActor.run { client.pairingConfiguration?.runtime })
         return Session(client: client, server: server, store: store, pairingPsk: pairingPsk, runtime: runtime)
     }
@@ -92,7 +94,60 @@ struct RehandshakeTests {
             mintStaleFrame: mintStaleFrame
         )
         #expect(await waitUntil { await server.rehandshakeComplete })
+        if let time = await server.clockSyncTime {
+            time.advance(to: time.now + 1)
+        }
         #expect(await server.clientJSONMessages(ofType: ClientHelloMessage.typeString).count == helloCountBefore)
+    }
+
+    @Test("Re-handshake retains the filter and starts a fresh encrypted burst")
+    @MainActor
+    func rekeyBurstRetainsFilterAndRejectsOldEcho() async throws {
+        let session = try await makePairableSession()
+        let server = session.server
+        let connection = try #require(session.client.connection)
+        let time = try #require(await server.clockSyncTime)
+        let before = try #require(await connection.clock.diagnosticSnapshot())
+        let generation = await connection.clockBurst.generation
+        let oldMessages = await server.clientJSONMessages(ofType: ClientTimeMessage.typeString)
+        let old = try #require(oldMessages.last)
+        let oldRequest = try JSONDecoder().decode(ClientTimeMessage.self, from: old)
+        try await rehandshake(server, to: .sentinel)
+        try await server.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+        try #require(await waitUntil { await connection.clockBurst.generation != generation })
+        #expect(await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount)
+        let baseline = oldMessages.count
+        let stale = ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: oldRequest.payload.clientTransmitted,
+            serverReceived: oldRequest.payload.clientTransmitted + 1,
+            serverTransmitted: oldRequest.payload.clientTransmitted + 1
+        ))
+        var stalePlaintext = Data([NoiseFrameType.json])
+        try stalePlaintext.append(JSONEncoder().encode(stale))
+        try await server.sendEncrypted(stalePlaintext)
+        for index in 0 ..< ClockSyncBurstStateMachine.requestCount {
+            try #require(await waitUntil {
+                await server.clientJSONMessages(ofType: ClientTimeMessage.typeString).count >= baseline + index + 1
+            })
+            let messages = await server.clientJSONMessages(ofType: ClientTimeMessage.typeString)
+            let request = try JSONDecoder().decode(ClientTimeMessage.self, from: messages[baseline + index])
+            let transmitted = request.payload.clientTransmitted
+            #expect(transmitted > oldRequest.payload.clientTransmitted)
+            #expect(await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount)
+            time.advance(to: transmitted + 2)
+            let reply = ServerTimeMessage(payload: ServerTimePayload(
+                clientTransmitted: transmitted, serverReceived: transmitted + 1, serverTransmitted: transmitted + 1
+            ))
+            var plaintext = Data([NoiseFrameType.json])
+            try plaintext.append(JSONEncoder().encode(reply))
+            try await server.sendEncrypted(plaintext, receivedAt: [PresentationInstant(
+                rawMicroseconds: time.now + MonotonicClock.epochAnchorMicroseconds
+            )])
+        }
+        try #require(await waitUntil { await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount + 1 })
+        #expect(await server.clientJSONMessages(ofType: ClientTimeMessage.typeString).count == baseline + ClockSyncBurstStateMachine.requestCount)
+        await session.client.disconnect()
+        #expect(time.waiterCount == 0)
     }
 
     @Test("Re-handshake omits a pairing method disabled at runtime")
