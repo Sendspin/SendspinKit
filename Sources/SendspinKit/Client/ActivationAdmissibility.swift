@@ -160,6 +160,48 @@ enum MultiServerAdmission {
         var isPairingAttempt = false
     }
 
+    static let sessionCapacity = 2
+
+    struct Session: Sendable {
+        /// Connection identity, not server identity: separate sessions may name the same server.
+        let id: UUID
+        let candidate: Candidate
+    }
+
+    enum ActivationDecision: Equatable, Sendable {
+        case admit(displacing: Set<UUID>)
+        case reject
+    }
+
+    /// Call only after activation admissibility succeeds. Inadmissible activations use
+    /// their own response precedence and must never reach conflict arbitration.
+    /// The incoming candidate contains the new declaration; admitted candidates contain
+    /// current activities and actual in-progress-attempt protection, not pending pairing.
+    /// The caller must keep this snapshot authoritative until applying the whole result.
+    static func evaluate(
+        incoming: Session,
+        admitted: [Session],
+        isProvisional: Bool,
+        lastPlaybackServerId: String?
+    ) -> ActivationDecision {
+        let others = admitted.filter { $0.id != incoming.id }
+        var conflicts = others.filter {
+            !incoming.candidate.activities.isDisjoint(with: $0.candidate.activities)
+        }
+        if isProvisional, others.count >= sessionCapacity, conflicts.isEmpty {
+            conflicts = others.filter(\.candidate.activities.isEmpty)
+            guard !conflicts.isEmpty else { return .reject }
+        }
+        guard conflicts.allSatisfy({
+            arbitrate(
+                incoming: incoming.candidate,
+                existing: $0.candidate,
+                lastPlaybackServerId: lastPlaybackServerId
+            ) == .acceptIncoming
+        }) else { return .reject }
+        return .admit(displacing: Set(conflicts.map(\.id)))
+    }
+
     static func arbitrate(
         incoming: Candidate,
         existing: Candidate,
