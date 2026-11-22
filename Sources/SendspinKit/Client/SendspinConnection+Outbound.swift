@@ -135,6 +135,7 @@ extension SendspinConnection {
         }
         let startsPairing = message is ClientPairInitMessage
         let sendingAttemptID = pairingAttemptID
+        let sendingReservation = startsPairing ? pairingWindowReservation : nil
         if startsPairing {
             if pskCategory == .sentinel {
                 guard let reservation = pairingWindowReservation,
@@ -158,11 +159,16 @@ extension SendspinConnection {
                 try await transport.sendBinary(frame)
             }
             if startsPairing {
+                let revoked = sendingReservation.map { pairingWindowRuntime.initAuthorization.isRevoked($0) } ?? false
                 let current = sendingAttemptID != nil && pairingAttemptID == sendingAttemptID && !shuttingDown
+                    && sendingReservation == pairingWindowReservation && !revoked
                 if current {
                     pairingInitSent = true
                 }
                 admissionCoordinator?.finishPairingInit(id: admissionID, protectsCurrentAttempt: current)
+                if revoked {
+                    Task { await self.reconcilePairingWindowAuthorization() }
+                }
             }
         } catch {
             if startsPairing {

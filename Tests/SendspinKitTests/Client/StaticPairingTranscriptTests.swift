@@ -64,9 +64,39 @@ private func pairingRecords(_ store: any PairingRecordStore) async -> [PairingRe
     }
 }
 
+private actor PairingRetryGate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private(set) var entries = 0
+    var isReleased: Bool {
+        released
+    }
+
+    func wait() async {
+        entries += 1
+        await withTaskCancellationHandler {
+            if !released {
+                await withCheckedContinuation { waiters.append($0) }
+            }
+        } onCancel: {
+            Task { await self.release() }
+        }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
 private struct StaticTestSession {
     let client: SendspinClient
     let server: MockNoiseServer
+    let transport: MockTransport
     let store: any PairingRecordStore
     let events: AsyncStream<ClientEvent>
 }
@@ -123,12 +153,12 @@ private func makeStaticTestSession(
         try await side.beginAdmission(name: "Static Pairing Side")
         try await activateStatic(side)
         try await sideAccepted
-        return StaticTestSession(client: client, server: side, store: resolvedStore, events: events)
+        return StaticTestSession(client: client, server: side, transport: sideTransport, store: resolvedStore, events: events)
     }
-    return StaticTestSession(client: client, server: server, store: resolvedStore, events: events)
+    return StaticTestSession(client: client, server: server, transport: transport, store: resolvedStore, events: events)
 }
 
-private func activateStatic(_ server: MockNoiseServer) async throws {
+private func activateStatic(_ server: MockNoiseServer, waitForResponse: Bool = true) async throws {
     let previousMessages = await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
         + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
         + server.clientJSONMessages(ofType: PairAbortMessage.typeString).count
@@ -140,6 +170,7 @@ private func activateStatic(_ server: MockNoiseServer) async throws {
     let data = try JSONEncoder().encode(activation)
     let text = try #require(String(data: data, encoding: .utf8))
     try await server.sendJSON(text)
+    guard waitForResponse else { return }
     try #require(await waitUntil {
         await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
             + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
@@ -174,6 +205,12 @@ private func pairingTypes(_ server: MockNoiseServer) async -> [String] {
     await server.decryptedMessages.compactMap { message in
         guard message.first == NoiseFrameType.json else { return nil }
         return SendspinEncoding.messageType(of: Data(message.dropFirst()))
+    }
+}
+
+private func pairingWireTypes(_ server: MockNoiseServer) async -> [String] {
+    await pairingTypes(server).filter {
+        [ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString].contains($0)
     }
 }
 
@@ -346,6 +383,117 @@ struct StaticPairingWindowTests {
         #expect(await session.client.pairingWindow == nil)
         #expect(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(.userCancelled) } })
         #expect(session.client.currentPairing?.code == nil)
+        await session.client.disconnect()
+    }
+
+    @Test("window revocation aborts committed init before transport completion", arguments: [false, true])
+    func committedInitRevocation(replace: Bool) async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        await session.transport.holdNextOutboundCompletion()
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        #expect(await connection.pairingAttemptTask != nil)
+        let runtime = await connection.pairingWindowRuntime
+        #expect(runtime.initAuthorization.hasCommittedAttempts)
+        if replace {
+            _ = try await session.client.openPairingWindow()
+        } else {
+            try await session.client.cancelPairingWindow(window)
+        }
+        await session.transport.releaseOutboundCompletion()
+        try #require(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(.userCancelled) } })
+        #expect(await connection.pairingAttemptID == nil)
+        let data = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(try JSONDecoder().decode(PairAbortMessage.self, from: data).payload.reason == .userCancelled)
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await connection.pairingAttemptTask == nil)
+        if let current = await session.client.pairingWindow {
+            try await session.client.cancelPairingWindow(current.id)
+        }
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        await session.client.disconnect()
+    }
+
+    @Test("queued init loses cancelled window and uses replacement at FIFO commitment")
+    func queuedInitCancelReopen() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        await session.transport.holdNextOutboundCompletion()
+        let blocking = Task { try await connection.publishClientState() }
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let oldWindow = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingWindowReservation != nil })
+        let oldReservation = try #require(await connection.pairingWindowReservation)
+        let runtime = await connection.pairingWindowRuntime
+        #expect(!runtime.initAuthorization.isCommitted(oldReservation))
+        #expect(await connection.pairingAttemptTask == nil)
+        try await session.client.cancelPairingWindow(oldWindow)
+        let newWindow = try await session.client.openPairingWindow()
+        await session.transport.releaseOutboundCompletion()
+        try await blocking.value
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        let replacement = try #require(await connection.pairingWindowReservation)
+        #expect(replacement.window == newWindow)
+        #expect(replacement != oldReservation)
+        #expect(!runtime.initAuthorization.isCommitted(oldReservation))
+        #expect(await connection.pairingAttemptTask != nil)
+        #expect(await session.client.pairingWindow?.failedStaticAttempts == 0)
+        try await session.client.cancelPairingWindow(newWindow)
+        let data = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(try JSONDecoder().decode(PairAbortMessage.self, from: data).payload.reason == .userCancelled)
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        #expect(await connection.pairingAttemptTask == nil)
+        await session.client.disconnect()
+    }
+
+    @Test("competing retries cannot replace a committed reservation")
+    func competingRetriesRetainReservation() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        await session.transport.holdNextOutboundCompletion()
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await gate.entries == 1 })
+        let claim = try #require(await connection.pairingInitRetryClaim)
+        await connection.setPairingInitRetryGate(nil)
+        let completed = PairingRetryGate()
+        let competitor = Task {
+            await connection.retryWindowPairingInit()
+            await completed.release()
+        }
+        #expect(await waitUntil { await completed.isReleased })
+        #expect(await connection.pairingInitRetryClaim == claim)
+        #expect(await connection.pairingWindowReservation == nil)
+        await gate.release()
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let reservation = try #require(await connection.pairingWindowReservation)
+        let runtime = await connection.pairingWindowRuntime
+        await connection.retryWindowPairingInit()
+        #expect(await connection.pairingWindowReservation == reservation)
+        await session.transport.releaseOutboundCompletion()
+        await competitor.value
+        try await session.client.cancelPairingWindow(window)
+        _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
         await session.client.disconnect()
     }
 

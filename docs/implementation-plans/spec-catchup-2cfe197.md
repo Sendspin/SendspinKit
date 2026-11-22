@@ -452,6 +452,14 @@ The strict-pool failure was investigated rather than waived: the original detail
 
 **Stop for independent review before chunk 8.** The concrete reviewed defect and named deterministic race/receipt/configuration/lead gaps above are addressed. Do not infer native decoder conversion, real AudioQueue hardware-format reconstruction, or device-clock output-delay placement from these fixtures: `SelectivePCMOutput` mutates render geometry rather than reconstructing the backend, and its sample tests disable clock placement. Those dedicated reconstruction/placement proofs and real-device overlap/continuity measurements remain limits, requiring suitable hardware and permission for the latter. AC-07 is not independently accepted by this checkpoint; the next reviewer must explicitly assess these remaining limits rather than treating the broader format matrix as proven. Five unrelated helpers remain untouched; no remote or sibling writes occur.
 
+## Chunk 8 committed-init revocation and retry serialization review
+
+Review of `6180a1a` identified two live authorization races. Reconciliation now observes revoked reservation identity even while transport completion is suspended. Outbound completion captures the reservation and attempt, refuses to restore revoked or superseded state, and schedules reconciliation after the write. Admission begin/finish accounting remains paired around actual transport completion.
+
+Retry claims are installed before advertisement lookup, validated after each lookup/reservation suspension, and invalidated on attempt clear. Discarded reservations are explicitly finished. A DEBUG-only suspension hook exercises overlapping retries; it supplies no production authorization or output readiness.
+
+Encrypted regressions cover committed init cancellation/replacement, FIFO-queued init cancellation/reopening with exact pending/init/abort order, timeout start and untouched counters, and overlapping retry reservation identity with eventual runtime commitment/hold release. Restoring the sent-only reconciliation guard fails both public cancellation outcomes. Removing the retry-claim guard fails competitor completion, claim identity, and reservation assertions. Both mutations are restored. AC-09 output suppression remains incomplete and production dynamic init remains fail-closed; runtime event publication is unchanged.
+
 ## Chunk 8 reserved-key prerequisite — AC-08 incomplete
 
 The shared production `selectPairingLongTermPsk` rejection-samples before assigning a pending key or constructing any finalize/wrapping payload. It excludes Sentinel in every flow and excludes the matched pairing-session PSK by its existing authenticated identifier when the session category is pairing. The candidate source is internally injectable; production uses the system CSPRNG. No server-supplied-key message is introduced, and store reserved-key checks remain separate defense in depth.

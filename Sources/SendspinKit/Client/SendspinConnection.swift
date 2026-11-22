@@ -172,6 +172,13 @@ actor SendspinConnection {
     let pairingAttemptTimeout: Duration
     let pairingWindowRuntime: PairingWindowRuntime
     var pairingWindowReservation: PairingInitAuthorization.Reservation?
+    var pairingInitRetryClaim: UUID?
+    #if DEBUG
+        var pairingInitRetryGate: (@Sendable () async -> Void)?
+        func setPairingInitRetryGate(_ gate: (@Sendable () async -> Void)?) {
+            pairingInitRetryGate = gate
+        }
+    #endif
     var pairingWindowObserver: Task<Void, Never>?
     var pairingPskCandidateGenerator: @Sendable () -> Psk = { Psk.generate() }
 
