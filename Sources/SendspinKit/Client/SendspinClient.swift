@@ -1362,6 +1362,7 @@ public final class SendspinClient {
         // Invalidate any in-flight dial or arbitration before the first suspension, so
         // whichever one resumes sees a changed epoch and abandons its transport.
         sessionEpoch += 1
+        let disconnectEpoch = sessionEpoch
 
         guard let conn = connection else {
             if let side = pairingConnection {
@@ -1387,7 +1388,9 @@ public final class SendspinClient {
             return
         }
         await conn.disconnect(reason: reason)
-        if connection === conn {
+        // Abandoned setup can release identity before goodbye completes; only the
+        // disconnect's unchanged epoch may reconcile that ownerless projection.
+        if connection === conn || (connection == nil && sessionEpoch == disconnectEpoch) {
             applyDisconnected(reason: .explicit(reason))
         }
     }
