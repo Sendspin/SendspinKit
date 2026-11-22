@@ -613,28 +613,14 @@ extension SendspinConnection {
             secrets: nil,
             clientConfirmationSent: false
         )
-        guard let pairingStore else {
+        guard pairingStore != nil else {
             Log.client.error("Dynamic pairing requires a durable pairing store")
             clearPairingAttempt()
             disconnectReason = .connectionLost(nil)
             await closeTransport()
             return
         }
-        do {
-            let count = try await pairingStore.dynamicPairingRoundCount()
-            guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-            if count < dynamicPairingRoundLimit {
-                await sendDynamicPairInit(attemptID: authorizedAttemptID)
-            } else {
-                try? await sendPairingWrapped(
-                    ClientPairPendingMessage(payload: ClientPairPendingPayload(pairingIndex: pairingActivateCounter)),
-                    attemptID: authorizedAttemptID
-                )
-            }
-        } catch {
-            Log.client.error("Dynamic pairing budget read failed: \(error.localizedDescription)")
-            await failPairingStorage(for: authorizedAttemptID)
-        }
+        await retryWindowPairingInit()
     }
 
     func dynamicPairingCodeIsOffered(format: PairingCodeFormat) async -> Bool {
@@ -677,14 +663,38 @@ extension SendspinConnection {
             secrets: nil,
             clientConfirmationSent: false
         )
-        if pairingWindowOpen {
-            await sendStaticPairInit()
-        } else {
-            guard let attemptID = pairingAttemptID else { return }
+        await retryWindowPairingInit()
+    }
+
+    func reconcilePairingWindowAuthorization() async {
+        if pairingInitSent, let reservation = pairingWindowReservation,
+           pairingWindowRuntime.initAuthorization.isRevoked(reservation),
+           let attemptID = pairingAttemptID {
+            await abortPairingAttempt(reason: .userCancelled, attemptID: attemptID)
+            return
+        }
+        await retryWindowPairingInit()
+    }
+
+    func retryWindowPairingInit() async {
+        guard let attemptID = pairingAttemptID, !pairingInitSent, pairingWindowReservation == nil,
+              dynamicPairingAttempt != nil || staticPairingAttempt != nil else { return }
+        let advertisement = await livePairingAdvertisement()
+        let requiresHold = dynamicPairingAttempt != nil || advertisement.supportedPairMethods[PairMethod.dynamicPairingCode] != nil
+        let reservation = await pairingWindowRuntime.reserveInit(connection: admissionID, attempt: attemptID, requiresOutputHold: requiresHold)
+        guard pairingAttemptID == attemptID, !pairingInitSent else { return }
+        guard let reservation else {
             try? await sendPairingWrapped(
                 ClientPairPendingMessage(payload: ClientPairPendingPayload(pairingIndex: pairingActivateCounter)),
                 attemptID: attemptID
             )
+            return
+        }
+        pairingWindowReservation = reservation
+        if dynamicPairingAttempt != nil {
+            await sendDynamicPairInit(attemptID: attemptID)
+        } else {
+            await sendStaticPairInit(attemptID: attemptID)
         }
     }
 
@@ -694,13 +704,6 @@ extension SendspinConnection {
               var attempt = dynamicPairingAttempt,
               !attempt.pairInitSent
         else { return }
-        if pairingAttemptTask == nil {
-            pairingAttemptTask = Task { [weak self] in
-                try? await Task.sleep(for: self?.pairingAttemptTimeout ?? .seconds(120))
-                guard !Task.isCancelled else { return }
-                await self?.pairingAttemptTimedOut(attemptID: authorizedAttemptID)
-            }
-        }
         attempt.serverShare = nil
         attempt.cpace = nil
         attempt.secrets = nil
@@ -714,80 +717,19 @@ extension SendspinConnection {
             guard pairingAttemptID == authorizedAttemptID else { return }
             attempt.pairInitSent = true
             dynamicPairingAttempt = attempt
+        } catch PairingInitAuthorizationError.revoked {
+            guard pairingAttemptID == authorizedAttemptID else { return }
+            pairingWindowReservation = nil
+            await retryWindowPairingInit()
         } catch {
             guard pairingAttemptID == authorizedAttemptID else { return }
             clearPairingAttempt()
         }
     }
 
-    func openPairingWindow(attemptID: PairingAttemptID) async throws {
-        // The identity is reserved at admission, before the server chooses a
-        // pairing method. The operator can open connection-scoped authorization
-        // before the activation arrives.
-        guard pairingAttemptID == attemptID else {
-            throw SendspinClientError.stalePairingAttempt(attemptID)
-        }
-        pairingAttemptActive = true
-        let authorizedAttemptID = attemptID
-        guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else {
-            throw SendspinClientError.stalePairingAttempt(authorizedAttemptID)
-        }
-        // The deliberate gesture resets the device-wide budget even before method selection.
-        if !(pairingWindowOpen && dynamicPairingAttempt?.pairInitSent == true), let pairingStore {
-            do {
-                try await pairingStore.resetDynamicPairingBudget()
-                guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else {
-                    throw SendspinClientError.stalePairingAttempt(authorizedAttemptID)
-                }
-            } catch let error as SendspinClientError {
-                throw error
-            } catch {
-                Log.client.error("Dynamic pairing budget reset failed: \(error.localizedDescription)")
-                await failPairingStorage(for: authorizedAttemptID)
-                throw error
-            }
-        }
-        guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else {
-            throw SendspinClientError.stalePairingAttempt(authorizedAttemptID)
-        }
-        if pairingWindowOpen {
-            if dynamicPairingAttempt != nil {
-                await sendDynamicPairInit(attemptID: authorizedAttemptID)
-            }
-            return
-        }
-        pairingWindowFailedConfirmations = 0
-        pairingWindowOpen = true
-        pairingWindowAttemptID = authorizedAttemptID
-        let expiresAt = PresentationInstant.now.adding(pairingWindowLifetime)
-        pairingWindowExpiresAt = expiresAt
-        controlSink.enqueue(.pairingWindowChanged(ConnectionPairingWindowSnapshot(
-            attemptID: authorizedAttemptID,
-            expiresAt: expiresAt
-        )))
-        pairingWindowTask?.cancel()
-        pairingWindowTask = Task { [weak self] in
-            try? await Task.sleep(for: self?.pairingWindowLifetime ?? .seconds(300))
-            guard !Task.isCancelled else { return }
-            await self?.expirePairingWindow(for: authorizedAttemptID)
-        }
-        if dynamicPairingAttempt != nil {
-            await sendDynamicPairInit(attemptID: authorizedAttemptID)
-        } else if staticPairingAttempt != nil {
-            await sendStaticPairInit(attemptID: authorizedAttemptID)
-        }
-    }
-
     func sendStaticPairInit(attemptID: PairingAttemptID? = nil) async {
         guard attemptID == nil || pairingAttemptID == attemptID,
               var attempt = staticPairingAttempt, attempt.cpace == nil else { return }
-        pairingAttemptTask?.cancel()
-        let attemptID = pairingAttemptID
-        pairingAttemptTask = Task { [weak self] in
-            try? await Task.sleep(for: self?.pairingAttemptTimeout ?? .seconds(120))
-            guard !Task.isCancelled else { return }
-            await self?.pairingAttemptTimedOut(attemptID: attemptID)
-        }
         #if DEBUG
             let scalarOverride = pairingScalarBOverride
         #else
@@ -805,51 +747,28 @@ extension SendspinConnection {
         }
         staticPairingAttempt = attempt
         guard let attemptID = pairingAttemptID else { return }
-        try? await sendPairingWrapped(
-            ClientPairInitMessage(payload: ClientPairInitPayload(pairingIndex: attempt.pairingIndex, commitB: nil)),
-            attemptID: attemptID
-        )
-    }
-
-    /// Close the connection-scoped authorization window. The snapshot's
-    /// lifetime is the public authorization state, so clearing it emits exactly
-    /// one nil event even if a close races expiry or finalization.
-    func closePairingWindow(for attemptID: PairingAttemptID? = nil, cancelTask: Bool = true) {
-        guard attemptID == nil || pairingWindowAttemptID == attemptID else { return }
-        let hadPublicWindow = pairingWindowExpiresAt != nil
-        pairingWindowOpen = false
-        pairingWindowFailedConfirmations = 0
-        pairingWindowAttemptID = nil
-        pairingWindowExpiresAt = nil
-        if cancelTask {
-            pairingWindowTask?.cancel()
+        do {
+            try await sendPairingWrapped(
+                ClientPairInitMessage(payload: ClientPairInitPayload(pairingIndex: attempt.pairingIndex, commitB: nil)),
+                attemptID: attemptID
+            )
+        } catch PairingInitAuthorizationError.revoked {
+            guard pairingAttemptID == attemptID else { return }
+            pairingWindowReservation = nil
+            attempt.cpace = nil
+            staticPairingAttempt = attempt
+            await retryWindowPairingInit()
+        } catch {
+            guard pairingAttemptID == attemptID else { return }
+            clearPairingAttempt()
         }
-        pairingWindowTask = nil
-        if hadPublicWindow {
-            controlSink.enqueue(.pairingWindowChanged(nil))
-        }
-    }
-
-    /// Expiry runs in the window task itself, so it must clear the state without
-    /// cancelling that currently executing task.
-    func expirePairingWindow(for attemptID: PairingAttemptID) {
-        guard pairingWindowAttemptID == attemptID, pairingWindowExpiresAt != nil else { return }
-        closePairingWindow(for: attemptID, cancelTask: false)
     }
 
     func cancelPairing(attemptID: PairingAttemptID) async throws {
-        if pairingWindowAttemptID == attemptID {
-            closePairingWindow()
-            guard let activeID = pairingAttemptID else { return }
-            await abortPairingAttempt(reason: .userCancelled, attemptID: activeID)
-            return
-        }
-        guard pairingAttemptID == attemptID else { throw SendspinClientError.stalePairingAttempt(attemptID) }
-        guard dynamicPairingAttempt != nil || staticPairingAttempt != nil || pendingPairingPsk != nil || pairingAttemptActive else {
-            closePairingWindow()
+        guard pairingAttemptID == attemptID,
+              dynamicPairingAttempt != nil || staticPairingAttempt != nil || pendingPairingPsk != nil || pairingAttemptActive else {
             throw SendspinClientError.stalePairingAttempt(attemptID)
         }
-        closePairingWindow()
         discardingPairingMessages = true
         clearPairingAttempt(reason: .userCancelled)
         guard pairingAttemptID == nil else { return }
@@ -912,29 +831,13 @@ extension SendspinConnection {
             attempt.sid = nil
             attempt.cpace = nil
         }
-        guard let prs = attempt.prs, let emission = attempt.emission else { throw PairingProtocolError.invalidSequence }
-        guard let pairingStore else {
-            await failPairingStorage(for: authorizedAttemptID)
-            return
-        }
-        guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-        let reservation: DynamicPairingRoundReservation
-        do {
-            reservation = try await pairingStore.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
-        } catch {
-            Log.client.error("Dynamic pairing budget reservation failed: \(error.localizedDescription)")
-            await failPairingStorage(for: authorizedAttemptID)
-            return
-        }
-        // An attempt superseded during the store await consumes a round without emitting.
-        // This only reduces remaining attempts, never exceeds the limit; a refund requires
-        // a persistence API.
-        guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-        guard case .reserved = reservation else {
-            await abortPairingAttempt(reason: .pairingCodeMismatch, attemptID: authorizedAttemptID)
-            return
-        }
-        // Each emitted round consumes global budget, but its sid counts only this attempt.
+        guard let prs = attempt.prs, var emission = attempt.emission else { throw PairingProtocolError.invalidSequence }
+        guard let reservation = pairingWindowReservation,
+              await pairingWindowRuntime.beginDynamicRound(reservation),
+              pairingAttemptID == authorizedAttemptID,
+              let receipt = pairingWindowRuntime.initAuthorization.prepareRound(reservation) else { return }
+        emission.receipt = receipt
+        // Round indices are attempt-local; failures belong to the authorizing device window.
         attempt.round += 1
         enqueuePairingCode(emission)
         #if DEBUG
@@ -1017,11 +920,10 @@ extension SendspinConnection {
             CPaceX25519.mcfTag(isk: secrets.isk, sid: attempt.sid, share: serverShare, associatedData: CPaceX25519.defaultInitiatorAD)
         ) else {
             guard let attemptID = pairingAttemptID else { return }
-            if pairingWindowOpen {
-                pairingWindowFailedConfirmations += 1
-                if pairingWindowFailedConfirmations >= staticPairingWindowFailureLimit {
-                    closePairingWindow()
-                }
+            if let reservation = pairingWindowReservation {
+                pairingWindowReservation = nil
+                await pairingWindowRuntime.finishInit(reservation, failedStatic: true)
+                guard pairingAttemptID == attemptID else { return }
             }
             await abortPairingAttempt(reason: .pairingCodeMismatch, attemptID: attemptID)
             return
@@ -1068,20 +970,10 @@ extension SendspinConnection {
         else { throw PairingProtocolError.invalidSequence }
         let expected = CPaceX25519.mcfTag(isk: secrets.isk, sid: sid, share: serverShare, associatedData: CPaceX25519.defaultInitiatorAD)
         guard CPaceX25519.constantTimeEqual(tag, expected) else {
-            guard let pairingStore else {
-                await failPairingStorage(for: authorizedAttemptID)
-                return
-            }
-            let count: UInt32
-            do {
-                count = try await pairingStore.dynamicPairingRoundCount()
-            } catch {
-                Log.client.error("Dynamic pairing budget read failed: \(error.localizedDescription)")
-                await failPairingStorage(for: authorizedAttemptID)
-                return
-            }
+            guard let reservation = pairingWindowReservation else { return }
+            let canRetry = await pairingWindowRuntime.failDynamicRound(reservation)
             guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-            if count < dynamicPairingRoundLimit {
+            if canRetry {
                 attempt.serverShare = nil
                 attempt.cpace = nil
                 attempt.secrets = nil
@@ -1098,16 +990,6 @@ extension SendspinConnection {
                 guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
                 await abortPairingAttempt(reason: .pairingCodeMismatch, attemptID: authorizedAttemptID)
             }
-            return
-        }
-        do {
-            try await pairingStore?.resetDynamicPairingBudget()
-        } catch {
-            Log.client.error("Dynamic pairing budget reset failed: \(error.localizedDescription)")
-            guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-            clearPairingAttempt()
-            disconnectReason = .connectionLost(nil)
-            await closeTransport()
             return
         }
         guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
@@ -1178,6 +1060,12 @@ extension SendspinConnection {
     }
 
     func clearPairingAttempt(reason: PairAbortReason? = nil, emitCodeRemoval: Bool = true) {
+        if let reservation = pairingWindowReservation {
+            pairingWindowRuntime.initAuthorization.invalidateDelivery(reservation)
+            let runtime = pairingWindowRuntime
+            Task { await runtime.finishInit(reservation) }
+        }
+        pairingWindowReservation = nil
         pairingInitSent = false
         admissionCoordinator?.endPairingAttempt(id: admissionID)
         if let reason, let id = pairingAttemptID, let peer = pairingAttemptPeer {
@@ -1225,7 +1113,11 @@ extension SendspinConnection {
                 return
             }
             guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
-            closePairingWindow()
+            if let reservation = pairingWindowReservation {
+                pairingWindowReservation = nil
+                await pairingWindowRuntime.finishInit(reservation, success: true)
+                guard pairingAttemptID == authorizedAttemptID else { return }
+            }
             clearPairingAttempt()
             if let successSnapshot {
                 controlSink.enqueue(.paired(successSnapshot))
@@ -1244,7 +1136,11 @@ extension SendspinConnection {
                 try? await pairingStore.releaseProtection(incumbentLease)
             }
             pairingProtectionLease = lease
-            closePairingWindow()
+            if let reservation = pairingWindowReservation {
+                pairingWindowReservation = nil
+                await pairingWindowRuntime.finishInit(reservation, success: true)
+                guard pairingAttemptID == authorizedAttemptID else { return }
+            }
             clearPairingAttempt()
             if let successSnapshot {
                 controlSink.enqueue(.paired(successSnapshot))

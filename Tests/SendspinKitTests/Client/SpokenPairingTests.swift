@@ -43,6 +43,7 @@ struct SpokenPairingTests {
         await server.startReadback()
         try await server.sendActivation(activities: [], activeRoles: [])
         try await accepted
+        try await client.openAuthorizedPairingWindowForTesting()
         let activation = ServerActivateMessage(payload: ServerActivatePayload(
             activities: [.pairing],
             activeRoles: [],

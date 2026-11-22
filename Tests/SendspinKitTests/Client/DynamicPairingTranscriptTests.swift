@@ -211,14 +211,9 @@ private func dynamicServerTranscript(
     _ session: DynamicTestSession,
     format: PairingCodeFormat = .digits,
     badServerConfirmation: Bool = false,
-    operatorOpen: Bool = false
+    operatorOpen: Bool = true
 ) async throws -> (PairingCodeEmission, [String]) {
     let fixture = try dynamicFixture()
-    if operatorOpen, !session.hasPrimary {
-        for _ in 0 ..< dynamicPairingRoundLimit {
-            _ = try await session.store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
-        }
-    }
     if !session.hasPrimary {
         try await activateDynamic(session.server, format: format)
     }
@@ -226,7 +221,7 @@ private func dynamicServerTranscript(
     if operatorOpen {
         _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
         let attemptID = try #require(await MainActor.run { session.client.currentPairing?.id })
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         initData = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
     } else {
         initData = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
@@ -326,7 +321,7 @@ struct DynamicPairingTranscriptTests {
         )
         let (emission, _) = try await dynamicServerTranscript(session, operatorOpen: true)
         #expect(emission.format == .digits)
-        #expect(session.client.connectionPairingWindow != nil)
+        #expect(await session.client.pairingWindow != nil)
         #expect(emission.payload == fixture.digitsCode)
         #expect(emission.payload == "268386")
         let confirms = try await waitForClientMessage(session.server, type: ClientPairConfirmMessage.typeString)
@@ -382,10 +377,12 @@ struct DynamicPairingTranscriptTests {
             pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash),
             pairingScalarBOverride: dataFromHex(fixture.scalarB)
         )
-        let windowEventsTask = Task { () -> [ClientEvent] in
-            var events = [ClientEvent]()
-            for await event in session.client.events() {
-                if case .pairingWindowChanged = event {
+        let deviceEvents = session.client.pairingEvents
+        let windowEventsTask = Task { () -> [PairingDeviceEvent] in
+            var events = [PairingDeviceEvent]()
+            for await event in deviceEvents {
+                if case let .windowChanged(window) = event {
+                    guard window != nil || !events.isEmpty else { continue }
                     events.append(event)
                     if events.count == 2 {
                         return events
@@ -408,13 +405,13 @@ struct DynamicPairingTranscriptTests {
             return
         }
         #expect(events.count == 2)
-        guard case .pairingWindowChanged(.some) = events[0],
-              case .pairingWindowChanged(nil) = events[1] else {
+        guard case .windowChanged(.some) = events[0],
+              case .windowChanged(nil) = events[1] else {
             Issue.record("parked dynamic pairing window did not emit open then nil")
             await session.client.disconnect()
             return
         }
-        #expect(session.client.connectionPairingWindow == nil)
+        #expect(await session.client.pairingWindow == nil)
         await session.client.disconnect()
     }
 
@@ -464,7 +461,7 @@ struct DynamicPairingTranscriptTests {
         let first = try await makeDynamicTestSession(store: store)
         _ = try await dynamicServerTranscript(first, badServerConfirmation: true)
         _ = try await waitForClientMessage(first.server, type: ClientPairRetryMessage.typeString)
-        #expect(try await store.dynamicPairingRoundCount() == 1)
+        #expect(await first.client.pairingWindow?.failedDynamicRounds == 1)
         let firstID = try #require(first.client.currentPairing?.id)
         try await first.client.cancelPairing(attemptID: firstID)
         await first.client.disconnect()
@@ -475,6 +472,7 @@ struct DynamicPairingTranscriptTests {
             pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash),
             pairingScalarBOverride: dataFromHex(fixture.scalarB)
         )
+        try await next.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(next.server)
         let initData = try await waitForClientMessage(next.server, type: ClientPairInitMessage.typeString)
         let pairInit = try JSONDecoder().decode(ClientPairInitMessage.self, from: initData)
@@ -489,7 +487,7 @@ struct DynamicPairingTranscriptTests {
             round: 1
         )
         #expect(await connection.dynamicPairingAttempt?.sid == expectedSID)
-        #expect(try await store.dynamicPairingRoundCount() == 2)
+        #expect(await next.client.pairingWindow?.failedDynamicRounds == 0)
         let expectedCPace = try CPace(
             role: .responder,
             prs: Data(fixture.digitsCode.utf8),
@@ -509,7 +507,7 @@ struct DynamicPairingTranscriptTests {
         )
         _ = try await dynamicServerTranscript(session, badServerConfirmation: true)
         _ = try await waitForClientMessage(session.server, type: ClientPairRetryMessage.typeString)
-        #expect(try await session.store.dynamicPairingRoundCount() == 1)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 1)
         let firstID = try #require(session.client.currentPairing?.id)
         try await session.client.cancelPairing(attemptID: firstID)
         _ = try await waitForClientMessage(session.server, type: PairAbortMessage.typeString)
@@ -530,17 +528,18 @@ struct DynamicPairingTranscriptTests {
             round: expectedRound
         )
         #expect(await connection.dynamicPairingAttempt?.sid == expectedSID)
-        #expect(try await session.store.dynamicPairingRoundCount() == 2)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 1)
         await session.client.disconnect()
     }
 
-    @Test("duplicate server pair-init before auth closes silently without charging", arguments: [false, true])
+    @Test("duplicate server pair-init closes silently and counts its emitted round", arguments: [false, true])
     func duplicatePairInitBeforeAuthClosesSilently(afterRetry: Bool) async throws {
         let session = try await makeDynamicTestSession()
         if afterRetry {
             _ = try await dynamicServerTranscript(session, badServerConfirmation: true)
             _ = try await waitForClientMessage(session.server, type: ClientPairRetryMessage.typeString)
         } else {
+            try await session.client.openAuthorizedPairingWindowForTesting()
             try await activateDynamic(session.server)
             _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         }
@@ -549,11 +548,11 @@ struct DynamicPairingTranscriptTests {
             payload: ServerPairInitPayload(nonceA: nonceA)
         )), encoding: .utf8)))
         _ = try #require(await codeEvent(session.events))
-        let budgetBeforeDuplicate = try await session.store.dynamicPairingRoundCount()
+        let budgetBeforeDuplicate = try #require(await session.client.pairingWindow?.failedDynamicRounds)
         let authCount = await session.server.clientJSONMessages(ofType: ClientPairAuthMessage.typeString).count
         try await session.server.sendJSON(#"{"type":"server/pair-init","payload":{}}"#)
         #expect(await waitUntil { await session.server.disconnectCalled })
-        #expect(try await session.store.dynamicPairingRoundCount() == budgetBeforeDuplicate)
+        #expect(await waitUntil { await session.client.pairingWindow?.failedDynamicRounds == budgetBeforeDuplicate + 1 })
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
         #expect(await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).isEmpty)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairAuthMessage.typeString).count == authCount)
@@ -581,7 +580,7 @@ struct DynamicPairingTranscriptTests {
         )
         let (emission, _) = try await dynamicServerTranscript(session, badServerConfirmation: true)
         _ = try await waitForClientMessage(session.server, type: ClientPairRetryMessage.typeString)
-        #expect(try await session.store.dynamicPairingRoundCount() == 1)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 1)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
         #expect(emission.payload.count == 6)
 
@@ -590,7 +589,7 @@ struct DynamicPairingTranscriptTests {
         let retryEmissionEvent = try #require(await retryEventTask.value)
         let retryEmission = try retryEmissionEvent.unwrapEmission()
         #expect(retryEmission.payload == emission.payload)
-        #expect(try await session.store.dynamicPairingRoundCount() == 2)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 1)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
         let roundTwoSID = CPaceSessionIdentifier.make(
             handshakeHash: dataFromHex(fixture.handshakeHash),
@@ -653,6 +652,7 @@ struct DynamicPairingTranscriptTests {
         #expect(await MainActor.run { session.client.connectionState == .connected })
         #expect(await !server.disconnectCalled)
 
+        try await session.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(server)
         let retryInitData = try await waitForClientMessage(server, type: ClientPairInitMessage.typeString)
         let retryInit = try JSONDecoder().decode(ClientPairInitMessage.self, from: retryInitData)
@@ -676,6 +676,7 @@ struct DynamicPairingTranscriptTests {
         let fixture = try dynamicFixture()
         let session = try await makeDynamicTestSession()
         let server = session.server
+        try await session.client.openAuthorizedPairingWindowForTesting()
 
         try await activateDynamic(server)
         let firstInitData = try await waitForClientMessage(server, type: ClientPairInitMessage.typeString)
@@ -700,13 +701,13 @@ struct DynamicPairingTranscriptTests {
 @MainActor
 @Suite("Dynamic pairing budget", .timeLimit(.minutes(1)))
 struct DynamicPairingFailureCounterTests {
-    @Test("verified confirmation resets the dynamic budget")
+    @Test("window counts failed confirmation and closes only after successful finalize")
     func counterSemantics() async throws {
         let store = InMemoryPairingRecordStore()
         let session = try await makeDynamicTestSession(store: store)
         _ = try await dynamicServerTranscript(session, badServerConfirmation: true)
         _ = try await waitForClientMessage(session.server, type: ClientPairRetryMessage.typeString)
-        #expect(try await store.dynamicPairingRoundCount() == 1)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 1)
         #expect(await MainActor.run { session.client.connectionState == .connected })
         await session.client.disconnect()
 
@@ -715,7 +716,10 @@ struct DynamicPairingFailureCounterTests {
         _ = try await dynamicServerTranscript(success)
         _ = try await waitForClientMessage(success.server, type: ClientPairConfirmMessage.typeString)
         _ = try await waitForClientMessage(success.server, type: ClientPairFinalizeMessage.typeString)
-        #expect(try await successStore.dynamicPairingRoundCount() == 0)
+        #expect(await success.client.pairingWindow?.failedDynamicRounds == 0)
+        #expect(await success.client.pairingWindow?.state == .open)
+        try await success.server.sendJSON(#"{"type":"server/pair-finalize","payload":{}}"#)
+        #expect(await waitUntil { await success.client.pairingWindow == nil })
         await success.client.disconnect()
 
         await session.client.disconnect()
@@ -725,24 +729,24 @@ struct DynamicPairingFailureCounterTests {
 @MainActor
 @Suite("Pairing window", .timeLimit(.minutes(1)))
 struct PairingWindowTests {
-    @Test("reopening an active dynamic window preserves consumed budget")
-    func reopeningActiveDynamicWindowPreservesBudget() async throws {
+    @Test("replacement gesture creates a fresh window without duplicate init")
+    func replacementWindowDoesNotDuplicateInit() async throws {
         let session = try await makeDynamicTestSession()
         let id = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: id)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: id)
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
-        _ = try await session.store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
-        let budget = try await session.store.dynamicPairingRoundCount()
+        let oldWindow = try #require(await session.client.pairingWindow?.id)
         let currentID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: currentID)
-        #expect(try await session.store.dynamicPairingRoundCount() == budget)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: currentID)
+        #expect(await session.client.pairingWindow?.id != oldWindow)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 0)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
         await session.client.disconnect()
     }
 
-    @Test("one gesture releases exhausted budget in either ordering", arguments: [false, true])
-    func oneGestureReleasesExhaustedBudget(windowFirst: Bool) async throws {
+    @Test("legacy store exhaustion cannot block an authorized window in either ordering", arguments: [false, true])
+    func legacyStoreExhaustionDoesNotBlockWindow(windowFirst: Bool) async throws {
         let store = InMemoryPairingRecordStore()
         for _ in 0 ..< dynamicPairingRoundLimit {
             _ = try await store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
@@ -750,35 +754,32 @@ struct PairingWindowTests {
         let session = try await makeDynamicTestSession(store: store)
         if windowFirst {
             let id = try #require(session.client.currentPairing?.id)
-            try await session.client.openPairingWindow(for: id)
+            try await session.client.openAuthorizedPairingWindowForTesting(for: id)
         }
         try await activateDynamic(session.server)
         if !windowFirst {
             _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
             let id = try #require(session.client.currentPairing?.id)
-            try await session.client.openPairingWindow(for: id)
+            try await session.client.openAuthorizedPairingWindowForTesting(for: id)
         }
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
-        #expect(try await store.dynamicPairingRoundCount() == 0)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == 0)
+        #expect(await session.client.pairingWindow?.state == .open)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
         #expect(session.client.connectionState == .connected)
         await session.client.disconnect()
     }
 
-    @Test("round-limit attempts wait for an operator window and do not start the timeout")
-    func roundLimitWaitsForWindow() async throws {
-        let store = InMemoryPairingRecordStore()
-        for _ in 0 ..< dynamicPairingRoundLimit {
-            _ = try await store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
-        }
-        let session = try await makeDynamicTestSession(store: store, attemptTimeout: .milliseconds(100))
+    @Test("pending attempts wait for an operator window and do not start the timeout")
+    func pendingAttemptWaitsForWindow() async throws {
+        let session = try await makeDynamicTestSession(attemptTimeout: .milliseconds(100))
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         try await Task.sleep(for: .milliseconds(150))
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
         let attemptID = try #require(await MainActor.run { session.client.currentPairing?.id })
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let refreshedAttemptID = try #require(await MainActor.run { session.client.currentPairing?.id })
         try await session.client.cancelPairing(attemptID: refreshedAttemptID)
@@ -789,82 +790,64 @@ struct PairingWindowTests {
 @MainActor
 @Suite("Pairing final fences", .timeLimit(.minutes(1)))
 struct PairingFinalFenceTests {
-    @Test("reset failure publishes no authorization window or code and disconnects")
-    func resetFailureIsTerminalBeforeWindowPublication() async throws {
-        let store = FinalFenceStore(initialRounds: dynamicPairingRoundLimit, reset: .throws)
-        let session = try await makeDynamicTestSession(store: store)
+    @Test("unacknowledged current hold keeps dynamic attempt pending")
+    func unacknowledgedHoldKeepsAttemptPending() async throws {
+        let session = try await makeDynamicTestSession()
+        let window = try await session.client.openPairingWindow()
+        let hold = try #require(await session.client.pairingOutputHold)
+        try await session.client.pairingWindowRuntime.completeInternalBarriersForTesting(hold.id)
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
-        let attemptID = try #require(session.client.currentPairing?.id)
-
-        await #expect(throws: PairingRecordStoreError.storageExhausted) {
-            try await session.client.openPairingWindow(for: attemptID)
-        }
-        #expect(await waitUntil { await session.server.disconnectCalled })
-        #expect(session.client.connectionPairingWindow == nil)
+        let connection = try #require(session.client.connection)
+        #expect(await connection.pairingAttemptTask == nil)
+        #expect(await session.client.pairingWindow?.id == window)
         #expect(session.client.currentPairing?.code == nil)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         await session.client.disconnect()
     }
 
-    @Test("reserve failure at round start publishes no code and disconnects")
-    func reserveFailureIsTerminalBeforeWindowPublication() async throws {
-        let store = FinalFenceStore(initialRounds: dynamicPairingRoundLimit, reset: .succeeds, reserve: .throwsAfterReset)
-        let session = try await makeDynamicTestSession(store: store)
+    @Test("stale window cancellation cannot abort replacement authorization")
+    func staleCancellationPreservesReplacement() async throws {
+        let session = try await makeDynamicTestSession()
+        let old = try await session.client.openPairingWindow()
+        try await session.client.openAuthorizedPairingWindowForTesting()
+        let current = try #require(await session.client.pairingWindow?.id)
+        await #expect(throws: SendspinDeviceError.stalePairingWindow(old)) {
+            try await session.client.cancelPairingWindow(old)
+        }
         try await activateDynamic(session.server)
-        _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
-        let attemptID = try #require(session.client.currentPairing?.id)
-
-        try await session.client.openPairingWindow(for: attemptID)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
-        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairInitMessage(
-            payload: ServerPairInitPayload(nonceA: Base64URL.encode(Psk.generate().bytes))
-        )), encoding: .utf8)))
-        #expect(await waitUntil { await session.server.disconnectCalled })
-        #expect(await waitUntil { await MainActor.run { session.client.connectionState == .disconnected } })
-        #expect(session.client.connectionPairingWindow == nil)
-        #expect(session.client.currentPairing?.code == nil)
+        #expect(await session.client.pairingWindow?.id == current)
+        #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
         await session.client.disconnect()
     }
 
-    @Test("cancellation while reset is blocked makes the public open stale")
-    func cancellationDuringResetCannotPublishWindow() async throws {
-        let store = FinalFenceStore(initialRounds: dynamicPairingRoundLimit, reset: .blocks)
-        let session = try await makeDynamicTestSession(store: store)
+    @Test("stale hold acknowledgement cannot release replacement pending attempt")
+    func staleAcknowledgementKeepsReplacementPending() async throws {
+        let session = try await makeDynamicTestSession()
+        _ = try await session.client.openPairingWindow()
+        let old = try #require(await session.client.pairingOutputHold)
+        let current = try await session.client.openPairingWindow()
+        let hold = try #require(await session.client.pairingOutputHold)
+        try await session.client.pairingWindowRuntime.completeInternalBarriersForTesting(hold.id)
+        await #expect(throws: SendspinDeviceError.stalePairingOutputHold(old.id)) {
+            try await session.client.acknowledgePairingOutputSuppressed(old.id)
+        }
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
-        let attemptID = try #require(session.client.currentPairing?.id)
-        let open = Task { () -> Result<Void, Error> in
-            do {
-                try await session.client.openPairingWindow(for: attemptID)
-                return .success(())
-            } catch { return .failure(error) }
-        }
-        #expect(await waitUntil { await store.resetStarted })
-
-        try await session.client.cancelPairing(attemptID: attemptID)
-        _ = try await waitForClientMessage(session.server, type: PairAbortMessage.typeString)
-        await store.releaseReset()
-        let result = await open.value
-        guard case let .failure(error) = result else {
-            Issue.record("opening a cancelled attempt must not report success")
-            await session.client.disconnect()
-            return
-        }
-        #expect(error as? SendspinClientError == .stalePairingAttempt(attemptID))
-        #expect(session.client.connectionPairingWindow == nil)
+        #expect(await session.client.pairingWindow?.id == current)
+        #expect(await session.client.pairingOutputHold?.acknowledged == false)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
-        #expect(await MainActor.run { session.client.connectionState == .connected })
         await session.client.disconnect()
     }
 
     @Test("retry exhaustion sends a terminal abort and leaves no live attempt")
     func retryExhaustionAbortsTerminally() async throws {
-        let store = InMemoryPairingRecordStore()
-        for _ in 0 ..< dynamicPairingRoundLimit - 1 {
-            _ = try await store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
-        }
-        let session = try await makeDynamicTestSession(store: store)
+        let fixture = try dynamicFixture()
+        let session = try await makeDynamicTestSession(
+            nonceBOverride: dataFromHex(fixture.nonceB),
+            pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash)
+        )
         let terminalEvents = AtomicList<String>()
         let terminalStream = session.client.events()
         let observer = Task {
@@ -880,97 +863,36 @@ struct PairingFinalFenceTests {
             }
         }
         defer { observer.cancel() }
-        _ = try await dynamicServerTranscript(session, badServerConfirmation: true)
+        let (emission, _) = try await dynamicServerTranscript(session, badServerConfirmation: true)
+        for round in 2 ... Int(dynamicPairingRoundLimit) {
+            _ = try await waitForClientMessage(session.server, type: ClientPairRetryMessage.typeString, count: round - 1)
+            #expect(await session.client.pairingWindow?.failedDynamicRounds == round - 1)
+            try await session.server.sendJSON(#"{"type":"server/pair-init","payload":{}}"#)
+            _ = try #require(await codeEvent(session.events))
+            let cpace = try CPace(role: .initiator, prs: Data(emission.payload.utf8), sid: CPaceSessionIdentifier.make(
+                handshakeHash: dataFromHex(fixture.handshakeHash), counter: fixture.counter, round: UInt32(round)
+            ))
+            try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairAuthMessage(
+                payload: ServerPairAuthPayload(pakeMsg1: Base64URL.encode(cpace.publicShare))
+            )), encoding: .utf8)))
+            _ = try await waitForClientMessage(session.server, type: ClientPairAuthMessage.typeString, count: round)
+            try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairConfirmMessage(
+                payload: ServerPairConfirmPayload(serverKc: Base64URL.encode(Data(repeating: 0, count: 64)))
+            )), encoding: .utf8)))
+        }
 
         let abort = try await waitForClientMessage(session.server, type: PairAbortMessage.typeString)
         #expect(try JSONDecoder().decode(PairAbortMessage.self, from: abort).payload.reason == .pairingCodeMismatch)
         try #require(await waitUntil(timeout: .seconds(3)) { terminalEvents.all.contains("ended") })
         #expect(await waitUntil(timeout: .milliseconds(100)) { terminalEvents.all == ["ended", "codeRemoved"] })
+        #expect(await session.client.pairingWindow?.state == .exhausted)
+        #expect(await session.client.pairingWindow?.failedDynamicRounds == Int(dynamicPairingRoundLimit))
+        try await activateDynamic(session.server)
+        _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString, count: 2)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
         #expect(await MainActor.run { session.client.connectionState == .connected })
         await session.client.disconnect()
-    }
-}
-
-private enum FinalFenceReset: Sendable {
-    case succeeds
-    case `throws`
-    case blocks
-}
-
-private enum FinalFenceReserve: Sendable {
-    case succeeds
-    case throwsAfterReset
-}
-
-private actor FinalFenceStore: PairingRecordStore {
-    private var rounds: UInt32
-    private let resetMode: FinalFenceReset
-    private let reserveMode: FinalFenceReserve
-    private var resetContinuation: CheckedContinuation<Void, Never>?
-    private(set) var resetStarted = false
-
-    init(
-        initialRounds: UInt32 = 0,
-        reset: FinalFenceReset = .succeeds,
-        reserve: FinalFenceReserve = .succeeds
-    ) {
-        rounds = initialRounds
-        resetMode = reset
-        reserveMode = reserve
-    }
-
-    func listRecords() async throws -> [PairingRecord] {
-        []
-    }
-
-    func insertOrReplace(_: PairingRecord) async throws {
-        throw PairingRecordStoreError.storageExhausted
-    }
-
-    func insertOrReplaceAndProtect(_: PairingRecord) async throws -> PairingRecordProtectionLease {
-        throw PairingRecordStoreError.storageExhausted
-    }
-
-    func remove(pskId _: String) async throws {}
-    func markUsed(pskId _: String) async throws {}
-    func storageAccounting() async throws -> PairingStorageAccounting? {
-        nil
-    }
-
-    func acquireProtection(pskId: String, serverId _: String?) async throws -> PairingRecordProtectionLease {
-        PairingRecordProtectionLease(id: UUID(), pskIds: [pskId])
-    }
-
-    func releaseProtection(_: PairingRecordProtectionLease) async throws {}
-    func dynamicPairingRoundCount() async throws -> UInt32 {
-        rounds
-    }
-
-    func reserveDynamicPairingRound(limit: UInt32) async throws -> DynamicPairingRoundReservation {
-        if reserveMode == .throwsAfterReset, rounds == 0 {
-            throw PairingRecordStoreError.storageExhausted
-        }
-        guard rounds < limit else { return .exhausted }
-        rounds += 1
-        return .reserved(round: rounds, remaining: limit - rounds)
-    }
-
-    func resetDynamicPairingBudget() async throws {
-        switch resetMode {
-        case .succeeds:
-            rounds = 0
-        case .throws:
-            throw PairingRecordStoreError.storageExhausted
-        case .blocks:
-            resetStarted = true
-            await withCheckedContinuation { resetContinuation = $0 }
-            rounds = 0
-        }
-    }
-
-    func releaseReset() {
-        resetContinuation?.resume()
-        resetContinuation = nil
+        #expect(await session.client.pairingWindow?.state == .exhausted)
     }
 }
 
@@ -980,6 +902,7 @@ struct DynamicPairingProtocolErrorTests {
     @Test("wrong nonce length silently closes without abort or persistence")
     func wrongLengthNonceClosesSilently() async throws {
         let session = try await makeDynamicTestSession()
+        try await session.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         try await session.server.sendJSON(#"{"type":"server/pair-init","payload":{"nonce_A":"AA"}}"#)
@@ -993,6 +916,7 @@ struct DynamicPairingProtocolErrorTests {
     @Test("low-order pake share silently closes without abort or counter mutation")
     func lowOrderShareClosesSilently() async throws {
         let session = try await makeDynamicTestSession()
+        try await session.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let fixture = try dynamicFixture()
@@ -1004,7 +928,7 @@ struct DynamicPairingProtocolErrorTests {
         try await session.server.sendJSON(#"{"type":"server/pair-auth","payload":{"pake_msg_1":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}"#)
         #expect(await waitUntil { await session.server.disconnectCalled })
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
-        #expect(try await session.store.dynamicPairingRoundCount() == 1)
+        #expect(await waitUntil { await session.client.pairingWindow?.failedDynamicRounds == 1 })
         await session.client.disconnect()
     }
 }
@@ -1016,6 +940,7 @@ struct DynamicPairingTimeoutTests {
     func attemptTimeout() async throws {
         let session = try await makeDynamicTestSession(attemptTimeout: .milliseconds(100))
         await session.server.transport.setHonorCancellationSends(true)
+        try await session.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let abortData = try await waitForClientMessage(session.server, type: PairAbortMessage.typeString)
@@ -1035,6 +960,7 @@ struct DynamicPairingTimeoutTests {
     @Test("server abort clears the emitted code and surfaces its reason")
     func serverAbortClearsCode() async throws {
         let session = try await makeDynamicTestSession()
+        try await session.client.openAuthorizedPairingWindowForTesting()
         try await activateDynamic(session.server)
         _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let fixture = try dynamicFixture()

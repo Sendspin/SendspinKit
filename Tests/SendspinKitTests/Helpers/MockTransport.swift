@@ -55,6 +55,11 @@ actor MockTransport: ClientDialingTransport {
         outboundCompletionGate = nil
     }
 
+    func failOutboundCompletion() {
+        outboundCompletionGate?.resume(throwing: CancellationError())
+        outboundCompletionGate = nil
+    }
+
     private func cancelOutboundCompletion() {
         outboundCompletionGate?.resume(throwing: CancellationError())
         outboundCompletionGate = nil

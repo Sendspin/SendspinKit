@@ -180,7 +180,7 @@ private final class VisualizerAppModel {
     private(set) var phase: Phase = .idle
     private(set) var serverName = ""
     private(set) var pairingSnapshot: PairingAttemptSnapshot?
-    private(set) var pairingWindow: ConnectionPairingWindowSnapshot?
+    private(set) var pairingWindow: PairingWindowSnapshot?
     private(set) var pairingMessage = ""
     private(set) var loudness: Double = 0
     private(set) var spectrum = [Double]()
@@ -194,6 +194,7 @@ private final class VisualizerAppModel {
     private var subscription: VisualizerFrameSubscription?
     private var consumerTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
+    private var pairingEventTask: Task<Void, Never>?
     private var displayLink: DisplayLinkDriver?
     private var scheduler = VisualizerPresentationScheduler(capacityBytes: 65_536)
     private var hasStarted = false
@@ -264,6 +265,16 @@ private final class VisualizerAppModel {
     }
 
     private func startEventTask(client: SendspinClient) {
+        let pairingEvents = client.pairingEvents
+        pairingEventTask = Task { @MainActor [weak self] in
+            for await event in pairingEvents {
+                guard let self else { return }
+                switch event {
+                case let .windowChanged(window): pairingWindow = window
+                case .outputHoldChanged: break
+                }
+            }
+        }
         eventTask = Task { @MainActor [weak self] in
             for await event in client.events() {
                 guard let self else { return }
@@ -276,11 +287,9 @@ private final class VisualizerAppModel {
                     pairingMessage = snapshot.code.map { "\($0.format.rawValue): \($0.payload)" } ?? "Code cleared"
                 case let .pairingAttemptEnded(snapshot):
                     pairingSnapshot = snapshot
-                    pairingWindow = client.connectionPairingWindow
                     pairingMessage = "Attempt ended: \(snapshot.phase)"
                 case .pairingAttemptSuperseded:
                     pairingSnapshot = client.currentPairing
-                    pairingWindow = client.connectionPairingWindow
                     pairingMessage = "Pairing attempt superseded"
                 case let .streamEnded(roles):
                     if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
@@ -293,11 +302,8 @@ private final class VisualizerAppModel {
                 case let .paired(snapshot):
                     pairingSnapshot = snapshot
                     pairingMessage = "Paired: \(snapshot.peer.name) (\(snapshot.peer.trustLevel))"
-                case let .pairingWindowChanged(window):
-                    pairingWindow = window
                 case let .disconnected(reason):
                     clearPresentedVisualizer()
-                    pairingWindow = nil
                     pairingMessage = "Disconnected: \(reason)"
                     if phase != .closed { phase = .failed("Disconnected: \(reason)") }
                     return
@@ -372,13 +378,10 @@ private final class VisualizerAppModel {
         }
     }
 
-    func openPairingWindow(for attemptID: PairingAttemptID?) async {
-        guard let attemptID, let client else {
-            pairingMessage = "No admitted pairing attempt"
-            return
-        }
+    func openPairingWindow() async {
+        guard let client else { return }
         do {
-            try await client.openPairingWindow(for: attemptID)
+            _ = try await client.openPairingWindow()
             pairingMessage = "Authorization window requested"
         } catch {
             pairingMessage = error.localizedDescription
@@ -403,6 +406,7 @@ private final class VisualizerAppModel {
         phase = .closed
         consumerTask?.cancel()
         eventTask?.cancel()
+        pairingEventTask?.cancel()
         subscription?.cancel()
         displayLink?.stop()
         displayLink = nil
@@ -412,7 +416,7 @@ private final class VisualizerAppModel {
         self.client = nil
     }
 
-    func pairingWindowText(for window: ConnectionPairingWindowSnapshot) -> String {
+    func pairingWindowText(for window: PairingWindowSnapshot) -> String {
         let duration = PresentationClock().duration(from: .now, to: window.expiresAt)
         let remaining = duration > .zero ? duration : .zero
         return "Window expires in \(remaining.formatted(.units(allowed: [.minutes, .seconds])))"
@@ -465,15 +469,13 @@ private struct VisualizerView: View {
                 ].joined(separator: " ")
                 Text(verbatim: peerDescription)
                     .font(.caption)
-                if let window = model.pairingWindow,
-                   window.attemptID == renderedPairing.id {
+                if let window = model.pairingWindow {
                     Text(model.pairingWindowText(for: window)).font(.caption)
                 }
                 let terminal = if case .ended = renderedPairing.phase { true } else { false }
                 HStack {
                     Button("Authorize") {
-                        let attemptID = renderedPairing.id
-                        Task { await model.openPairingWindow(for: attemptID) }
+                        Task { await model.openPairingWindow() }
                     }
                     .disabled(terminal || model.phase != .connected)
                     Button("Cancel attempt") {

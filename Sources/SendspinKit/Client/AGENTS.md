@@ -101,20 +101,17 @@ for SwiftUI.
 - **Pairing configuration has one runtime source of truth.** `PairingConfigurationRuntime` supplies
   the snapshot shared by handshake candidates and active sessions; updates do not rely on
   stale copies held by individual connections.
-- **Device-window preparation (step8A):** `PairingWindowRuntime` is device-owned across sequential
-  client leases, or standalone-client-owned. Its ordered device events publish hold before window;
-  host acknowledgement cannot satisfy the unimplemented internal barriers. No connection uses these
-  leases yet. The temporary `connectionPairingWindow` projection below remains separate until step8B;
-  it is not a second supported authorization contract. See `docs/api-migration-pairing-windows.md`.
-- **Unmigrated pairing state is connection-owned and serialized.** `SendspinConnection` holds the single active
-  attempt, connection-scoped pairing window and failed-confirmation count, timeout/lifetime tasks,
-  pairing-activate counter, and client-abort discard state. Only a client-sent abort opens the
-  discard interval. Window identity cancellation closes authorization even without an active attempt.
-  Activations emit `pairingAttemptSuperseded` and replace attempt state without consuming the window
-  or resetting the device-wide budget; the next activation ends the discard interval.
-  `openPairingWindow` resets the emitted-round budget, including an already-open window.
-  Success, five failed static confirmations, cancellation, expiry, or disconnect closes the window;
-  re-handshake clears attempt state and resets the activate counter without clearing connection state.
+- **Device pairing authorization:** `PairingWindowRuntime` owns window lifetime and counters across
+  sequential device client leases, or within a standalone client. Independent device subscriptions
+  publish hold before window; session events never mutate window state. FIFO init commitment checks
+  runtime authorization synchronously. Static fifth failure exhausts without closing; disconnect frees
+  ownership without resetting counters; expiry preserves committed attempts; success closes its own window.
+- **Pairing implementation limits:** host acknowledgement cannot satisfy unimplemented internal output
+  barriers, so production dynamic init remains fail-closed. Dynamic failed-round counters are window-owned;
+  local window cancellation revokes delivery and aborts active attempts. See `docs/api-migration-pairing-windows.md`.
+- **Connection pairing state:** the connection owns attempt identity, timeout, activation counter and
+  client-abort discard state, not window authorization. Attempt cancellation leaves the device window
+  open. Re-handshake clears attempt state and resets the activation counter.
 - **The encoder has no key strategy.** Every outbound `Codable` model declares explicit `CodingKeys`,
   including keys whose wire spelling differs from Swift naming; never rely on encoder key-strategy
   configuration for protocol output.

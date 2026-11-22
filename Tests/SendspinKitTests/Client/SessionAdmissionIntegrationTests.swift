@@ -59,7 +59,7 @@ struct SessionAdmissionIntegrationTests {
         #expect(await holder.connection.admissionSnapshot().isPairingAttempt == false)
         if protect {
             let id = try #require(await holder.connection.pairingAttemptSnapshot()?.id)
-            try await holder.connection.openPairingWindow(attemptID: id)
+            try await holder.connection.openAuthorizedPairingWindowForTesting(attemptID: id)
             try #require(await waitUntil { await holder.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1 })
             #expect(await holder.connection.admissionSnapshot().isPairingAttempt)
         }
@@ -94,7 +94,7 @@ struct SessionAdmissionIntegrationTests {
         try await pairing.server.sendJSON(activation([.pairing], pairing: true))
         try #require(await waitUntil { await pairing.connection.pairingAttemptSnapshot() != nil })
         let attempt = try #require(await pairing.connection.pairingAttemptSnapshot()?.id)
-        try await pairing.connection.openPairingWindow(attemptID: attempt)
+        try await pairing.connection.openAuthorizedPairingWindowForTesting(attemptID: attempt)
         try #require(await waitUntil { await pairing.connection.admissionSnapshot().isPairingAttempt })
         let candidateID = UUID()
         #expect(coordinator.admit(id: candidateID, serverId: "candidate", activities: [.playback, .pairing]) == .reject)
@@ -164,7 +164,7 @@ struct SessionAdmissionIntegrationTests {
         } else {
             await holder.transport.parkNextOutboundFrame()
         }
-        let sending = Task { try await holder.connection.openPairingWindow(attemptID: attempt) }
+        let sending = Task { try await holder.connection.openAuthorizedPairingWindowForTesting(attemptID: attempt) }
         try #require(await waitUntil {
             if completion == .failed {
                 return await holder.transport.isOutboundCompletionHeld
@@ -179,7 +179,7 @@ struct SessionAdmissionIntegrationTests {
         let rival = UUID()
         #expect(coordinator.admit(id: rival, serverId: "rival", activities: [.playback, .pairing]) == .reject)
         if completion == .failed {
-            sending.cancel()
+            await holder.transport.failOutboundCompletion()
             try await sending.value
             #expect(await waitUntil { await holder.connection.lifecycle == .stopped })
         } else {

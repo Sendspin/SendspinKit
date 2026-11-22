@@ -2,25 +2,28 @@ import Foundation
 
 @MainActor
 extension SendspinClient {
+    func deliverPairingCode(_ snapshot: PairingAttemptSnapshot) {
+        let deliver = {
+            if case .ended = snapshot.phase {} else {
+                self.updateCurrentPairing(snapshot)
+            }
+            self.emitEvent(.pairingCodeChanged(snapshot))
+        }
+        if let code = snapshot.code {
+            code.deliverIfValid(deliver)
+        } else {
+            deliver()
+        }
+    }
+
     func applyPairingConnectionEvent(_ event: ConnectionEvent) {
         guard pairingConnection != nil else { return }
         switch event {
         case let .paired(snapshot):
             updateCurrentPairing(snapshot)
-            // A late success from an older attempt must not close a newer window.
-            if connectionPairingWindow?.attemptID == snapshot.id {
-                clearPairingWindow()
-            }
             emitEvent(.paired(snapshot))
         case let .pairingCodeChanged(snapshot):
-            // The terminal event is followed by a nil-code projection so observers
-            // can see code removal without losing the terminal lifecycle state.
-            if case .ended = snapshot.phase {
-                emitEvent(.pairingCodeChanged(snapshot))
-            } else {
-                updateCurrentPairing(snapshot)
-                emitEvent(.pairingCodeChanged(snapshot))
-            }
+            deliverPairingCode(snapshot)
         case let .pairingAttemptEnded(snapshot):
             updateCurrentPairing(snapshot)
             emitEvent(.pairingAttemptEnded(snapshot))
@@ -29,10 +32,6 @@ extension SendspinClient {
                 updateCurrentPairing(nil)
             }
             emitEvent(.pairingAttemptSuperseded(attemptID))
-        case let .pairingWindowChanged(window):
-            pairingSideWindowID = window?.attemptID
-            updatePairingWindow(window)
-            emitEvent(.pairingWindowChanged(window))
         case .disconnected:
             if let side = pairingConnection {
                 dropPairingConnection(side)
@@ -179,11 +178,6 @@ extension SendspinClient {
 
     func dropPairingConnection(_ side: SendspinConnection) {
         guard pairingConnection === side else { return }
-        if let pairingSideWindowID, connectionPairingWindow?.attemptID == pairingSideWindowID {
-            clearPairingWindow()
-            emitEvent(.pairingWindowChanged(nil))
-        }
-        pairingSideWindowID = nil
         _ = detachPairingConnection()
         Task { await side.shutdown() }
     }

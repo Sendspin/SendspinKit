@@ -114,7 +114,7 @@ struct FacadeAdmissionTests {
         try #require(await waitUntil { await sideServer.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count == 1 })
         let attempt = try #require(await side.pairingAttemptSnapshot()?.id)
         if protect {
-            try await side.openPairingWindow(attemptID: attempt)
+            try await side.openAuthorizedPairingWindowForTesting(attemptID: attempt)
             try #require(await waitUntil { await sideServer.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1 })
         }
         if rejectPrimary {

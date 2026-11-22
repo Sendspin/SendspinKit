@@ -53,11 +53,6 @@ public final class SendspinClient {
     /// Latest immutable pairing projection; genuine ends retain their terminal snapshot until a new
     /// attempt starts. Server activation supersession clears it and emits `pairingAttemptSuperseded`.
     public private(set) var currentPairing: PairingAttemptSnapshot?
-    /// Connection-scoped operator authorization, or nil when no window is open. It survives
-    /// timed-out, cancelled, and superseded attempts; its identity can cancel the surviving window.
-    /// A window does not change the peer's ``TrustLevel``; that is established only after pairing.
-    public private(set) var connectionPairingWindow: ConnectionPairingWindowSnapshot?
-    var pairingSideWindowID: PairingAttemptID?
     /// The audio format currently being streamed by the server, or nil if no stream is active.
     public private(set) var currentStreamFormat: AudioFormatSpec?
     /// Written both here and by the control drain's `.operationalState` case, so
@@ -343,6 +338,7 @@ public final class SendspinClient {
         self.handshakeTimeout = handshakeTimeout
         self.pairingAttemptTimeout = pairingAttemptTimeout
         self.pairingWindowLifetime = pairingWindowLifetime
+        pairingWindowRuntime = PairingWindowRuntime(lifetime: pairingWindowLifetime)
         #if DEBUG
             self.nonceBOverride = nonceBOverride
             self.pairingHandshakeHashOverride = pairingHandshakeHashOverride
@@ -492,14 +488,6 @@ public final class SendspinClient {
 
     func updateCurrentPairing(_ snapshot: PairingAttemptSnapshot?) {
         currentPairing = snapshot
-    }
-
-    func updatePairingWindow(_ window: ConnectionPairingWindowSnapshot?) {
-        connectionPairingWindow = window
-    }
-
-    func clearPairingWindow() {
-        connectionPairingWindow = nil
     }
 
     private func updateCodecHeader(_ header: Data?) {
@@ -897,7 +885,7 @@ public final class SendspinClient {
             pairingProtectionLease: outcomeProtectionLease,
             pairingConfigurationRuntime: pairingConfiguration?.runtime,
             pairingAttemptTimeout: pairingAttemptTimeout,
-            pairingWindowLifetime: pairingWindowLifetime,
+            pairingWindowRuntime: pairingWindowRuntime,
             nonceBOverride: nonceBOverride,
             pairingHandshakeHashOverride: pairingHandshakeHashOverride,
             pairingScalarBOverride: pairingScalarBOverride,
@@ -1315,21 +1303,10 @@ public final class SendspinClient {
         switch event {
         case let .paired(snapshot):
             currentPairing = snapshot
-            // A late success from an older attempt must not close a newer window.
-            if connectionPairingWindow?.attemptID == snapshot.id {
-                connectionPairingWindow = nil
-            }
             emitEvent(.paired(snapshot))
 
         case let .pairingCodeChanged(snapshot):
-            // A terminal nil-code projection follows the ended event so a
-            // consumer can observe both lifecycle and code removal in order.
-            if case .ended = snapshot.phase {
-                emitEvent(.pairingCodeChanged(snapshot))
-            } else {
-                currentPairing = snapshot
-                emitEvent(.pairingCodeChanged(snapshot))
-            }
+            deliverPairingCode(snapshot)
 
         case let .pairingAttemptEnded(snapshot):
             currentPairing = snapshot
@@ -1340,10 +1317,6 @@ public final class SendspinClient {
                 currentPairing = nil
             }
             emitEvent(.pairingAttemptSuperseded(attemptID))
-
-        case let .pairingWindowChanged(window):
-            connectionPairingWindow = window
-            emitEvent(.pairingWindowChanged(window))
 
         case let .serverConnected(info):
             currentServerId = info.serverId

@@ -70,6 +70,7 @@ struct LivePairingArbitrationTests {
         try await incumbent.beginAdmission()
         try await sendPairingActivation(to: incumbent, kind: .dynamicCode)
         try await incumbentAccepted
+        try await client.openAuthorizedPairingWindowForTesting()
         _ = try await waitForLivePairingMessage(incumbent, type: ClientPairInitMessage.typeString)
 
         let incumbentConnection = client.connection
@@ -152,13 +153,11 @@ struct LivePairingArbitrationTests {
 
         let firstMessageType = kind == .pairingPSK
             ? ClientPairFinalizeMessage.typeString
-            : kind == .staticCode
-            ? ClientPairPendingMessage.typeString
-            : ClientPairInitMessage.typeString
+            : ClientPairPendingMessage.typeString
         _ = try await waitForLivePairingMessage(incumbent, type: firstMessageType)
-        if kind == .staticCode {
+        if kind != .pairingPSK {
             let attemptID = try #require(await MainActor.run { client.currentPairing?.id })
-            try await client.openPairingWindow(for: attemptID)
+            try await client.openAuthorizedPairingWindowForTesting(for: attemptID)
             _ = try await waitForLivePairingMessage(incumbent, type: ClientPairInitMessage.typeString)
         }
 

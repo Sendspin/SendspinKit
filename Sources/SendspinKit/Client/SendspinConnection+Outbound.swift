@@ -135,9 +135,22 @@ extension SendspinConnection {
         }
         let startsPairing = message is ClientPairInitMessage
         let sendingAttemptID = pairingAttemptID
-        if startsPairing, let admissionCoordinator {
-            guard admissionCoordinator.beginPairingInit(id: admissionID) else {
-                throw SendspinClientError.notConnected
+        if startsPairing {
+            if pskCategory == .sentinel {
+                guard let reservation = pairingWindowReservation,
+                      reservation.attempt == sendingAttemptID,
+                      pairingWindowRuntime.initAuthorization.commit(reservation, admission: {
+                          admissionCoordinator?.beginPairingInit(id: admissionID) ?? true
+                      }) else { throw PairingInitAuthorizationError.revoked }
+            } else if let admissionCoordinator {
+                guard admissionCoordinator.beginPairingInit(id: admissionID) else { throw SendspinClientError.notConnected }
+            }
+        }
+        if startsPairing, let sendingAttemptID, pairingAttemptTask == nil {
+            pairingAttemptTask = Task { [weak self] in
+                try? await Task.sleep(for: self?.pairingAttemptTimeout ?? .seconds(120))
+                guard !Task.isCancelled else { return }
+                await self?.pairingAttemptTimedOut(attemptID: sendingAttemptID)
             }
         }
         do {

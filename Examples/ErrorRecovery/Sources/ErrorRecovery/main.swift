@@ -275,7 +275,6 @@ struct ErrorRecovery: AsyncParsableCommand {
                          .pairingCodeChanged,
                          .pairingAttemptEnded,
                          .pairingAttemptSuperseded,
-                         .pairingWindowChanged,
                          .audioOutputChanged,
                          .outputFormatStatusChanged,
                          .streamingFailed,

@@ -180,32 +180,14 @@ extension SendspinClient {
 
 @MainActor
 extension SendspinClient {
-    /// Only an operator gesture opens connection-scoped eligibility, not peer trust; attempts do not close it.
-    /// Opening resets the device-wide 20-round budget, except when re-opening an open window after dynamic pair-init.
-    /// Never invoke automatically or per attempt.
-    public func openPairingWindow(for attemptID: PairingAttemptID) async throws {
-        try requireOpen()
-        let candidates = [connection, pairingConnection].compactMap(\.self)
-        guard !candidates.isEmpty else { throw SendspinClientError.notConnected }
-        for candidate in candidates {
-            guard let snapshot = await candidate.pairingAttemptSnapshot(), snapshot.id == attemptID else { continue }
-            try await candidate.openPairingWindow(attemptID: attemptID)
-            return
-        }
-        throw SendspinClientError.stalePairingAttempt(attemptID)
-    }
-
-    /// Cancel the attempt, or close the window identified by `pairingWindow.attemptID`.
-    /// A window identity remains valid after its original attempt ends. Closing its window also
-    /// ends any current attempt on the owning connection; it never targets another connection.
+    /// Cancel only the identified active attempt, without closing its device window.
     public func cancelPairing(attemptID: PairingAttemptID) async throws {
         try requireOpen()
         let candidates = [connection, pairingConnection].compactMap(\.self)
         guard !candidates.isEmpty else { throw SendspinClientError.notConnected }
         for candidate in candidates {
             let snapshot = await candidate.pairingAttemptSnapshot()
-            let windowID = await candidate.pairingWindowAttemptID
-            guard snapshot?.id == attemptID || windowID == attemptID else { continue }
+            guard snapshot?.id == attemptID else { continue }
             try await candidate.cancelPairing(attemptID: attemptID)
             return
         }

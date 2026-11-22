@@ -202,7 +202,6 @@ final class CLIPlayer {
              .pairingCodeChanged,
              .pairingAttemptEnded,
              .pairingAttemptSuperseded,
-             .pairingWindowChanged,
              .audioOutputChanged,
              .outputFormatStatusChanged,
              .streamingFailed,
@@ -243,10 +242,6 @@ final class CLIPlayer {
 
         case let .pairingAttemptSuperseded(attemptID):
             print("[PAIRING] Attempt superseded: \(attemptID.rawValue)")
-
-        case let .pairingWindowChanged(window):
-            let status = window == nil ? "closed" : "opened"
-            print("[PAIRING] Window \(status)")
 
         case let .audioOutputChanged(output):
             print("[AUDIO OUTPUT] \(output.diagnosticDescription ?? "unknown") rate=\(output.sampleRate.map(String.init) ?? "unknown")")

@@ -80,7 +80,6 @@ enum ConnectionEvent: Equatable {
     case pairingCodeChanged(PairingAttemptSnapshot)
     case pairingAttemptEnded(PairingAttemptSnapshot)
     case pairingAttemptSuperseded(PairingAttemptID)
-    case pairingWindowChanged(ConnectionPairingWindowSnapshot?)
 
     /// Server changed admitted activities or active roles.
     case serverActivated(activities: Set<Activity>, activeRoles: Set<VersionedRole>)

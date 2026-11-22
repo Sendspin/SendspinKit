@@ -310,6 +310,21 @@ public enum PairingCodeFormat: String, Codable, Sendable, Equatable {
 }
 
 public struct PairingCodeEmission: Sendable, Equatable {
+    var receipt: PairingInitAuthorization.Receipt?
+
+    /// Recheck immediately before presenting retained code; stop presentation when the attempt ends or changes.
+    public var isValid: Bool {
+        receipt?.isValid ?? true
+    }
+
+    func deliverIfValid(_ body: () -> Void) {
+        if let receipt {
+            receipt.deliver(body)
+        } else {
+            body()
+        }
+    }
+
     public let format: PairingCodeFormat
     public let payload: String
     /// Server language tags in descending operator preference; an empty list supplies no hint.
@@ -372,24 +387,11 @@ public struct PairingAttemptSnapshot: Sendable, Equatable {
     }
 }
 
-/// The operator-authorized window for one pairing attempt. The owning attempt
-/// identity is explicit because pairing peers are untrusted until pairing succeeds.
-public struct ConnectionPairingWindowSnapshot: Sendable, Equatable {
-    public let attemptID: PairingAttemptID
-    public let expiresAt: PresentationInstant
-
-    public init(attemptID: PairingAttemptID, expiresAt: PresentationInstant) {
-        self.attemptID = attemptID
-        self.expiresAt = expiresAt
-    }
-}
-
 public enum ClientEvent: Sendable, Equatable {
     case serverConnected(ServerInfo)
     case pairingCodeChanged(PairingAttemptSnapshot)
     case pairingAttemptEnded(PairingAttemptSnapshot)
     case pairingAttemptSuperseded(PairingAttemptID)
-    case pairingWindowChanged(ConnectionPairingWindowSnapshot?)
     case paired(PairingAttemptSnapshot)
     /// The client observed a new advisory audio-output capability snapshot.
     case audioOutputChanged(AudioOutputSnapshot)

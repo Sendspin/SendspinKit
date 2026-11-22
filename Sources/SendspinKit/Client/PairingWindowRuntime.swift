@@ -51,6 +51,7 @@ actor PairingWindowRuntime {
     enum Flow: Sendable { case staticCode, dynamicCode }
     enum End: Sendable { case cancelled, timeout, success }
 
+    nonisolated let initAuthorization: PairingInitAuthorization
     private nonisolated let eventSource = PairingDeviceEvents()
     nonisolated var events: AsyncStream<PairingDeviceEvent> {
         eventSource.subscribe()
@@ -64,11 +65,13 @@ actor PairingWindowRuntime {
     private var owner: UUID?
     private var attempts: Set<Lease> = []
     private var emittingRounds: Set<Lease> = []
+    private var committedEmittingRounds: Set<PairingInitAuthorization.Reservation> = []
     private var internalBarriersReady = false
 
     init(time: PairingWindowTime = PairingWindowTime(), lifetime: Duration = .seconds(300)) {
         self.time = time
         self.lifetime = lifetime
+        initAuthorization = PairingInitAuthorization(now: time.now)
     }
 
     deinit {
@@ -77,6 +80,8 @@ actor PairingWindowRuntime {
     }
 
     func open() -> PairingWindowID {
+        initAuthorization.revokeAll()
+        committedEmittingRounds.removeAll()
         expiryTask?.cancel()
         let id = PairingWindowID()
         let expiresAt = time.now().adding(lifetime)
@@ -85,6 +90,7 @@ actor PairingWindowRuntime {
         hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
         eventSource.publish(.outputHoldChanged(hold))
         window = PairingWindowSnapshot(id: id, expiresAt: expiresAt, state: .open, failedStaticAttempts: 0, failedDynamicRounds: 0)
+        initAuthorization.update(window)
         eventSource.publish(.windowChanged(window))
         let sleepUntil = time.sleepUntil
         expiryTask = Task { [weak self] in
@@ -97,6 +103,10 @@ actor PairingWindowRuntime {
 
     func cancel(_ id: PairingWindowID) throws {
         guard window?.id == id else { throw SendspinDeviceError.stalePairingWindow(id) }
+        initAuthorization.revoke(id)
+        for reservation in committedEmittingRounds where reservation.window == id {
+            _ = failDynamicRound(reservation)
+        }
         attempts = attempts.filter { $0.window != id }
         emittingRounds = emittingRounds.filter { $0.window != id }
         closeWindow()
@@ -110,6 +120,76 @@ actor PairingWindowRuntime {
         eventSource.publish(.outputHoldChanged(self.hold))
     }
 
+    #if DEBUG
+        func completeInternalBarriersForTesting(_ id: PairingOutputHoldID) throws {
+            guard hold?.id == id else { throw SendspinDeviceError.stalePairingOutputHold(id) }
+            internalBarriersReady = true
+            eventSource.publish(.outputHoldChanged(hold))
+        }
+    #endif
+
+    func reserveInit(connection: UUID, attempt: PairingAttemptID, requiresOutputHold: Bool) -> PairingInitAuthorization.Reservation? {
+        expireIfDue()
+        guard !requiresOutputHold || (internalBarriersReady && hold?.acknowledged == true) else { return nil }
+        return initAuthorization.reserve(connection: connection, attempt: attempt)
+    }
+
+    func beginDynamicRound(_ reservation: PairingInitAuthorization.Reservation) -> Bool {
+        guard initAuthorization.isCommitted(reservation),
+              window?.id == reservation.window || window == nil,
+              window?.state != .exhausted else { return false }
+        committedEmittingRounds.insert(reservation)
+        return true
+    }
+
+    func failDynamicRound(_ reservation: PairingInitAuthorization.Reservation) -> Bool {
+        committedEmittingRounds.remove(reservation)
+        guard initAuthorization.consumeEmittedRound(reservation) else { return window?.state != .exhausted }
+        guard let window, window.id == reservation.window else { return true }
+        let count = window.failedDynamicRounds + 1
+        self.window = PairingWindowSnapshot(
+            id: window.id, expiresAt: window.expiresAt,
+            state: count >= Int(dynamicPairingRoundLimit) ? .exhausted : window.state,
+            failedStaticAttempts: window.failedStaticAttempts, failedDynamicRounds: count
+        )
+        initAuthorization.update(self.window)
+        eventSource.publish(.windowChanged(self.window))
+        return count < Int(dynamicPairingRoundLimit)
+    }
+
+    func finishInit(_ reservation: PairingInitAuthorization.Reservation, success: Bool = false, failedStatic: Bool = false) {
+        let wasCommitted = initAuthorization.isCommitted(reservation)
+        initAuthorization.end(reservation)
+        if success {
+            _ = initAuthorization.consumeEmittedRound(reservation)
+            committedEmittingRounds.remove(reservation)
+        } else {
+            _ = failDynamicRound(reservation)
+        }
+        guard wasCommitted else {
+            initAuthorization.end(reservation)
+            releaseHoldIfUnused()
+            return
+        }
+        initAuthorization.end(reservation)
+        if let window, window.id == reservation.window {
+            if success {
+                closeWindow()
+            } else if failedStatic {
+                let count = window.failedStaticAttempts + 1
+                self.window = PairingWindowSnapshot(
+                    id: window.id, expiresAt: window.expiresAt,
+                    state: count >= staticPairingWindowFailureLimit ? .exhausted : window.state,
+                    failedStaticAttempts: count, failedDynamicRounds: window.failedDynamicRounds
+                )
+                initAuthorization.update(self.window)
+                eventSource.publish(.windowChanged(self.window))
+            }
+        }
+        releaseHoldIfUnused()
+    }
+
+    /// Production init and code delivery use initAuthorization reservations; leases serve runtime-only callers.
     func admit(connection: UUID, requiresOutputHold: Bool) -> Lease? {
         expireIfDue()
         guard let window, window.state == .open,
@@ -137,6 +217,7 @@ actor PairingWindowRuntime {
             id: window.id, expiresAt: window.expiresAt, state: exhausted ? .exhausted : .open,
             failedStaticAttempts: staticCount, failedDynamicRounds: dynamicCount
         )
+        initAuthorization.update(self.window)
         eventSource.publish(.windowChanged(self.window))
     }
 
@@ -154,6 +235,10 @@ actor PairingWindowRuntime {
     }
 
     func disconnect(_ connection: UUID) {
+        initAuthorization.disconnect(connection)
+        for reservation in committedEmittingRounds where reservation.connection == connection {
+            _ = failDynamicRound(reservation)
+        }
         for lease in attempts where lease.connection == connection {
             end(lease, reason: .cancelled)
         }
@@ -193,12 +278,13 @@ actor PairingWindowRuntime {
         expiryTask?.cancel()
         expiryTask = nil
         window = nil
+        initAuthorization.update(nil)
         owner = nil
         eventSource.publish(.windowChanged(nil))
     }
 
     private func releaseHoldIfUnused() {
-        guard window == nil, attempts.isEmpty, hold != nil else { return }
+        guard window == nil, attempts.isEmpty, !initAuthorization.hasCommittedAttempts, hold != nil else { return }
         internalBarriersReady = false
         hold = nil
         eventSource.publish(.outputHoldChanged(nil))

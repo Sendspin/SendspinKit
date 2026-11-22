@@ -1585,7 +1585,7 @@ struct SendspinConnectionSessionTests {
         let connection = try await makeConnectionWithTransport(transport)
         await connection.admitPairingAttempt()
         let oldAttemptID = try #require(await connection.pairingAttemptID)
-        try await connection.openPairingWindow(attemptID: oldAttemptID)
+        await connection.markPairingAttemptActiveForTesting()
         try await connection.cancelPairing(attemptID: oldAttemptID)
         let server = try #require(await connectionReadbacks.server(for: transport))
         #expect(await waitUntil { await server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == 1 })

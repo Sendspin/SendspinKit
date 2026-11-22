@@ -271,6 +271,8 @@ struct ConcurrentPairingTests {
         try await sendDynamicPairingActivation(to: side)
         try await accepted
         #expect(await waitUntil { await MainActor.run { client.pairingConnection != nil } })
+        try await client.openAuthorizedPairingWindowForTesting()
+        _ = try await waitForClientJSON(side, type: ClientPairInitMessage.typeString)
         return side
     }
 }

@@ -176,7 +176,6 @@ struct MultiCodecPlayer: AsyncParsableCommand {
                  .pairingCodeChanged,
                  .pairingAttemptEnded,
                  .pairingAttemptSuperseded,
-                 .pairingWindowChanged,
                  .audioOutputChanged,
                  .outputFormatStatusChanged,
                  .streamingFailed,

@@ -206,7 +206,6 @@ struct ClockSyncDiagnostics: AsyncParsableCommand {
                      .pairingCodeChanged,
                      .pairingAttemptEnded,
                      .pairingAttemptSuperseded,
-                     .pairingWindowChanged,
                      .audioOutputChanged,
                      .outputFormatStatusChanged,
                      .streamingFailed,

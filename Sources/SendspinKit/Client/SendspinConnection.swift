@@ -170,6 +170,9 @@ actor SendspinConnection {
     var pairingProtectionLease: PairingRecordProtectionLease?
     let pairingConfigurationRuntime: PairingConfigurationRuntime?
     let pairingAttemptTimeout: Duration
+    let pairingWindowRuntime: PairingWindowRuntime
+    var pairingWindowReservation: PairingInitAuthorization.Reservation?
+    var pairingWindowObserver: Task<Void, Never>?
     var pairingPskCandidateGenerator: @Sendable () -> Psk = { Psk.generate() }
 
     func setPairingPskCandidateGenerator(_ generator: @escaping @Sendable () -> Psk) {
@@ -237,13 +240,7 @@ actor SendspinConnection {
     var dynamicPairingAttempt: DynamicPairingAttempt?
     var staticPairingAttempt: StaticPairingAttempt?
     var pairingActivateCounter: UInt32 = 0
-    var pairingWindowOpen = false
-    var pairingWindowFailedConfirmations = 0
     var discardingPairingMessages = false
-    var pairingWindowAttemptID: PairingAttemptID?
-    var pairingWindowExpiresAt: PresentationInstant?
-    var pairingWindowTask: Task<Void, Never>?
-    let pairingWindowLifetime: Duration
 
     /// Last metadata state applied from the current complete server/state role object.
     var currentMetadata: TrackMetadata?
@@ -312,7 +309,7 @@ actor SendspinConnection {
         pairingProtectionLease: PairingRecordProtectionLease? = nil,
         pairingConfigurationRuntime: PairingConfigurationRuntime? = nil,
         pairingAttemptTimeout: Duration = .seconds(120),
-        pairingWindowLifetime: Duration = .seconds(300),
+        pairingWindowRuntime: PairingWindowRuntime = PairingWindowRuntime(),
         nonceBOverride: Data? = nil,
         pairingHandshakeHashOverride: Data? = nil,
         pairingScalarBOverride: Data? = nil,
@@ -384,7 +381,7 @@ actor SendspinConnection {
         self.pairingProtectionLease = pairingProtectionLease
         self.pairingConfigurationRuntime = pairingConfigurationRuntime
         self.pairingAttemptTimeout = pairingAttemptTimeout
-        self.pairingWindowLifetime = pairingWindowLifetime
+        self.pairingWindowRuntime = pairingWindowRuntime
         #if DEBUG
             self.nonceBOverride = nonceBOverride
             self.pairingHandshakeHashOverride = pairingHandshakeHashOverride
@@ -392,10 +389,6 @@ actor SendspinConnection {
         #endif
         dynamicPairingAttempt = nil
         staticPairingAttempt = nil
-        pairingWindowOpen = false
-        pairingWindowAttemptID = nil
-        pairingWindowExpiresAt = nil
-        pairingWindowTask = nil
         self.identityPrivateKey = identityPrivateKey
         self.serverStaticPublicKey = serverStaticPublicKey
         self.suite = suite
@@ -565,6 +558,13 @@ actor SendspinConnection {
     func start() {
         guard supervisorTask == nil, lifecycle == .idle || lifecycle == .running else { return }
         lifecycle = .running
+        let windowEvents = pairingWindowRuntime.events
+        pairingWindowObserver = Task { [weak self] in
+            for await _ in windowEvents {
+                guard !Task.isCancelled, let self else { return }
+                await reconcilePairingWindowAuthorization()
+            }
+        }
         if case .longTerm = pskCategory, let pairingStore {
             let pskId = matchedPskId
             Task {

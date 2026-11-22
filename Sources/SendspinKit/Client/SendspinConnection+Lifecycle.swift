@@ -279,7 +279,9 @@ extension SendspinConnection {
             enqueuePairingCode(nil)
         }
         pairingAttemptTask?.cancel()
-        closePairingWindow()
+        pairingWindowObserver?.cancel()
+        pairingWindowObserver = nil
+        await pairingWindowRuntime.disconnect(admissionID)
         pairingAttemptActive = false
         pendingPairingPsk = nil
         dynamicPairingAttempt = nil
