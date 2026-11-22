@@ -3,7 +3,7 @@ import Foundation
 
 /// A copyable reference box for the move-only channel handoff. The connection
 /// consumes the client-side channel before the box is returned.
-final class EstablishedConnectionFixture {
+final class EstablishedConnectionFixture: Sendable {
     let connection: SendspinConnection
     let server: MockNoiseServer
     let transport: MockTransport
@@ -22,6 +22,7 @@ func makeEstablishedConnection(
     clock suppliedClock: (any ClockSyncProtocol)? = nil,
     clockSyncNow: @escaping @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() },
     clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
+    admissionCoordinator: SessionAdmissionCoordinator? = nil,
     activities: Set<Activity> = [.playback],
     activeRoles: Set<VersionedRole> = [.playerV1],
     psk: Psk = .sentinel,
@@ -132,6 +133,7 @@ func makeEstablishedConnection(
         artworkSink: artworkSink,
         visualizerSink: visualizerSink,
         visualizerDelivery: visualizerDelivery,
+        admissionCoordinator: admissionCoordinator,
         emitRawAudio: emitRawAudio,
         artworkObserver: artworkObserver,
         validity: validity,

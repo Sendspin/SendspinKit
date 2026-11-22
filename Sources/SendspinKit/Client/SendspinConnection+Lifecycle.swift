@@ -251,6 +251,8 @@ extension SendspinConnection {
     /// so no frame can reach a finished engine channel.
     func finishTeardown(_ reason: DisconnectReason) async {
         let teardownStartedAt = MonotonicClock.absoluteMicroseconds()
+        admissionCoordinator?.retire(id: admissionID)
+        activationGate?.cancel()
         guard lifecycle == .running || lifecycle == .shuttingDown else { return }
         lifecycle = .shuttingDown
 

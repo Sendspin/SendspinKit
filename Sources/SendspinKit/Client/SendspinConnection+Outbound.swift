@@ -129,11 +129,23 @@ extension SendspinConnection {
         try WireValidation.outbound(data)
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(data)
+        let startsPairing = message is ClientPairInitMessage
+        if startsPairing, let admissionCoordinator {
+            guard admissionCoordinator.beginPairingInit(id: admissionID) else {
+                throw SendspinClientError.notConnected
+            }
+        }
         do {
             for frame in try channel.encryptMessage(plaintext) {
                 try await transport.sendBinary(frame)
             }
+            if startsPairing {
+                pairingInitSent = true
+            }
         } catch {
+            if startsPairing {
+                admissionCoordinator?.endPairingAttempt(id: admissionID)
+            }
             await failOutbound()
             throw error
         }

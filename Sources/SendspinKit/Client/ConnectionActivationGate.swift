@@ -18,6 +18,7 @@ final class ConnectionActivationGate: @unchecked Sendable {
     private let requestContinuation: AsyncStream<ConnectionActivationProposal>.Continuation
     let requests: AsyncStream<ConnectionActivationProposal>
     private var pending: [UUID: CheckedContinuation<ConnectionActivationVerdict, Never>] = [:]
+    private var retired = false
 
     init() {
         (requests, requestContinuation) = AsyncStream.makeStream()
@@ -30,6 +31,11 @@ final class ConnectionActivationGate: @unchecked Sendable {
         let token = UUID()
         return await withCheckedContinuation { continuation in
             lock.lock()
+            guard !retired else {
+                lock.unlock()
+                continuation.resume(returning: .reject(.concurrentAttempt))
+                return
+            }
             pending[token] = continuation
             lock.unlock()
             requestContinuation.yield(ConnectionActivationProposal(
@@ -49,6 +55,7 @@ final class ConnectionActivationGate: @unchecked Sendable {
 
     func cancel() {
         lock.lock()
+        retired = true
         let continuations = pending.values
         pending.removeAll()
         lock.unlock()

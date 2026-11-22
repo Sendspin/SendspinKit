@@ -407,7 +407,8 @@ extension SendspinConnection {
             session: sessionContext
         ) {
         case .admit:
-            if activities.contains(.pairing), !nextActivities.contains(.pairing), let activationGate {
+            guard await coordinateActivation(nextActivities) else { return }
+            if admissionCoordinator == nil, activities.contains(.pairing), !nextActivities.contains(.pairing), let activationGate {
                 let verdict = await activationGate.request(
                     activities: nextActivities,
                     activeRoles: nextRoles
@@ -1163,6 +1164,8 @@ extension SendspinConnection {
     }
 
     func clearPairingAttempt(reason: PairAbortReason? = nil, emitCodeRemoval: Bool = true) {
+        pairingInitSent = false
+        admissionCoordinator?.endPairingAttempt(id: admissionID)
         if let reason, let id = pairingAttemptID, let peer = pairingAttemptPeer {
             let snapshot = PairingAttemptSnapshot(id: id, peer: peer, phase: .ended(reason), code: nil)
             controlSink.enqueue(.pairingAttemptEnded(snapshot))

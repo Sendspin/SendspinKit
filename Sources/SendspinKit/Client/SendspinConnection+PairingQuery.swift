@@ -48,10 +48,7 @@ extension SendspinConnection {
         AdmissionSnapshot(
             serverId: currentServerId ?? "",
             activities: activities,
-            isPairingAttempt: pairingAttemptActive
-                || pendingPairingPsk != nil
-                || dynamicPairingAttempt != nil
-                || staticPairingAttempt != nil
+            isPairingAttempt: pairingInitSent
         )
     }
 

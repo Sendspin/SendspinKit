@@ -27,6 +27,9 @@ actor SendspinConnection {
     let visualizerDelivery: VisualizerFrameMailbox?
     let dataDelivery: ConnectionDataDelivery?
     let activationGate: ConnectionActivationGate?
+    nonisolated let admissionID: UUID
+    let admissionCoordinator: SessionAdmissionCoordinator?
+    var pairingInitSent = false
     let emitRawAudio: Bool
     let artworkObserver: (@Sendable (ArtworkData) -> Void)?
     let validity: SessionValidityToken
@@ -319,6 +322,8 @@ actor SendspinConnection {
         visualizerDelivery: VisualizerFrameMailbox? = nil,
         dataDelivery: ConnectionDataDelivery? = nil,
         activationGate: ConnectionActivationGate? = nil,
+        admissionID: UUID = UUID(),
+        admissionCoordinator: SessionAdmissionCoordinator? = nil,
         emitRawAudio: Bool = true,
         artworkObserver: (@Sendable (ArtworkData) -> Void)? = nil,
         validity: SessionValidityToken,
@@ -398,6 +403,8 @@ actor SendspinConnection {
         self.visualizerDelivery = visualizerDelivery
         self.dataDelivery = dataDelivery
         self.activationGate = activationGate
+        self.admissionID = admissionID
+        self.admissionCoordinator = admissionCoordinator
         self.emitRawAudio = emitRawAudio
         self.artworkObserver = artworkObserver
         self.validity = validity
@@ -552,6 +559,18 @@ actor SendspinConnection {
         supervisorSpawnCount += 1
 
         supervisorTask = Task {
+            if let admissionCoordinator {
+                let decision = admissionCoordinator.register(
+                    self, serverId: currentServerId ?? "", activities: activities
+                )
+                guard case let .admit(displacing) = decision else {
+                    await rejectAdmission(declaresPairing: activities.contains(.pairing))
+                    await finishTeardown(disconnectReason ?? .explicit(.concurrentAttempt))
+                    return
+                }
+                await admissionCoordinator.disconnectRetired(displacing)
+                guard admissionCoordinator.contains(id: admissionID), !shuttingDown else { return }
+            }
             await audioEngine.setPlaybackActivityEnabled(activities.contains(.playback))
             if let initialPairingActivation {
                 self.initialPairingActivation = nil
