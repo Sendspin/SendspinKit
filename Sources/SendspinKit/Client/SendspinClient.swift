@@ -170,6 +170,7 @@ public final class SendspinClient {
     @ObservationIgnored var initialStateWillPublish: (@Sendable () async -> Void)?
     @ObservationIgnored var survivorSnapshotWillRead: (@Sendable () async -> Void)?
     @ObservationIgnored var survivorPromotionDidFinish: (@Sendable () async -> Void)?
+    @ObservationIgnored var outputRegistrationDidComplete: (@Sendable () async -> Void)?
     @ObservationIgnored var artworkObserverWillApply: (@Sendable () async -> Void)?
     @ObservationIgnored var artworkObserverDidApply: (@Sendable () async -> Void)?
     @ObservationIgnored var artworkObserverWillLockSession: (@Sendable (ArtworkData) -> Void)?
@@ -826,6 +827,8 @@ public final class SendspinClient {
             parkPrimaryForAdmission()
         }
         let installAsPairingSide = connection != nil
+        let expectedPrimary = connection
+        let expectedSide = pairingConnection
         if !installAsPairingSide {
             resetServerSessionState()
             isClockSynced = false
@@ -854,11 +857,8 @@ public final class SendspinClient {
             advertisingPendingIDs.remove(id)
         }
         let sessionTransport = (transport as? AdvertisingCandidateTransport)?.underlying ?? transport
-        // Adoption and connection construction have no intervening suspension.
+        // Candidate validity stays local until registration and ownership checks complete.
         let validity = SessionValidityToken()
-        if !installAsPairingSide {
-            sessionValidity = validity
-        }
         let clockSync = ClockSynchronizer()
         let observerWillApply = artworkObserverWillApply
         let observerDidApply = artworkObserverDidApply
@@ -908,12 +908,34 @@ public final class SendspinClient {
                     await self?.restorePairingPresentation()
                 }
             ))
+            #if DEBUG
+                await outputRegistrationDidComplete?()
+            #endif
         } catch {
+            validity.invalidate()
             await pairingWindowRuntime.removeOutputParticipant(admissionID)
             admissionCoordinator.retire(id: admissionID)
             await audioEngine.shutdown()
             await sessionTransport.disconnect()
-            updateConnectionState(.error(.audioStartFailed(error.localizedDescription)))
+            if let lease = outcome.protectionLease, let store = outcome.pairingStore {
+                try? await store.releaseProtection(lease)
+            }
+            if !isTerminated, sessionEpoch == setupEpoch, connection === expectedPrimary, pairingConnection === expectedSide {
+                updateConnectionState(.error(.audioStartFailed(error.localizedDescription)))
+            }
+            return
+        }
+        guard !isTerminated, !Task.isCancelled, sessionEpoch == setupEpoch,
+              admissionCoordinator.contains(id: admissionID),
+              connection === expectedPrimary, pairingConnection === expectedSide else {
+            validity.invalidate()
+            await pairingWindowRuntime.removeOutputParticipant(admissionID)
+            admissionCoordinator.retire(id: admissionID)
+            await audioEngine.shutdown()
+            await sessionTransport.disconnect()
+            if let lease = outcome.protectionLease, let store = outcome.pairingStore {
+                try? await store.releaseProtection(lease)
+            }
             return
         }
 
@@ -1039,6 +1061,7 @@ public final class SendspinClient {
                 }
             }
         } else {
+            sessionValidity = validity
             connection = newConnection
             primaryDataDelivery = dataDelivery
             primaryActivationGate = activationGate

@@ -70,6 +70,13 @@ actor PairingWindowRuntime {
     private var outputParticipants: [UUID: PairingOutputParticipant] = [:]
     private var outputGeneration: UInt64 = 0
     private var dynamicOffered = false
+    #if DEBUG
+        private var holdWillPublish: (@Sendable (PairingOutputHoldSnapshot) -> Void)?
+
+        func observeHoldPublication(_ probe: (@Sendable (PairingOutputHoldSnapshot) -> Void)?) {
+            holdWillPublish = probe
+        }
+    #endif
     private var retainedAttemptHold = false
     private var outputFailure: (any Error)?
     private var outputReleaseTask: Task<Void, Never>?
@@ -103,15 +110,21 @@ actor PairingWindowRuntime {
             retainedAttemptHold = true
         }
         dynamicOffered = offered
-        if offered, hold == nil, window != nil || initAuthorization.hasCommittedAttempts {
+        let createsHold = offered && hold == nil && (window != nil || initAuthorization.hasCommittedAttempts)
+        if createsHold {
             hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
-            eventSource.publish(.outputHoldChanged(hold))
         }
         outputGeneration &+= 1
         if participantHold != nil {
             for participant in outputParticipants.values {
                 participant.close(participantHold)
             }
+        }
+        if createsHold, let hold {
+            #if DEBUG
+                holdWillPublish?(hold)
+            #endif
+            eventSource.publish(.outputHoldChanged(hold))
         }
         let transitionGeneration = outputGeneration
         do {

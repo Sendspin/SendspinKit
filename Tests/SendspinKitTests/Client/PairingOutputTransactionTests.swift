@@ -25,6 +25,42 @@ private actor PairingParticipantProbe {
 struct PairingOutputTransactionTests {
     private enum BarrierFailure: Error { case rejected }
 
+    @Test("late offering closes final gates before hold notification")
+    func lateOfferingClosesBeforePublication() async throws {
+        let runtime = PairingWindowRuntime()
+        let gate = PairingPresentationGate()
+        let barrier = AdmissionSuspensionGate()
+        try await runtime.registerOutputParticipant(UUID(), participant: PairingOutputParticipant(
+            close: { gate.transition(to: $0) },
+            apply: { hold in
+                if hold != nil {
+                    await barrier.wait()
+                }
+            },
+            complete: {}
+        ))
+        _ = try await runtime.openWithOutputBarriers()
+        await runtime.observeHoldPublication { _ in
+            #expect(gate.isHeld)
+        }
+        let events = runtime.events
+        let consumer = Task {
+            for await event in events {
+                if case .outputHoldChanged(.some) = event {
+                    #expect(gate.isHeld)
+                    return
+                }
+            }
+            Issue.record("Expected late offering hold notification")
+        }
+        let update = Task { try await runtime.setDynamicOffered(true) }
+        try #require(await waitUntil { await barrier.entered })
+        await consumer.value
+        await barrier.release()
+        try await update.value
+        await runtime.shutdown()
+    }
+
     @Test("failed offering removal retains prior configuration and closed presentation")
     func failedRemovalRestoresPriorConfiguration() async throws {
         let initial = PairingManagementConfiguration(

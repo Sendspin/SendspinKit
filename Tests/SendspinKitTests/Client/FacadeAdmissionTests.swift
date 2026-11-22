@@ -5,6 +5,53 @@ import Testing
 @MainActor
 @Suite("Facade every-activation admission")
 struct FacadeAdmissionTests {
+    @Test(arguments: [false, true])
+    func registrationCannotInstallAfterDisconnect(replace: Bool) async throws {
+        let psk = Psk.generate()
+        let client = try SendspinClient(
+            identity: .generate(), name: "Registration ownership", roles: [.metadataV1],
+            pairing: PairingConfiguration(
+                pairingPsk: psk, store: InMemoryPairingRecordStore(pairingPsk: psk),
+                enabled: false, dynamicPairingCodeEnabled: true
+            ),
+            audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider()
+        )
+        let barrier = AdmissionSuspensionGate()
+        client.outputRegistrationDidComplete = { await barrier.wait() }
+        client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
+        _ = try await client.openPairingWindow()
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let oldSetup = Task { try await client.acceptConnection(transport) }
+        try await server.establishSession(activities: [.playback], activeRoles: [.metadataV1])
+        try #require(await waitUntil { await barrier.entered })
+        #expect(client.connection == nil)
+        await client.disconnect()
+        client.outputRegistrationDidComplete = nil
+        var replacement: SendspinConnection?
+        var replacementValidity: SessionValidityToken?
+        if replace {
+            client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
+            _ = try await connectClient(client, activeRoles: [.metadataV1], activities: [.playback])
+            replacement = client.connection
+            replacementValidity = client.sessionValidity
+        }
+        await barrier.release()
+        try await oldSetup.value
+        #expect(client.connection === replacement)
+        #expect(client.sessionValidity === replacementValidity)
+        #expect(client.pairingConnection == nil)
+        if replace {
+            #expect(replacementValidity?.isValid == true)
+            #expect(client.connectionState == .connected)
+            #expect(client.drainConnectionEventsTask != nil)
+        } else {
+            #expect(client.connectionState == .disconnected)
+            #expect(client.drainConnectionEventsTask == nil)
+        }
+        await client.disconnect()
+    }
+
     @Test func directDeviceGestureBeforeConnectionSurvivesSequentialOwner() async throws {
         let device = SendspinDevice.ephemeral()
         let first = try SendspinClient(

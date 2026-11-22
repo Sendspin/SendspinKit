@@ -528,6 +528,14 @@ Focused tests cover static event/snapshot semantics, late offering, offering rem
 
 Production `internalBarriersReady` remains false. AC-09 is incomplete and dynamic init remains fail-closed: the next slice must prove the complete authenticated forged-output matrix across audio, all artwork channels, visualizer, scheduled metadata/color/controller/group surfaces, idle/exhausted windows, expiry-active attempts and ownership transitions. Host rendering promises and permission-gated acoustic/native hardware proof remain separate. This checkpoint does not claim security completion or authorize remote/sibling changes.
 
+## Integrated transaction review correction
+
+Review of `9110bd0` found two transaction boundaries requiring correction. `setupConnection` now keeps candidate validity local across output-runtime attachment/registration, revalidates termination, cancellation, setup epoch, admitted membership and expected primary/side identities after registration, then constructs and installs without another suspension. Rejection removes only its participant, retires its admission, invalidates its token, shuts down its engine/transport and releases its handshake protection lease; it cannot replace the current facade token or publish an error over a newer owner. Late dynamic offering increments generation and closes every participant gate synchronously before publishing its hold and awaiting barriers.
+
+`registrationCannotInstallAfterDisconnect` suspends immediately after actual output registration, before installation, and covers public disconnect alone or a replacement setup completing before the old setup resumes. Removing the ownership guard compiles and fails seven bounded identity/token/drain assertions. `lateOfferingClosesBeforePublication` uses an independent event consumer, a blocked async apply barrier and an internal debug publication probe; publishing before gate closure compiles and fails the publication-time invariant. Both mutations are restored. The initial fixture compile missed a throwing acceptance call and was corrected before verification.
+
+Final verification: two full runs pass 1292 tests in 136 suites (1.427 s and 1.396 s), two strict-pool runs pass with zero issues (2.065 s and 2.064 s), release and all eight examples build, full SwiftFormat lint, strict SwiftLint, whitespace and all four changed-Swift-target diagnostics pass. No testing helpers remain. Logs use `/tmp/review9110-*` and `/tmp/sendspin-strictpool-review9110-final*`. Production `internalBarriersReady` remains false; the full authenticated all-channel matrix is still pending. Stop for independent re-review before enablement.
+
 ## Completion gates and local-only discipline
 
 * Re-read endpoint spec sections and compare every matrix row with implemented behavior, tests or documented role exclusion. Rebase the plan if local main changes; never assume `4554968` remains current.
