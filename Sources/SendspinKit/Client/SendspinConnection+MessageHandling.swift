@@ -565,7 +565,11 @@ extension SendspinConnection {
 
     /// Generate the PSK committed by `client/pair-finalize`.
     private func selectPairingLongTermPsk() async -> Psk {
-        Psk.generate()
+        while true {
+            let candidate = pairingPskCandidateGenerator()
+            guard candidate != .sentinel, pskCategory != .pairing || candidate.pskId != matchedPskId else { continue }
+            return candidate
+        }
     }
 
     func beginDynamicPairingAttempt(format: String?) async {

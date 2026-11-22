@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @testable import SendspinKit
 import Testing
 
@@ -198,6 +199,12 @@ struct RehandshakeTests {
         let session = try await makePairableSession()
         let server = session.server
         let serverId = await server.serverId
+        let accepted = Psk.generate()
+        let candidates = OSAllocatedUnfairLock(initialState: [Psk.sentinel, session.pairingPsk, accepted])
+        let connection = try #require(await session.client.connection)
+        await connection.setPairingPskCandidateGenerator {
+            candidates.withLock { $0.isEmpty ? accepted : $0.removeFirst() }
+        }
 
         try await rehandshake(server, to: session.pairingPsk)
         try await server.sendJSON(
@@ -222,6 +229,8 @@ struct RehandshakeTests {
         let finalizeData = await server.clientJSONMessages(ofType: ClientPairFinalizeMessage.typeString)[0]
         let finalize = try JSONDecoder().decode(ClientPairFinalizeMessage.self, from: finalizeData)
         let longTermPsk = try #require(Psk(base64URL: finalize.payload.longTermPsk))
+        #expect(longTermPsk == accepted)
+        #expect(candidates.withLock { $0.isEmpty })
 
         // The pending pairing PSK is not durable until the server acknowledges finalize.
         #expect(await pairingRecords(session.store).allSatisfy { $0.serverId == nil })

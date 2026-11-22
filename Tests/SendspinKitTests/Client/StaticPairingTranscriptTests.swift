@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @testable import SendspinKit
 import Testing
 
@@ -730,6 +731,39 @@ struct StaticPairingTranscriptTests {
         })
         let connection = try #require(session.client.connection)
         #expect(await waitUntil { await !(connection.pairingWindowOpen) })
+        await session.client.disconnect()
+    }
+
+    @Test("reserved PSK candidate never reaches wrapped finalize or storage")
+    func reservedPSKCandidateNeverReachesFinalizeOrStore() async throws {
+        let fixture = try staticFixture()
+        let session = try await makeStaticTestSession(
+            pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash),
+            pairingScalarBOverride: dataFromHex(fixture.scalarB)
+        )
+        let accepted = Psk.generate()
+        let candidates = OSAllocatedUnfairLock(initialState: [Psk.sentinel, accepted])
+        let connection = try #require(session.client.connection)
+        await connection.setPairingPskCandidateGenerator {
+            candidates.withLock { $0.isEmpty ? accepted : $0.removeFirst() }
+        }
+        try await activateStatic(session.server)
+        let (_, finalizeData) = try await staticServerTranscript(session, operatorOpen: true)
+        let finalize = try JSONDecoder().decode(ClientPairFinalizeMessage.self, from: finalizeData)
+        let wrapped = try #require(finalize.payload.wrappedPsk)
+        let ciphertext = try #require(Base64URL.decode(wrapped, count: PairingWrap.ciphertextLength))
+        let plaintext = try PairingWrap.unwrap(
+            ciphertext: ciphertext,
+            label: Data("sendspin-pair-psk-wrap-v1".utf8),
+            sid: dataFromHex(fixture.sid),
+            isk: dataFromHex(fixture.isk),
+            suite: .chaChaPoly
+        )
+        #expect(plaintext == accepted.bytes)
+        #expect(candidates.withLock { $0.isEmpty })
+        try await session.server.sendJSON(#"{"type":"server/pair-finalize","payload":{}}"#)
+        #expect(await waitUntil { await pairingRecords(session.store).contains { $0.psk == accepted } })
+        #expect(await pairingRecords(session.store).allSatisfy { $0.psk != .sentinel })
         await session.client.disconnect()
     }
 

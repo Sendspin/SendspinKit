@@ -170,6 +170,12 @@ actor SendspinConnection {
     var pairingProtectionLease: PairingRecordProtectionLease?
     let pairingConfigurationRuntime: PairingConfigurationRuntime?
     let pairingAttemptTimeout: Duration
+    var pairingPskCandidateGenerator: @Sendable () -> Psk = { Psk.generate() }
+
+    func setPairingPskCandidateGenerator(_ generator: @escaping @Sendable () -> Psk) {
+        pairingPskCandidateGenerator = generator
+    }
+
     #if DEBUG
         let nonceBOverride: Data?
         let pairingHandshakeHashOverride: Data?
