@@ -110,7 +110,7 @@ extension SendspinConnection {
 
     func rejectProtocolMessage() async {
         disconnectReason = .incompatibleServer
-        await transport.disconnect()
+        await closeTransport()
     }
 
     /// Route a binary frame to the matching role data stream if its stream gate is open.
@@ -132,7 +132,7 @@ extension SendspinConnection {
                 try await handleArtworkBinary(data)
             } catch {
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
             }
             return
         }
@@ -216,7 +216,7 @@ extension SendspinConnection {
                     try await pairingStore.markUsed(pskId: candidate.psk.pskId)
                 } catch {
                     disconnectReason = .connectionLost(nil)
-                    await transport.disconnect()
+                    await closeTransport()
                     return
                 }
             }
@@ -242,7 +242,7 @@ extension SendspinConnection {
             }
             rehandshakeInProgress = false
             disconnectReason = .incompatibleServer
-            await transport.disconnect()
+            await closeTransport()
         }
     }
 
@@ -278,7 +278,7 @@ extension SendspinConnection {
     func handleServerHello(_: ServerHelloMessage) async {
         guard awaitingRehandshakeActivation else { return }
         disconnectReason = .incompatibleServer
-        await transport.disconnect()
+        await closeTransport()
     }
 
     /// Apply the activation already consumed by `HandshakeDriver` during handoff.
@@ -381,7 +381,10 @@ extension SendspinConnection {
     }
 
     func handleServerActivate(_ message: ServerActivateMessage) async {
+        activationGeneration &+= 1
+        let generation = activationGeneration
         let advertisement = await livePairingAdvertisement()
+        guard activationIsCurrent(generation) else { return }
         sessionContext = ActivationAdmissibility.SessionContext(
             category: sessionContext.category,
             unpairedAccessEnabled: advertisement.unpairedAccessEnabled,
@@ -407,7 +410,7 @@ extension SendspinConnection {
             session: sessionContext
         ) {
         case .admit:
-            guard await coordinateActivation(nextActivities) else { return }
+            guard await coordinateActivation(nextActivities), activationIsCurrent(generation) else { return }
             if admissionCoordinator == nil, activities.contains(.pairing), !nextActivities.contains(.pairing), let activationGate {
                 let verdict = await activationGate.request(
                     activities: nextActivities,
@@ -419,7 +422,7 @@ extension SendspinConnection {
                         try? await sendWrapped(goodbye, bypassRehandshakeGate: awaitingRehandshakeActivation)
                     }
                     disconnectReason = .explicit(.concurrentAttempt)
-                    await transport.disconnect()
+                    await closeTransport()
                     return
                 }
             }
@@ -429,6 +432,7 @@ extension SendspinConnection {
                 pairingActivateCounter = pairingActivateCounter == .max ? 0 : pairingActivateCounter + 1
             }
             await applyPlaybackActivity(nextActivities)
+            guard activationIsCurrent(generation) else { return }
             pairingAttemptActive = nextActivities.contains(.pairing)
             let completedRehandshake = awaitingRehandshakeActivation
             if completedRehandshake {
@@ -452,24 +456,14 @@ extension SendspinConnection {
                 rehandshakeInProgress = false
                 retireClockBurst()
             }
+            guard activationIsCurrent(generation) else { return }
             controlSink.enqueue(.serverActivated(activities: activities, activeRoles: activeRoles))
-            if nextActivities.contains(.pairing), message.payload.pairing?.method == PairMethod.pairingPsk {
-                await beginPairingAttempt()
-            } else if nextActivities.contains(.pairing), message.payload.pairing?.method == PairMethod.dynamicPairingCode {
-                await beginDynamicPairingAttempt(format: message.payload.pairing?.format)
-            } else if nextActivities.contains(.pairing), message.payload.pairing?.method == PairMethod.staticPairingCode {
-                await beginStaticPairingAttempt(format: message.payload.pairing?.format)
-            } else if pairingAttemptActive || pendingPairingPsk != nil || dynamicPairingAttempt != nil || staticPairingAttempt != nil {
-                if dynamicPairingAttempt != nil {
-                    enqueuePairingCode(nil)
-                }
-                clearPairingAttempt()
-            }
+            await applyActivatedPairing(message)
         case let .close(reason):
             let goodbye = ClientGoodbyeMessage(payload: GoodbyePayload(reason: reason))
             try? await sendWrapped(goodbye, bypassRehandshakeGate: awaitingRehandshakeActivation)
             disconnectReason = .explicit(reason)
-            await transport.disconnect()
+            await closeTransport()
         case .abortPairing:
             discardingPairingMessages = true
             clearPairingAttempt(reason: .methodNotSupported)
@@ -480,6 +474,21 @@ extension SendspinConnection {
             if awaitingRehandshakeActivation {
                 resumeClockAfterRehandshake()
             }
+        }
+    }
+
+    private func applyActivatedPairing(_ message: ServerActivateMessage) async {
+        if activities.contains(.pairing), message.payload.pairing?.method == PairMethod.pairingPsk {
+            await beginPairingAttempt()
+        } else if activities.contains(.pairing), message.payload.pairing?.method == PairMethod.dynamicPairingCode {
+            await beginDynamicPairingAttempt(format: message.payload.pairing?.format)
+        } else if activities.contains(.pairing), message.payload.pairing?.method == PairMethod.staticPairingCode {
+            await beginStaticPairingAttempt(format: message.payload.pairing?.format)
+        } else if pairingAttemptActive || pendingPairingPsk != nil || dynamicPairingAttempt != nil || staticPairingAttempt != nil {
+            if dynamicPairingAttempt != nil {
+                enqueuePairingCode(nil)
+            }
+            clearPairingAttempt()
         }
     }
 
@@ -603,7 +612,7 @@ extension SendspinConnection {
             Log.client.error("Dynamic pairing requires a durable pairing store")
             clearPairingAttempt()
             disconnectReason = .connectionLost(nil)
-            await transport.disconnect()
+            await closeTransport()
             return
         }
         do {
@@ -1093,7 +1102,7 @@ extension SendspinConnection {
             guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
             clearPairingAttempt()
             disconnectReason = .connectionLost(nil)
-            await transport.disconnect()
+            await closeTransport()
             return
         }
         guard pairingAttemptID == authorizedAttemptID, pairingAttemptActive else { return }
@@ -1148,7 +1157,7 @@ extension SendspinConnection {
         guard pairingAttemptID == attemptID else { return }
         clearPairingAttempt()
         disconnectReason = .connectionLost(nil)
-        await transport.disconnect()
+        await closeTransport()
     }
 
     private func abortPairingAttempt(reason: PairAbortReason, attemptID: PairingAttemptID) async {
@@ -1240,7 +1249,7 @@ extension SendspinConnection {
             Log.client.error("Pairing record persistence failed: \(error.localizedDescription)")
             clearPairingAttempt()
             disconnectReason = .connectionLost(nil)
-            await transport.disconnect()
+            await closeTransport()
         }
     }
 
@@ -1258,7 +1267,7 @@ extension SendspinConnection {
         }
         try? await sendWrapped(ClientGoodbyeMessage(payload: GoodbyePayload(reason: .unpaired)))
         disconnectReason = .explicit(.unpaired)
-        await transport.disconnect()
+        await closeTransport()
     }
 
     func handleServerTime(

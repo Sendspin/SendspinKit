@@ -4,7 +4,7 @@ import Testing
 
 @MainActor
 struct MultiServerArbitrationTests {
-    @Test("a weaker candidate is rejected with concurrent_attempt")
+    @Test("a nonconflicting empty candidate coexists with playback below capacity")
     func keepExistingRejectsCandidateThroughEncryptedGoodbye() async throws {
         let client = try makeTestClient()
         let incumbent = try await connectClient(client, activities: [.playback])
@@ -18,7 +18,9 @@ struct MultiServerArbitrationTests {
         let reasons = await candidate.sentTextMessages
             .filter { SendspinEncoding.messageType(of: $0) == ClientGoodbyeMessage.typeString }
             .compactMap { try? JSONDecoder().decode(ClientGoodbyeMessage.self, from: $0).payload.reason }
-        #expect(reasons.contains(.concurrentAttempt))
+        #expect(reasons.isEmpty)
+        #expect(client.pairingConnection != nil)
+        #expect(await candidateTransport.disconnectCalled == false)
         #expect(client.connection != nil)
         _ = incumbent
         await client.disconnect()

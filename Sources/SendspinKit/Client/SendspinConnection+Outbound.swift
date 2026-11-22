@@ -32,7 +32,7 @@ extension SendspinConnection {
                 disconnectReason = .connectionLost(nil)
             }
         }
-        await transport.disconnect()
+        await closeTransport()
     }
 
     func sendClockRequest() async throws {
@@ -129,7 +129,12 @@ extension SendspinConnection {
         try WireValidation.outbound(data)
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(data)
+        let terminal = message is ClientGoodbyeMessage || message is PairAbortMessage
+        guard terminal || admissionCoordinator?.contains(id: admissionID) != false else {
+            throw SendspinClientError.notConnected
+        }
         let startsPairing = message is ClientPairInitMessage
+        let sendingAttemptID = pairingAttemptID
         if startsPairing, let admissionCoordinator {
             guard admissionCoordinator.beginPairingInit(id: admissionID) else {
                 throw SendspinClientError.notConnected
@@ -140,11 +145,15 @@ extension SendspinConnection {
                 try await transport.sendBinary(frame)
             }
             if startsPairing {
-                pairingInitSent = true
+                let current = sendingAttemptID != nil && pairingAttemptID == sendingAttemptID && !shuttingDown
+                if current {
+                    pairingInitSent = true
+                }
+                admissionCoordinator?.finishPairingInit(id: admissionID, protectsCurrentAttempt: current)
             }
         } catch {
             if startsPairing {
-                admissionCoordinator?.endPairingAttempt(id: admissionID)
+                admissionCoordinator?.finishPairingInit(id: admissionID, protectsCurrentAttempt: false)
             }
             await failOutbound()
             throw error

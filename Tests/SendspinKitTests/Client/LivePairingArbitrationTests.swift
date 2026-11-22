@@ -61,7 +61,7 @@ struct LivePairingArbitrationTests {
         try await assertCompetingPairingIsRejected(for: .dynamicCode)
     }
 
-    @Test("an active pairing attempt rejects incoming playback with concurrent_attempt goodbye")
+    @Test("an active pairing-only attempt coexists with nonconflicting incoming playback")
     func activeAttemptRejectsIncomingPlayback() async throws {
         let client = try makeClient(for: .dynamicCode)
         let incumbentTransport = MockTransport()
@@ -80,12 +80,11 @@ struct LivePairingArbitrationTests {
         try await candidate.sendActivation(activities: [.playback], activeRoles: [])
         try await candidateAccepted
 
-        let goodbyeData = try await waitForLivePairingMessage(candidate, type: ClientGoodbyeMessage.typeString)
-        let goodbye = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: goodbyeData)
-        #expect(goodbye.payload.reason == .concurrentAttempt)
-        #expect(await waitUntil { await candidate.disconnectCalled })
+        #expect(await candidate.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).isEmpty)
+        #expect(await candidate.disconnectCalled == false)
         #expect(await candidate.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
-        #expect(client.connection === incumbentConnection)
+        #expect(client.pairingConnection === incumbentConnection)
+        #expect(client.connection !== incumbentConnection)
         #expect(client.connectionState == .connected)
         await client.disconnect()
     }

@@ -1004,12 +1004,13 @@ struct ClientIntegrationTests {
 
         #expect(client.currentServerId == existingServerId)
         #expect(client.connectionState == .connected)
-        // The losing (new) server is told `concurrent_attempt` and dropped; old untouched.
+        // Empty activities do not conflict with playback below the two-session cap.
         let newGoodbyes = await sentGoodbyeReasons(from: mock2)
         let newDisconnected = await mock2.disconnectCalled
         let oldDisconnected = await mock1.disconnectCalled
-        #expect(newGoodbyes == [.concurrentAttempt])
-        #expect(newDisconnected)
+        #expect(newGoodbyes.isEmpty)
+        #expect(!newDisconnected)
+        #expect(client.pairingConnection != nil)
         #expect(!oldDisconnected)
 
         await client.disconnect()
@@ -1173,7 +1174,8 @@ struct ClientIntegrationTests {
         let oldDisconnected = await mock1.disconnectCalled
         let existingServerId = await mock1.serverId
         #expect(client.currentServerId == existingServerId)
-        #expect(newDisconnected)
+        #expect(!newDisconnected)
+        #expect(client.pairingConnection != nil)
         #expect(!oldDisconnected)
 
         await client.disconnect()

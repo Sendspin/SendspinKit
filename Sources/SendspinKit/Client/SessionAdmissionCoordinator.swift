@@ -6,7 +6,15 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
     private let lock = NSLock()
     private var sessions: [UUID: MultiServerAdmission.Candidate] = [:]
     private var retired: Set<UUID> = []
+    private var inFlightInit: Set<UUID> = []
     private var lastPlaybackServerId: String?
+    private var persistence: (any SendspinPersistenceProvider)?
+    private var persistenceTask: Task<Void, Never>?
+
+    func configurePersistence(_ provider: (any SendspinPersistenceProvider)?) {
+        lock.withLock { persistence = provider }
+    }
+
     private final class ConnectionReference {
         weak var value: SendspinConnection?
         init(_ value: SendspinConnection) {
@@ -18,7 +26,11 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
 
     func register(_ connection: SendspinConnection, serverId: String, activities: Set<Activity>) -> MultiServerAdmission.ActivationDecision {
         lock.withLock {
-            let decision = admitLocked(id: connection.admissionID, serverId: serverId, activities: activities)
+            let decision: MultiServerAdmission.ActivationDecision = if sessions[connection.admissionID] != nil {
+                .admit(displacing: [])
+            } else {
+                admitLocked(id: connection.admissionID, serverId: serverId, activities: activities)
+            }
             if case .admit = decision {
                 connections[connection.admissionID] = ConnectionReference(connection)
             }
@@ -31,7 +43,7 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
             ids.compactMap { connections.removeValue(forKey: $0)?.value }
         }
         for loser in losers {
-            await loser.displaceForAdmission()
+            Task { await loser.displaceForAdmission() }
         }
     }
 
@@ -63,9 +75,17 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
             sessions.removeValue(forKey: loser)
             retired.insert(loser)
         }
-        sessions[id] = incoming.candidate
+        var admitted = incoming.candidate
+        admitted.isPairingAttempt = inFlightInit.contains(id)
+        sessions[id] = admitted
         if activities.contains(.playback) {
             lastPlaybackServerId = serverId
+            let previous = persistenceTask
+            let provider = persistence
+            persistenceTask = Task {
+                await previous?.value
+                await provider?.saveLastPlayedServerId(serverId)
+            }
         }
         return decision
     }
@@ -75,6 +95,7 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
     func beginPairingInit(id: UUID) -> Bool {
         lock.withLock {
             guard var candidate = sessions[id], candidate.activities.contains(.pairing) else { return false }
+            inFlightInit.insert(id)
             candidate.isPairingAttempt = true
             sessions[id] = candidate
             return true
@@ -82,7 +103,14 @@ final class SessionAdmissionCoordinator: @unchecked Sendable {
     }
 
     func endPairingAttempt(id: UUID) {
-        lock.withLock { sessions[id]?.isPairingAttempt = false }
+        lock.withLock { sessions[id]?.isPairingAttempt = inFlightInit.contains(id) }
+    }
+
+    func finishPairingInit(id: UUID, protectsCurrentAttempt: Bool) {
+        lock.withLock {
+            inFlightInit.remove(id)
+            sessions[id]?.isPairingAttempt = protectsCurrentAttempt
+        }
     }
 
     func retire(id: UUID) {

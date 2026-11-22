@@ -362,7 +362,7 @@ struct AdvertisingTests {
         let incumbentServer = MockNoiseServer(transport: incumbent, psk: .sentinel)
         let initial = Task { try await client.acceptConnection(incumbent) }
         try #require(await waitUntil { await incumbent.hasSentFrames })
-        try await incumbentServer.establishSession(activities: [], activeRoles: [])
+        try await incumbentServer.establishSession(activities: [.playback], activeRoles: [])
         try await initial.value
         let connection = try #require(client.connection)
         try #require(await waitUntil { await connection.clockSyncTask != nil })
@@ -377,11 +377,14 @@ struct AdvertisingTests {
         try #require(await waitUntil { await candidate.hasSentFrames })
         try await server.establishSession(activities: [.playback], activeRoles: [])
         try #require(await waitUntil { await incumbent.isOutboundFrameParked })
+        try #require(await waitUntil { await MainActor.run { client.connection != nil && client.connection !== connection } })
+        try await acceptance.value
         await client.disconnect()
         await incumbent.releaseOutboundFrame()
         try await acceptance.value
         #expect(await store.releaseCount == 1)
-        #expect(await candidate.disconnectCallCount == 1)
+        let candidateDisconnects = await candidate.disconnectCallCount
+        #expect(candidateDisconnects == 1)
         #expect(client.connection == nil)
         await client.close()
     }

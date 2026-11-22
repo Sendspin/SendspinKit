@@ -140,6 +140,9 @@ public final class SendspinClient {
     /// When a new connection replaces the old one, the old is shutdown.
     var connection: SendspinConnection?
     /// At most one pairing connection may be parked beside a playback holder.
+    let admissionCoordinator = SessionAdmissionCoordinator()
+    var primaryDataDelivery: ConnectionDataDelivery?
+    var primaryActivationGate: ConnectionActivationGate?
     var pairingConnection: SendspinConnection?
     var pairingConnectionDrainTask: Task<Void, Never>?
     var pairingActivationGate: ConnectionActivationGate?
@@ -733,6 +736,8 @@ public final class SendspinClient {
         visualizerFrameMailbox.clear()
         let retired = connection
         connection = nil
+        primaryDataDelivery = nil
+        primaryActivationGate = nil
         return retired
     }
 
@@ -748,7 +753,6 @@ public final class SendspinClient {
         negotiation: SessionFormatNegotiation,
         runtimeConfiguration: PairingManagementConfiguration,
         setupEpoch: Int,
-        installAsPairingSide: Bool = false,
         ownership: AdvertisingTransportOwnership? = nil,
         afterAcceptance: (@Sendable () async -> Void)? = nil
     ) async {
@@ -759,36 +763,41 @@ public final class SendspinClient {
             await transport.disconnect()
             return
         }
+        let admissionID = UUID()
+        let lastPlayback = await persistenceProvider?.loadLastPlayedServerId()
+        guard !isTerminated, sessionEpoch == setupEpoch else {
+            await HandshakeDriver.reject(outcome, reason: .concurrentAttempt, on: transport)
+            return
+        }
+        admissionCoordinator.configurePersistence(persistenceProvider)
+        admissionCoordinator.initializeLastPlayback(lastPlayback)
+        let decision = admissionCoordinator.admit(id: admissionID, serverId: outcome.serverId, activities: outcome.activities)
+        guard case let .admit(displacing) = decision else {
+            await HandshakeDriver.reject(outcome, reason: .concurrentAttempt, on: transport)
+            return
+        }
+        if let side = pairingConnection, displacing.contains(side.admissionID) {
+            _ = detachPairingConnection()
+        }
+        if let primary = connection, displacing.contains(primary.admissionID) {
+            _ = retireSession()
+        }
+        if outcome.activities.contains(.playback), connection != nil {
+            parkPrimaryForAdmission()
+        }
+        let installAsPairingSide = connection != nil
         if !installAsPairingSide {
-            // A new primary session drops server-reported state carried over from
-            // a prior connection before the first server/state update is applied.
             resetServerSessionState()
             isClockSynced = false
             effectivePlayerFormats = negotiation.effectivePlayerFormats
-
-            // Retire the old primary and any parked pairing side synchronously,
-            // then await both teardowns before installing the replacement.
-            let oldConnection = retireSession()
-            let oldPairingConnection = detachPairingConnection()
-            if let oldConnection {
-                await oldConnection.shutdown()
-            }
-            if let oldPairingConnection {
-                await oldPairingConnection.shutdown()
-            }
-            guard !isTerminated, sessionEpoch == setupEpoch else {
-                if let lease = outcome.protectionLease, let store = outcome.pairingStore {
-                    try? await store.releaseProtection(lease)
-                }
-                await transport.disconnect()
-                return
-            }
         }
+        await admissionCoordinator.disconnectRetired(displacing)
 
         let initialArtworkState = makeInitialArtworkState()
         await afterAcceptance?()
-        guard !isTerminated, sessionEpoch == setupEpoch,
+        guard !isTerminated, sessionEpoch == setupEpoch, !Task.isCancelled, admissionCoordinator.contains(id: admissionID),
               adoptAdvertisingTransport(transport, ownership: ownership) else {
+            admissionCoordinator.retire(id: admissionID)
             await transport.disconnect()
             if let lease = outcome.protectionLease, let store = outcome.pairingStore {
                 try? await store.releaseProtection(lease)
@@ -828,7 +837,7 @@ public final class SendspinClient {
         if !installAsPairingSide {
             dataDelivery.promoteToPrimary()
         }
-        let activationGate = installAsPairingSide ? ConnectionActivationGate() : nil
+        let activationGate: ConnectionActivationGate? = ConnectionActivationGate()
 
         let audioEngine = makeAudioEngine(clock: clockSync, validity: validity)
 
@@ -901,6 +910,8 @@ public final class SendspinClient {
             visualizerDelivery: nil,
             dataDelivery: dataDelivery,
             activationGate: activationGate,
+            admissionID: admissionID,
+            admissionCoordinator: admissionCoordinator,
             emitRawAudio: playerConfig?.emitRawAudioEvents ?? false,
             artworkObserver: nil,
             validity: validity,
@@ -922,6 +933,9 @@ public final class SendspinClient {
             engine: audioEngine
         )
         // No suspension occurs between the re-check above and this install.
+        if let activationGate {
+            observeAdmissionActivations(from: activationGate, connection: newConnection)
+        }
 
         if installAsPairingSide {
             pairingConnection = newConnection
@@ -930,9 +944,6 @@ public final class SendspinClient {
             pairingSessionValidity = validity
             pairingConnectionDrainTask?.cancel()
             pairingConnectionDrainTask = Task { @MainActor [weak self] in
-                if let activationGate {
-                    self?.observePairingActivations(from: activationGate, connection: newConnection)
-                }
                 for await event in newConnection.events {
                     newConnection.controlSink.decrementDepth()
                     guard let self,
@@ -951,6 +962,8 @@ public final class SendspinClient {
             }
         } else {
             connection = newConnection
+            primaryDataDelivery = dataDelivery
+            primaryActivationGate = activationGate
             currentOutputFormatStatus = nil
         }
 
@@ -987,12 +1000,12 @@ public final class SendspinClient {
 
                 guard let self else { return }
                 // Identity guard: if connection was replaced, ignore this stale event.
-                guard newConnection === connection else { return }
-                // Promotion deliberately awaits the incumbent's graceful teardown
-                // before swapping facade ownership. Its terminal event is not a
-                // session loss; applying it here would retire the parked winner.
-                guard !pairingPromotionInProgress else { continue }
-                applyConnectionEvent(event)
+                guard newConnection === connection || newConnection === pairingConnection else { return }
+                if newConnection === connection {
+                    applyConnectionEvent(event)
+                } else {
+                    applyPairingConnectionEvent(event)
+                }
             }
         }
 
@@ -1003,9 +1016,6 @@ public final class SendspinClient {
 
         currentServerId = outcomeServerId
         currentActivities = outcomeActivities
-        if outcomeActivities.contains(.playback) {
-            Task { await persistenceProvider?.saveLastPlayedServerId(outcomeServerId) }
-        }
         updateConnectionState(.connected)
     }
 
@@ -1369,9 +1379,6 @@ public final class SendspinClient {
                 currentArtwork = nil
             }
             currentActivities = activities
-            if activities.contains(.playback), let currentServerId {
-                Task { await persistenceProvider?.saveLastPlayedServerId(currentServerId) }
-            }
 
         case let .operationalState(state):
             clientOperationalState = state

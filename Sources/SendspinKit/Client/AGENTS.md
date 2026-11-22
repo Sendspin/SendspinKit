@@ -42,6 +42,15 @@ for SwiftUI.
   losing playback clears buffered output without ending protocol streams. Artwork remains independent.
 - Role-bearing JSON filters inactive built-in role objects before typed decoding. Only built-in v1
   handlers execute; arbitrary role identifiers do not provide custom JSON or binary dispatch.
+- **Multiple-server ownership:** each live `SendspinClient` owns one `SessionAdmissionCoordinator`
+  shared by all sessions created through common setup. Its capacity is two admitted sessions, not
+  one connection; nonconflicting sessions survive installation. Initial admission and every admissible
+  later activation reserve the complete decision before loser cleanup. Persistent per-connection gates
+  transfer projection, drains, and data delivery by identity, including after promotion. Retired IDs
+  cannot resume activation effects or nonterminal FIFO sends; teardown and transport close are run-once.
+  Last-playback persistence is ordered by accepted coordinator decisions. Pairing protection starts at
+  actual init-send reservation, survives an in-flight clear, and reconciles completion by attempt identity.
+  The future device-wide pairing window is separate from this client-owned admission lifetime.
 - **Activation admission:** long-term PSKs admit empty or playback activities; pairing PSKs and
   Sentinel also admit pairing and combined playback/pairing, with playback requiring unpaired access.
   Adding pairing does not quiesce playback; omitted roles persist subject to the session's rules.

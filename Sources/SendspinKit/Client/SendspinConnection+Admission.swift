@@ -1,6 +1,10 @@
 import Foundation
 
 extension SendspinConnection {
+    func activationIsCurrent(_ generation: UInt64) -> Bool {
+        activationGeneration == generation && !shuttingDown && admissionCoordinator?.contains(id: admissionID) != false
+    }
+
     func coordinateActivation(_ nextActivities: Set<Activity>) async -> Bool {
         guard let admissionCoordinator else { return true }
         let decision = admissionCoordinator.admit(
@@ -11,6 +15,11 @@ extension SendspinConnection {
             return false
         }
         await admissionCoordinator.disconnectRetired(displacing)
+        guard admissionCoordinator.contains(id: admissionID), !shuttingDown else { return false }
+        if let activationGate {
+            let verdict = await activationGate.request(activities: nextActivities, activeRoles: activeRoles)
+            guard case .admit = verdict else { return false }
+        }
         return admissionCoordinator.contains(id: admissionID) && !shuttingDown
     }
 
@@ -30,7 +39,7 @@ extension SendspinConnection {
         shuttingDown = true
         disconnectReason = .explicit(.concurrentAttempt)
         activationGate?.cancel()
-        await transport.disconnect()
+        await closeTransport()
     }
 
     func displaceForAdmission() async {
@@ -49,6 +58,6 @@ extension SendspinConnection {
                 bypassRehandshakeGate: awaitingRehandshakeActivation
             )
         }
-        await transport.disconnect()
+        await closeTransport()
     }
 }

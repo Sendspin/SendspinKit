@@ -141,6 +141,37 @@ struct SessionAdmissionIntegrationTests {
         }
     }
 
+    @Test("Clearing an attempt retains in-flight init protection until its stale completion resolves")
+    func clearedInFlightInitRetainsReservation() async throws {
+        let coordinator = SessionAdmissionCoordinator()
+        let holder = try await makeEstablishedConnection(
+            admissionCoordinator: coordinator, activities: [], activeRoles: [],
+            pairingConfigurationRuntime: runtime(), roles: []
+        )
+        try #require(await waitUntil { coordinator.contains(id: holder.connection.admissionID) })
+        try await holder.server.sendJSON(activation([.pairing], pairing: true))
+        try #require(await waitUntil { await holder.connection.pairingAttemptSnapshot() != nil })
+        let attempt = try #require(await holder.connection.pairingAttemptSnapshot()?.id)
+        try #require(await waitUntil { await holder.server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count == 1 })
+        try #require(await waitUntil { await holder.connection.clockSyncTask != nil })
+        await holder.connection.clockSyncTask?.cancel()
+        await holder.connection.clockSyncTask?.value
+        try #require(await waitUntil { await !holder.connection.outboundInFlight })
+        await holder.transport.parkNextOutboundFrame()
+        let sending = Task { try await holder.connection.openPairingWindow(attemptID: attempt) }
+        try #require(await waitUntil { await holder.transport.isOutboundFrameParked })
+        await holder.connection.clearPairingAttempt()
+        let rival = UUID()
+        #expect(coordinator.admit(id: rival, serverId: "rival", activities: [.playback, .pairing]) == .reject)
+        await holder.transport.releaseOutboundFrame()
+        try await sending.value
+        #expect(await holder.connection.pairingInitSent == false)
+        #expect(await holder.connection.pairingAttemptSnapshot() == nil)
+        #expect(coordinator
+            .admit(id: rival, serverId: "rival", activities: [.playback, .pairing]) == .admit(displacing: [holder.connection.admissionID]))
+        await holder.connection.shutdown()
+    }
+
     private func runtime() -> PairingConfigurationRuntime {
         PairingConfigurationRuntime(configuration: PairingManagementConfiguration(
             pairingPsk: .generate(), pairingPskEnabled: true, unpairedAccessEnabled: true,

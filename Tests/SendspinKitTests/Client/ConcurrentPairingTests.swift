@@ -142,23 +142,18 @@ struct ConcurrentPairingTests {
         #expect(await waitUntil { await side.disconnectCalled })
     }
 
-    @Test("empty activation is rejected by the pairing side without affecting playback")
+    @Test("admitted pairing side can deescalate to empty without affecting playback")
     func emptyActivationRejectsSide() async throws {
         let session = try await makeSession()
         let side = try await admitPairingSide(to: session.client)
         let primaryConnection = session.client.connection
         let primaryId = session.client.currentServerId
-        let goodbyeTask = Task {
-            try? await waitForClientJSON(side, type: ClientGoodbyeMessage.typeString)
-        }
-
+        let sideConnection = try #require(session.client.pairingConnection)
         try await side.sendActivation(activities: [], activeRoles: [])
-
-        let goodbye = try #require(await goodbyeTask.value)
-        let decoded = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: goodbye)
-        #expect(decoded.payload.reason == .concurrentAttempt)
-        #expect(await side.disconnectCalled)
-        #expect(await waitUntil { await MainActor.run { session.client.pairingConnection == nil } })
+        #expect(await waitUntil { await sideConnection.activities.isEmpty })
+        #expect(await side.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).isEmpty)
+        #expect(await side.disconnectCalled == false)
+        #expect(session.client.pairingConnection === sideConnection)
         #expect(session.client.connection === primaryConnection)
         #expect(session.client.currentServerId == primaryId)
         #expect(session.client.connectionState == .connected)

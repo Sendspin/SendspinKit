@@ -52,14 +52,14 @@ struct FacadeLifecycleTests {
         await client.disconnect()
     }
 
-    @Test("a disconnect during promotion teardown prevents the install")
+    @Test("a replacement installs while displaced teardown is suspended and disconnect closes the winner")
     func disconnectDuringPromotionTeardownPreventsInstall() async throws {
         let client = try makeTestClient(handshakeTimeout: parkedHandshakeBudget)
 
         let incumbent = MockTransport()
         let incumbentServer = MockNoiseServer(transport: incumbent, psk: .sentinel)
         async let incumbentAccepted: Void = client.acceptConnection(incumbent)
-        try await incumbentServer.establishSession(activities: [], activeRoles: [])
+        try await incumbentServer.establishSession(activities: [.playback], activeRoles: [])
         try await incumbentAccepted
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
 
@@ -76,7 +76,7 @@ struct FacadeLifecycleTests {
         await incumbent.parkNextOutboundFrame()
         try await candidateServer.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try #require(await waitUntil { await incumbent.isOutboundFrameParked })
-        #expect(client.connection == nil)
+        try #require(await waitUntil { await MainActor.run { client.connection != nil && client.connection !== connection } })
 
         await client.disconnect(reason: .userRequest)
         await incumbent.releaseOutboundFrame()

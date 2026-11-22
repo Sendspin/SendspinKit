@@ -38,7 +38,7 @@ extension SendspinConnection {
         while let frame = await transport.nextFrame() {
             guard case let .binary(ciphertext, receivedAt) = frame else {
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             }
             do {
@@ -52,7 +52,7 @@ extension SendspinConnection {
                    type != NoiseFrameType.json
                    || SendspinEncoding.messageType(of: Data(plaintext.dropFirst())) != ServerActivateMessage.typeString {
                     disconnectReason = .incompatibleServer
-                    await transport.disconnect()
+                    await closeTransport()
                     return
                 }
                 let applicationArrival = message.receivedAt.rawMicroseconds
@@ -61,7 +61,7 @@ extension SendspinConnection {
                 } else if type == BinaryMessageType.audioChunk.rawValue {
                     guard let message = BinaryMessage(data: plaintext) else {
                         disconnectReason = .incompatibleServer
-                        await transport.disconnect()
+                        await closeTransport()
                         return
                     }
                     await handleAudioChunk(message, arrival: applicationArrival)
@@ -71,11 +71,11 @@ extension SendspinConnection {
             } catch let error as NoiseError {
                 Log.client.error("Noise frame rejected: \(String(describing: error))")
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             } catch {
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             }
         }
@@ -229,7 +229,7 @@ extension SendspinConnection {
             // `nextFrame()`. If a sibling loop exits first, close the transport
             // before cancellation so the message loop observes EOF instead of
             // relying on task cancellation to unwind FrameInbox internals.
-            await transport.disconnect()
+            await closeTransport()
 
             // Cancel the rest
             group.cancelAll()
@@ -253,7 +253,8 @@ extension SendspinConnection {
         let teardownStartedAt = MonotonicClock.absoluteMicroseconds()
         admissionCoordinator?.retire(id: admissionID)
         activationGate?.cancel()
-        guard lifecycle == .running || lifecycle == .shuttingDown else { return }
+        guard !teardownStarted, lifecycle == .running || lifecycle == .shuttingDown else { return }
+        teardownStarted = true
         lifecycle = .shuttingDown
 
         stopOutputFormatNegotiation()
@@ -332,6 +333,6 @@ extension SendspinConnection {
             visualizerDelivery?.clear()
         }
         controlSink.finish()
-        await transport.disconnect()
+        await closeTransport()
     }
 }

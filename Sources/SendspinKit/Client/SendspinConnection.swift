@@ -30,6 +30,16 @@ actor SendspinConnection {
     nonisolated let admissionID: UUID
     let admissionCoordinator: SessionAdmissionCoordinator?
     var pairingInitSent = false
+    var activationGeneration: UInt64 = 0
+    var transportCloseStarted = false
+    var teardownStarted = false
+
+    func closeTransport() async {
+        guard !transportCloseStarted else { return }
+        transportCloseStarted = true
+        await transport.disconnect()
+    }
+
     let emitRawAudio: Bool
     let artworkObserver: (@Sendable (ArtworkData) -> Void)?
     let validity: SessionValidityToken
@@ -569,9 +579,16 @@ actor SendspinConnection {
                     return
                 }
                 await admissionCoordinator.disconnectRetired(displacing)
-                guard admissionCoordinator.contains(id: admissionID), !shuttingDown else { return }
+                guard admissionCoordinator.contains(id: admissionID), !shuttingDown else {
+                    await finishTeardown(disconnectReason ?? .explicit(.anotherServer))
+                    return
+                }
             }
             await audioEngine.setPlaybackActivityEnabled(activities.contains(.playback))
+            guard !shuttingDown, admissionCoordinator?.contains(id: admissionID) != false else {
+                await finishTeardown(disconnectReason ?? .explicit(.anotherServer))
+                return
+            }
             if let initialPairingActivation {
                 self.initialPairingActivation = nil
                 await applyInitialPairingActivation(initialPairingActivation)
@@ -637,7 +654,7 @@ actor SendspinConnection {
         // not additional durations to add to close+teardown.
         let closeStartedAt = MonotonicClock.absoluteMicroseconds()
         // Close transport to trigger runLoop() return
-        await transport.disconnect()
+        await closeTransport()
 
         // Await the supervisor
         if let supervisor = supervisorTask {
@@ -667,7 +684,7 @@ actor SendspinConnection {
         if !alreadyShuttingDown {
             // First to call shutdown: invalidate and close
             validity.invalidate()
-            await transport.disconnect()
+            await closeTransport()
         }
 
         // Wait for supervisor (same or new caller)
