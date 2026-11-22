@@ -40,6 +40,8 @@ struct AudioOutputPlatformObservation: Sendable, Equatable {
     let reportedBitDepth: Int?
     let diagnosticDescription: String?
     let requiresActivationReassertion: Bool
+    var routeIdentity: String?
+    var latencyMicroseconds: Int64?
 
     init(
         sampleRate: Double?,
@@ -245,11 +247,13 @@ actor AudioOutputCapabilityService: AudioOutputCapabilityProviding {
 
     private func receive(_ observation: AudioOutputPlatformObservation, identity: UUID) async {
         guard !isStopped, monitoringIdentity == identity else { return }
-        let snapshot = AudioOutputSnapshot(
+        var snapshot = AudioOutputSnapshot(
             sampleRate: Self.normalizeSampleRate(observation.sampleRate),
             reportedBitDepth: observation.reportedBitDepth,
             diagnosticDescription: observation.diagnosticDescription
         )
+        snapshot.routeIdentity = observation.routeIdentity
+        snapshot.latencyMicroseconds = observation.latencyMicroseconds
         if audioQueueMaximumTask != nil {
             heldAudioQueueSnapshot = snapshot
             if audioQueueTransitionStarted {
@@ -326,6 +330,7 @@ private actor UnknownAudioOutputPlatformMonitor: AudioOutputPlatformMonitoring {
         private var activeDevice: AudioDeviceID?
         private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
         private var nominalRateListener: AudioObjectPropertyListenerBlock?
+        private var latencyListeners: [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
         private var listenerIdentity = UUID()
         private var isMonitoring = false
 
@@ -411,6 +416,16 @@ private actor UnknownAudioOutputPlatformMonitor: AudioOutputPlatformMonitoring {
             let status = AudioObjectAddPropertyListenerBlock(device, &address, listenerQueue, listener)
             guard status == noErr else { return }
             nominalRateListener = listener
+            for selector in [kAudioDevicePropertyLatency, kAudioDevicePropertySafetyOffset, kAudioDevicePropertyBufferFrameSize] {
+                var latencyAddress = AudioObjectPropertyAddress(
+                    mSelector: selector,
+                    mScope: kAudioDevicePropertyScopeOutput,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                if AudioObjectAddPropertyListenerBlock(device, &latencyAddress, listenerQueue, listener) == noErr {
+                    latencyListeners.append((latencyAddress, listener))
+                }
+            }
         }
 
         private func removeNominalRateListener(from device: AudioDeviceID?) {
@@ -418,6 +433,10 @@ private actor UnknownAudioOutputPlatformMonitor: AudioOutputPlatformMonitoring {
             var address = Self.nominalRateAddress
             AudioObjectRemovePropertyListenerBlock(device, &address, listenerQueue, listener)
             nominalRateListener = nil
+            for (var latencyAddress, block) in latencyListeners {
+                AudioObjectRemovePropertyListenerBlock(device, &latencyAddress, listenerQueue, block)
+            }
+            latencyListeners.removeAll()
         }
 
         private func nominalRateChanged(device: AudioDeviceID, identity: UUID) {
@@ -434,11 +453,14 @@ private actor UnknownAudioOutputPlatformMonitor: AudioOutputPlatformMonitoring {
                 ))
                 return
             }
-            continuation?.yield(AudioOutputPlatformObservation(
+            var observation = AudioOutputPlatformObservation(
                 sampleRate: Self.nominalSampleRate(activeDevice),
                 reportedBitDepth: Self.reportedBitDepth(activeDevice),
                 diagnosticDescription: Self.deviceName(activeDevice)
-            ))
+            )
+            observation.routeIdentity = String(activeDevice)
+            observation.latencyMicroseconds = OutputDeviceLatency.currentMicroseconds()
+            continuation?.yield(observation)
         }
 
         private static var defaultDeviceAddress: AudioObjectPropertyAddress {
@@ -584,11 +606,14 @@ private actor UnknownAudioOutputPlatformMonitor: AudioOutputPlatformMonitoring {
             let description = session.currentRoute.outputs
                 .map { "\($0.portName) (\($0.portType.rawValue))" }
                 .joined(separator: ", ")
-            continuation?.yield(AudioOutputPlatformObservation(
+            var observation = AudioOutputPlatformObservation(
                 sampleRate: session.sampleRate,
                 reportedBitDepth: nil,
                 diagnosticDescription: description.isEmpty ? nil : description
-            ))
+            )
+            observation.routeIdentity = session.currentRoute.outputs.map(\.uid).joined(separator: "|")
+            observation.latencyMicroseconds = OutputDeviceLatency.currentMicroseconds()
+            continuation?.yield(observation)
         }
 
         private func invalidate(identity: UUID) {
@@ -693,6 +718,7 @@ protocol AudioOutput: Actor, Sendable {
     /// Update the time snapshot for sync correction (called per server/time).
     /// This is the per-server/time cross-boundary push that drives sync correction.
     func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot)
+    func updateOutputRoute(_ snapshot: AudioOutputSnapshot)
 
     /// Poll for reanchor requests from the audio callback.
     /// Returns the target server time if a reanchor is pending, clears the flag, and returns nil otherwise.
@@ -703,6 +729,8 @@ protocol AudioOutput: Actor, Sendable {
 }
 
 extension AudioOutput {
+    func updateOutputRoute(_: AudioOutputSnapshot) {}
+
     func setOutputSuppressed(_ suppressed: Bool) async throws {
         if suppressed {
             outputSubmissionGate.close()

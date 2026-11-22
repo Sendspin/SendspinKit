@@ -95,6 +95,11 @@ actor SpyAudioOutput: AudioOutput {
     }
 
     var recordedCalls: [String] = []
+    var routeObservations: [AudioOutputSnapshot] = []
+    func updateOutputRoute(_ snapshot: AudioOutputSnapshot) {
+        routeObservations.append(snapshot)
+    }
+
     /// Set at `prepare`, so `pipelineLatencyMicroseconds` can answer the way a real player does.
     var preparedFormat: AudioFormatSpec?
     /// Stands in for the device path a real output would measure. Zero keeps engine timing

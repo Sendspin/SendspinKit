@@ -85,6 +85,8 @@ func effectiveSupportedFormats(
 /// The reported bit depth and description are diagnostic only and do not identify
 /// a route or guarantee the physical endpoint's representation.
 public struct AudioOutputSnapshot: Sendable, Hashable {
+    var routeIdentity: String?
+    var latencyMicroseconds: Int64?
     /// The output route's nominal sample rate in hertz, when trustworthy.
     public let sampleRate: Int?
 

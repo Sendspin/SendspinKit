@@ -5,7 +5,8 @@ struct SyncCorrectionTests {
     // Reference the planner's default constants so tests break if they change.
     private static let deadbandUs = CorrectionPlanner.defaultDeadbandUs
     private static let engageUs = CorrectionPlanner.defaultEngageUs
-    private static let reanchorUs = CorrectionPlanner.defaultReanchorThresholdUs
+    private static let reanchorUs = CorrectionPlanner
+        .accuracyFloorUs + Int64(CorrectionPlanner.recoverySeconds * CorrectionPlanner.defaultMaxSpeedCorrection * 1_000_000)
     private static let maxSpeedCorrection = CorrectionPlanner.defaultMaxSpeedCorrection
 
     @Test
@@ -215,9 +216,9 @@ struct SyncCorrectionTests {
     func recoverableErrorPrefersSoftCorrectionWithinTenSeconds() {
         let planner = CorrectionPlanner()
         for sign: Int64 in [-1, 1] {
-            let schedule = planner.plan(errorMicroseconds: sign * 51_000, sampleRate: 48_000, currentlyCorrecting: false)
+            let schedule = planner.plan(errorMicroseconds: sign * 50_958, sampleRate: 48_000, currentlyCorrecting: false)
             #expect(!schedule.reanchor)
-            let outside = planner.plan(errorMicroseconds: sign * 51_001, sampleRate: 48_000, currentlyCorrecting: false)
+            let outside = planner.plan(errorMicroseconds: sign * 50_959, sampleRate: 48_000, currentlyCorrecting: false)
             #expect(outside.reanchor)
             let steady = planner.plan(errorMicroseconds: sign * 600_000, sampleRate: 48_000, currentlyCorrecting: false, steadyState: true)
             #expect(!steady.reanchor)

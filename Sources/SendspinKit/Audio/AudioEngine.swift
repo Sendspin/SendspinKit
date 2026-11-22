@@ -20,6 +20,7 @@ actor AudioEngine {
     private let _commandsSink: DataPlaneSink
     private let _commandStream: AsyncStream<DataPlaneCommand>
     private let routeInvalidationGate = AudioRouteInvalidationGate()
+    private var latestRouteObservationSequence: UInt64?
 
     // Report egress
     private let reportStream: AsyncStream<EngineReport>
@@ -833,6 +834,11 @@ actor AudioEngine {
 
         case let .streamEnd(roles):
             await applyStreamEnd(roles: roles)
+
+        case let .outputRoute(snapshot, sequence):
+            guard latestRouteObservationSequence.map({ sequence > $0 }) ?? true else { return }
+            latestRouteObservationSequence = sequence
+            await output.updateOutputRoute(snapshot)
 
         case let .setOutputDelay(delayMs):
             let oldDelayUs = Self.outputDelayMicroseconds(outputDelayMs)

@@ -241,9 +241,14 @@ struct AudioRenderState: @unchecked Sendable {
     private var preservesStartupDisturbance = false
     mutating func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot, now: Int64) {
         if let previous = timeSnapshot, cursorMicroseconds > 0 {
-            let local = previous.serverTimeToLocal(cursorMicroseconds)
-            let error = snapshot.localTimeToServer(local).saturatingSubtracting(cursorMicroseconds)
-            if error > CorrectionPlanner.accuracyFloorUs || error < -CorrectionPlanner.accuracyFloorUs {
+            let outputTime = renderLocalTime ?? previous.serverTimeToLocal(cursorMicroseconds.saturatingAdding(lastSyncErrorUs))
+            let adjusted = outputTime.saturatingAdding(outputDelayUs)
+                .saturatingSubtracting(timestampSpans.first?.timelineAdjustmentUs ?? 0)
+            let before = previous.serverTimeToLocal(cursorMicroseconds).saturatingSubtracting(adjusted)
+            let after = snapshot.serverTimeToLocal(cursorMicroseconds).saturatingSubtracting(adjusted)
+            let floor = CorrectionPlanner.accuracyFloorUs
+            if after != before, after > floor || after < -floor,
+               before >= -floor && before <= floor || after.signum() != before.signum() {
                 disturbance.mark(.timeFilter, now: now)
             }
         }
@@ -254,6 +259,13 @@ struct AudioRenderState: @unchecked Sendable {
     var lastSyncErrorUs: Int64 = 0
     var pendingReanchorServerTime: Int64 = 0
     var reanchorRequested: Bool = false
+    mutating func prepareCorrectionStartup(preservingTimeline: Bool, sampleRate: Int) {
+        if !preservingTimeline {
+            startupOffsetUs = nil
+        }
+        correctionGraceFrames = preservingTimeline ? 0 : Int64(sampleRate)
+    }
+
     var correctionGraceFrames: Int64 = 0
 
     var cursorMicroseconds: Int64 = 0
@@ -263,6 +275,22 @@ struct AudioRenderState: @unchecked Sendable {
     mutating func updateDeviceLatency(_ latency: Int64, now: Int64) {
         if deviceLatencyUs != latency {
             disturbance.mark(.outputDeviceOrLatency, now: now)
+            deviceLatencyUs = latency
+        }
+    }
+
+    private var routeIdentity: String?
+
+    mutating func updateOutputRoute(_ snapshot: AudioOutputSnapshot, now: Int64) {
+        let identityChanged = snapshot.routeIdentity.map { $0 != routeIdentity } ?? false
+        let latencyChanged = snapshot.latencyMicroseconds.map { $0 != deviceLatencyUs } ?? false
+        if identityChanged || latencyChanged {
+            disturbance.mark(.outputDeviceOrLatency, now: now)
+        }
+        if let identity = snapshot.routeIdentity {
+            routeIdentity = identity
+        }
+        if let latency = snapshot.latencyMicroseconds {
             deviceLatencyUs = latency
         }
     }

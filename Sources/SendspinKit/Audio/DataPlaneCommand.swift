@@ -124,6 +124,7 @@ enum DataPlaneCommand: Sendable {
 
     /// Set output delay in milliseconds (subtracted from local scheduled play times).
     case setOutputDelay(Int)
+    case outputRoute(AudioOutputSnapshot, sequence: UInt64)
 }
 
 /// Payload-free tag for a DataPlaneCommand, used to record apply order without retaining audio Data.
@@ -135,6 +136,7 @@ enum DataPlaneCommandKind {
     case formatChange
     case routeInvalidatedFormatChange
     case setOutputDelay
+    case outputRoute
 }
 
 extension DataPlaneCommand {
@@ -159,6 +161,8 @@ extension DataPlaneCommand {
             .routeInvalidatedFormatChange
         case .setOutputDelay:
             .setOutputDelay
+        case .outputRoute:
+            .outputRoute
         }
     }
 }

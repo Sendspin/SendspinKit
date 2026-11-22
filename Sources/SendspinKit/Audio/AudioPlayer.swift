@@ -138,14 +138,15 @@ actor AudioPlayer {
         volumeControl: VolumeControl = SoftwareVolumeControl(),
         processCallback: AudioProcessCallback? = nil,
         outputTransitionCallback: (@Sendable (AudioOutputTransition) -> Void)? = nil,
-        volumeRampSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        volumeRampSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        nowMicroseconds: @escaping @Sendable () -> Int64 = { PresentationInstant.now.rawMicroseconds }
     ) {
         self.volumeRampSleep = volumeRampSleep
         self.volumeControl = volumeControl
         self.processCallback = processCallback
         self.outputTransitionCallback = outputTransitionCallback
         lockedState = OSAllocatedUnfairLock(
-            initialState: AudioRenderState(pcmRingBuffer: PCMRingBuffer(capacity: pcmBufferCapacity))
+            initialState: AudioRenderState(pcmRingBuffer: PCMRingBuffer(capacity: pcmBufferCapacity), nowMicroseconds: nowMicroseconds)
         )
     }
 
@@ -195,7 +196,7 @@ actor AudioPlayer {
         }
         let prepareLog = "prepare player=\(currentPlayerID) format=\(format.codec.rawValue) isPlaying=\(currentlyPlaying)"
         Log.audio.debug("\(prepareLog, privacy: .public)")
-        stop()
+        stop(preservingTimeline: preserveDecoder)
         if preserveDecoder {
             decoder = selectedDecoder
         }
@@ -287,7 +288,7 @@ actor AudioPlayer {
             state.drainTailBuffer = nil
             state.startupPadFrames = 0
             state.enqueueFailures = 0
-            state.startupOffsetUs = nil
+            state.prepareCorrectionStartup(preservingTimeline: preserveDecoder, sampleRate: format.sampleRate)
             state.frameSize = computedFrameSize
             state.processCallbackFormat = effectiveFormat
             state.lastFrameValid = false
@@ -307,8 +308,6 @@ actor AudioPlayer {
             state.lastSyncErrorUs = 0
             state.reanchorRequested = false
             state.pendingReanchorServerTime = 0
-            // Suppress sync correction for ~1 second after rebuild.
-            state.correctionGraceFrames = Int64(format.sampleRate)
         }
 
         try allocateAndPrewarm(queue: queue, format: format)
@@ -515,6 +514,10 @@ actor AudioPlayer {
 
     /// Stop playback and clean up
     func stop() {
+        stop(preservingTimeline: false)
+    }
+
+    private func stop(preservingTimeline: Bool) {
         let currentPlayerID = playerID
         let currentlyPlaying = _isPlaying
         Log.audio.debug("stop player=\(currentPlayerID, privacy: .public) isPlaying=\(currentlyPlaying, privacy: .public)")
@@ -555,7 +558,7 @@ actor AudioPlayer {
         _isPlaying = false
 
         lockedState.withLock { state in
-            state.clearPCM()
+            state.clearPCM(markDisturbance: !preservingTimeline)
             state.enqueuedBufferCount = 0
             state.draining = false
             state.drainComplete = false
@@ -563,7 +566,9 @@ actor AudioPlayer {
             state.cursorMicroseconds = 0
             state.cursorRemainder = 0
             state.framesConsumed = 0
-            state.timeSnapshot = nil
+            if !preservingTimeline {
+                state.timeSnapshot = nil
+            }
         }
     }
 
@@ -746,9 +751,16 @@ actor AudioPlayer {
 
     // MARK: - Sync correction interface
 
-    /// Push a new time filter snapshot for use by the audio callback.
-    /// Called from the clock sync path whenever processServerTime updates the filter.
-    /// Cleared back to nil by `stop()`.
+    var playbackDisturbance: PlaybackDisturbance {
+        lockedState.withLock { $0.disturbance }
+    }
+
+    func updateOutputRoute(_ snapshot: AudioOutputSnapshot) {
+        lockedState.withLock { state in
+            state.updateOutputRoute(snapshot, now: PresentationInstant.now.rawMicroseconds)
+        }
+    }
+
     func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot) {
         let now = PresentationInstant.now.rawMicroseconds
         lockedState.withLock { $0.updateTimeSnapshot(snapshot, now: now) }
@@ -919,7 +931,7 @@ actor AudioPlayer {
         if suppressed {
             outputSuppressed = true
             submissionGate.close()
-            lockedState.withLock { $0.clearPCM() }
+            lockedState.withLock { $0.clearPCM(markDisturbance: false) }
             await submissionGate.waitUntilIdle()
             guard suppressionGeneration == generation, outputSuppressed else { return }
             if let queue = audioQueue {
@@ -929,7 +941,7 @@ actor AudioPlayer {
                 guard resetStatus == noErr else { throw AudioPlayerError.queueStartFailed(resetStatus) }
             }
             lockedState.withLock { state in
-                state.clearPCM()
+                state.clearPCM(markDisturbance: false)
                 state.totalFramesEnqueued = 0
                 state.enqueuedBufferCount = 0
                 state.draining = false
@@ -941,7 +953,7 @@ actor AudioPlayer {
             await submissionGate.waitUntilIdle()
             guard submissionGate.hasAuthority(authority) else { throw CancellationError() }
             lockedState.withLock { state in
-                state.clearPCM()
+                state.clearPCM(markDisturbance: false)
                 state.draining = false
                 state.drainComplete = false
                 state.drainTailBuffer = nil

@@ -190,7 +190,6 @@ struct CorrectionPlanner {
     static let defaultEngageUs: Int64 = 500
     static let recoverySeconds: Double = 10
     static let accuracyFloorUs: Int64 = 1_000
-    static let defaultReanchorThresholdUs: Int64 = 51_000
     static let defaultTargetSeconds: Double = 2.0
     static let defaultMaxSpeedCorrection: Double = 0.005
 
@@ -204,14 +203,12 @@ struct CorrectionPlanner {
 
     let deadbandMicroseconds: Int64
     let engageMicroseconds: Int64
-    let reanchorThresholdMicroseconds: Int64
     let targetSeconds: Double
     let maxSpeedCorrection: Double
 
     init(
         deadbandMicroseconds: Int64 = defaultDeadbandUs,
         engageMicroseconds: Int64 = defaultEngageUs,
-        reanchorThresholdMicroseconds: Int64 = defaultReanchorThresholdUs,
         targetSeconds: Double = defaultTargetSeconds,
         maxSpeedCorrection: Double = defaultMaxSpeedCorrection
     ) {
@@ -219,13 +216,8 @@ struct CorrectionPlanner {
             deadbandMicroseconds < engageMicroseconds,
             "deadband must be less than engage for hysteresis"
         )
-        precondition(
-            engageMicroseconds < reanchorThresholdMicroseconds,
-            "engage must be less than reanchor threshold"
-        )
         self.deadbandMicroseconds = deadbandMicroseconds
         self.engageMicroseconds = engageMicroseconds
-        self.reanchorThresholdMicroseconds = reanchorThresholdMicroseconds
         self.targetSeconds = targetSeconds
         self.maxSpeedCorrection = maxSpeedCorrection
     }
@@ -255,14 +247,18 @@ struct CorrectionPlanner {
         }
 
         let effectiveSpeed = min(maxSpeedCorrection, 1 / Double(Self.minimumInterval(sampleRate: sampleRate)))
-        let recoveryLimit = Double(Self.accuracyFloorUs) + effectiveSpeed * Self.recoverySeconds * 1_000_000
+        let correctionFrames = floor(Double(sampleRate) * effectiveSpeed * Self.recoverySeconds)
+        let recoveryLimit = Double(Self.accuracyFloorUs) + max(0, correctionFrames - 2) * 1_000_000 / Double(sampleRate)
         if !steadyState, Double(absError) > recoveryLimit {
             return CorrectionSchedule(reanchor: true)
         }
 
+        guard Self.minimumInterval(sampleRate: sampleRate) != UInt32.max else { return CorrectionSchedule() }
         let sampleRateF = Double(sampleRate)
         let framesError = (Double(errorMicroseconds) * sampleRateF) / 1_000_000.0
-        let desiredCorrectionsPerSec = abs(framesError) / targetSeconds
+        let desiredCorrectionsPerSec = absError > Self.accuracyFloorUs
+            ? sampleRateF * effectiveSpeed
+            : abs(framesError) / targetSeconds
         let maxCorrectionsPerSec = sampleRateF * maxSpeedCorrection
         let correctionsPerSec = min(desiredCorrectionsPerSec, maxCorrectionsPerSec)
         let intervalFrames = max(

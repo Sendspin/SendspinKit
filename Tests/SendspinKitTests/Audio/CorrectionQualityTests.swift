@@ -54,6 +54,20 @@ struct CorrectionQualityTests {
         #expect(state.disturbance.lastTime == 17_000_000)
         state.updateTimeSnapshot(changed, now: 18_000_000)
         #expect(state.disturbance.lastTime == 17_000_000)
+        state.sampleRate = 48_000
+        state.frameSize = 2
+        state.prewarming = false
+        var sample: Int16 = 123
+        let bytes = withUnsafeBytes(of: &sample) { Data($0) }
+        _ = state.enqueuePCM(bytes, serverTimestamp: 1_000_000)
+        withUnsafeMutableBytes(of: &sample) { pointer in
+            _ = state.fillFrames(into: pointer.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: pointer.count)
+            _ = state.fillFrames(into: pointer.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: pointer.count)
+        }
+        #expect(state.underrunCount == 1)
+        _ = state.enqueuePCM(bytes, serverTimestamp: state.cursorMicroseconds)
+        #expect(state.disturbance.reason == .underrunRecovery)
+        #expect(state.disturbance.lastTime == 20_000_000)
     }
 
     @Test(arguments: [Int64(-600), Int64(600)])
@@ -79,7 +93,7 @@ struct CorrectionQualityTests {
     }
 
     @Test(arguments: [24_000, 32_000, 44_100, 48_000, 96_000, 192_000], [false, true])
-    func renderedSliding150msSpeedBoundAcrossSupportedRates(rate: Int, insert: Bool) {
+    func renderedSliding150msSpeedBoundAcrossSupportedRates(rate: Int, insert: Bool) async {
         let count = rate / 2
         var state = AudioRenderState(pcmRingBuffer: PCMRingBuffer(capacity: count * 8), nowMicroseconds: { 0 })
         defer { state.deallocateResources() }
@@ -97,6 +111,9 @@ struct CorrectionQualityTests {
         var previous: Int32 = 0
         var output: Int32 = 0
         for frame in 0 ..< rate / 3 {
+            if frame.isMultiple(of: 1_000) {
+                await Task.yield()
+            }
             let before = state.framesConsumed
             let written = withUnsafeMutableBytes(of: &output) { pointer in
                 state.fillFrames(into: pointer.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: pointer.count)

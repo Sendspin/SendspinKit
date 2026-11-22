@@ -121,6 +121,7 @@ extension SendspinConnection {
         else { return }
         latestOutputSnapshotSequence = sequence
         outputSnapshot = snapshot
+        audioEngine.commands.enqueue(.outputRoute(snapshot, sequence: sequence))
         publishTruthfulOutputFormatStatus()
 
         let sampleRate = AudioOutputCapabilityService.normalizedSampleRateKey(for: snapshot)
