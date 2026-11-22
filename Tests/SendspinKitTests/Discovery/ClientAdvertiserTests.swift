@@ -37,8 +37,21 @@ struct ClientAdvertiserTests {
             let incoming = Task { await advertiser.connections.first(where: { _ in true }) }
             switch await observeTask(incoming, timeout: .seconds(2), onTimeout: { await advertiser.stop() }) {
             case let .completed(connection):
-                #expect(connection != nil)
-                await connection?.disconnect()
+                let accepted = try #require(connection)
+                let firstMessage = "{\"type\":\"client/init\",\"payload\":{}}"
+                try await accepted.sendRawText(firstMessage)
+                let frame = try await runUnstructuredWithDeadline(
+                    .seconds(2),
+                    label: "accepted client-first init",
+                    onTimeout: { await transport.disconnect(); await advertiser.stop() },
+                    operation: { await transport.nextFrame() }
+                )
+                if case let .text(text, _) = frame {
+                    #expect(text == firstMessage)
+                } else {
+                    Issue.record("accepted connection must send client/init before any peer application frame")
+                }
+                await accepted.disconnect()
             case .timedOut:
                 Issue.record("advertiser must yield the connected loopback transport")
             }

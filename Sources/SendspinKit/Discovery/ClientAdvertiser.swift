@@ -2,6 +2,9 @@ import Foundation
 import Network
 import os
 
+let clientAdvertiserUpgradeHeader = "X-Sendspin-Upgrade"
+let clientAdvertiserUpgradeAcceptedValue = "accepted"
+
 /// Advertises this client via mDNS and accepts incoming WebSocket connections.
 /// Single-use: `stop()` finishes the stream; create a new instance to advertise again.
 public actor ClientAdvertiser {
@@ -92,6 +95,14 @@ public actor ClientAdvertiser {
 
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
+        wsOptions.setClientRequestHandler(.global(qos: .userInitiated)) { _, headers in
+            let hasOrigin = headers.contains { $0.name.lowercased() == "origin" }
+            return NWProtocolWebSocket.Response(
+                status: hasOrigin ? .reject : .accept,
+                subprotocol: nil,
+                additionalHeaders: hasOrigin ? nil : [(name: clientAdvertiserUpgradeHeader, value: clientAdvertiserUpgradeAcceptedValue)]
+            )
+        }
         let parameters = NWParameters.tcp
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         let nwPort: NWEndpoint.Port = port == 0
@@ -235,6 +246,18 @@ public actor ClientAdvertiser {
         guard let connection = pendingConnections[id] else { return }
         switch state {
         case .ready:
+            if let networkConnection = connection as? NWConnection {
+                let metadata = networkConnection.metadata(definition: NWProtocolWebSocket.definition)
+                    as? NWProtocolWebSocket.Metadata
+                let accepted = metadata?.additionalServerHeaders?.contains {
+                    $0.0.caseInsensitiveCompare(clientAdvertiserUpgradeHeader) == .orderedSame
+                        && $0.1 == clientAdvertiserUpgradeAcceptedValue
+                } ?? false
+                guard accepted else {
+                    removePendingConnection(id, cancel: true)
+                    return
+                }
+            }
             pendingConnections.removeValue(forKey: id)
             pendingConnectionTimeouts.removeValue(forKey: id)?.cancel()
             connection.stateUpdateHandler = nil

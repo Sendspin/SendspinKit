@@ -172,6 +172,36 @@ Can begin Origin work independently; merge after receive/admission changes settl
 
 Acceptance: Origin absent accepted, Origin present/empty/mixed-case rejected before Noise; advertised endpoints produce ws URLs while manual wss remains usable; removal suppresses host retry in any provided example; rediscovery does not override user_request/another_server policy. Extend advertiser/listener/discovery/transport tests, then run interop below. Revisit nested Client instructions because window ownership and activation contracts change; do not leave architecture documentation asserting the superseded rules.
 
+#### Origin component checkpoint — AC-10 remains partial
+
+`ClientAdvertiser` rejects every Origin header during the HTTP upgrade, including empty
+and case-varied names. An acceptance-only response header is inspected through each real
+connection's own WebSocket metadata at `.ready`; missing metadata or marker fails closed
+without transport handoff. HTTP 400 fulfills the pinned spec obligation; suppressing the
+handoff is an additional project goal, not evidence of a demonstrated confidentiality leak.
+No HTTP parser, C bridge, first-frame wait, Ping, polling or callback-order correlation is used.
+
+`ClientAdvertiserOriginTests` exercises eight repeated four-peer concurrent mixed batches
+through production parameters, within the four-pending cap, plus isolated Origin variants.
+Accepted peers receive client-first `client/init` text; rejected peers return HTTP 400 and
+produce no handoff. This checks transport ordering, not init schema or full Noise setup.
+Both restored mutations are detected: removing Origin rejection fails the HTTP-status
+assertions; bypassing the marker gate fails the no-yield assertions with HTTP 400 intact.
+
+Final timed/pipefail gates pass: two full suites and two strict-pool runs, each 1301 tests
+in 139 suites; release build; all eight examples; full SwiftFormat lint and strict SwiftLint.
+Targeted language-server diagnostics are checked before commit. The standalone diagnostic
+and superseding API findings are documented in `ac10-origin-admission-api-blocker.md`.
+The SDK declares the used APIs below the package's macOS 14/iOS 17/tvOS 17/watchOS 10
+minimums. Older supported OS runtime metadata behavior is **not verified**; fail-closed
+behavior can prevent inbound acceptance if those runtimes omit the response headers.
+
+AC-10 is not closed: safe discovery destinations/paths, scoped IPv6 handling, host reconnect
+and plain-text contracts, and discovery/manual transport validation remain. External Python/
+C++ interoperability is **not run**; catalog/environment setup investigation remains pending,
+not an established unavailable prerequisite. AC-09's accepted software/hardware-pending
+status is unchanged. CHUNK11 remains unstarted; stop for independent review of this component.
+
 ### 11. Rendered correction quality and disturbance tracking
 
 Owner: audio implementation chunk spanning `SyncCorrection.swift` (current symbol `CorrectionPlanner`; refer to this responsibility as the sync correction planner, not an assumed existing `SyncCorrectionPlanner` type), `AudioRenderState`, `AudioEngine`, and `AudioScheduler`. Depends on 4 and 7; integrate 9's held-time resumption. Keep the existing small frame correction strategy where it meets the requirements; do not rename/rebuild it merely to match a planning label.
