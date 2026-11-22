@@ -10,7 +10,36 @@ actor SelectivePCMOutput: AudioOutput {
     private let storage = RenderStorage()
     private var outputSuppressed = false
 
-    func setOutputSuppressed(_ suppressed: Bool) {
+    nonisolated let outputSubmissionGate = AudioSubmissionGate()
+    private var releaseWaiter: OutputDeviceLiveWaiter?
+    private var pauseRelease = false
+    private(set) var releasePaused = false
+
+    func suspendRelease() {
+        pauseRelease = true
+    }
+
+    func resumeRelease() {
+        releaseWaiter?.resume()
+    }
+
+    func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) async throws {
+        if !suppressed, pauseRelease {
+            pauseRelease = false
+            let waiter = OutputDeviceLiveWaiter()
+            releaseWaiter = waiter
+            releasePaused = true
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiter.install($0) }
+            } onCancel: {
+                waiter.resume()
+            }
+            releasePaused = false
+            releaseWaiter = nil
+        }
+        if !suppressed {
+            guard outputSubmissionGate.reopen(ifAuthorized: authority) else { throw CancellationError() }
+        }
         outputSuppressed = suppressed
         storage.state.clearPCM()
     }
@@ -110,7 +139,9 @@ actor SelectivePCMOutput: AudioOutput {
     }
 
     func playPCM(_ pcm: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?, timelineAdjustmentUs: Int64?) {
-        guard !outputSuppressed else { return }
+        guard !outputSuppressed, let ticket = outputSubmissionGate.begin() else { return }
+        defer { outputSubmissionGate.end() }
+        guard outputSubmissionGate.isCurrent(ticket) else { return }
         storage.state.enqueuePCM(
             pcm,
             serverTimestamp: serverTimestamp,

@@ -156,7 +156,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession()
         let runtime = session.runtime
         let current = await runtime.snapshot()
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: current.unpairedAccessEnabled
@@ -175,7 +175,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession(pairingEnabled: false)
         let runtime = session.runtime
         let current = await runtime.snapshot()
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: true,
             unpairedAccessEnabled: current.unpairedAccessEnabled
@@ -551,7 +551,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession(seededLongTermPsk: longTermPsk, initialPsk: longTermPsk)
         let connection = try #require(await session.client.connection)
         let current = await session.runtime.snapshot()
-        await session.runtime.update(PairingManagementConfiguration(
+        try await session.runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: true,
             unpairedAccessEnabled: false
@@ -574,7 +574,7 @@ struct RehandshakeTests {
         let connection = try #require(await session.client.connection)
         if reason == .pairingRequired {
             let current = await session.runtime.snapshot()
-            await session.runtime.update(PairingManagementConfiguration(
+            try await session.runtime.update(PairingManagementConfiguration(
                 pairingPsk: current.pairingPsk, pairingPskEnabled: true, unpairedAccessEnabled: false
             ))
             try await rehandshake(session.server, to: session.pairingPsk)

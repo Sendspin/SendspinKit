@@ -51,6 +51,7 @@ extension SendspinClient {
                     _ = retireSession()
                 }
                 if pairingConnection === candidate, proposal.activities.contains(.playback) || connection == nil {
+                    let presentationValidity = pairingPresentationGate.receipt()
                     let snapshot = await candidate.projectionSnapshot()
                     guard !isTerminated, admissionCoordinator.contains(id: candidate.admissionID), pairingConnection === candidate else {
                         gate.resolve(proposal.token, verdict: .reject(.concurrentAttempt))
@@ -73,7 +74,7 @@ extension SendspinClient {
                     pairingActivationGate = oldGate
                     oldDelivery?.park()
                     primaryDataDelivery?.promoteToPrimary()
-                    applyPromotedProjection(snapshot)
+                    applyPromotedProjection(snapshot, presentationValidity: presentationValidity)
                     updateConnectionState(.connected)
                     sessionEpoch += 1
                 }

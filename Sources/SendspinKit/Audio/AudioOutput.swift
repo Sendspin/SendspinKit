@@ -681,7 +681,8 @@ protocol AudioOutput: Actor, Sendable {
     func clearBuffer(fromTimestamp: Int64)
     /// Success fences and clears prior output; held PCM is discarded and release accepts fresh PCM only.
     /// Throw if suppression cannot be established; audio already played cannot be withdrawn.
-    func setOutputSuppressed(_ suppressed: Bool) async throws
+    nonisolated var outputSubmissionGate: AudioSubmissionGate { get }
+    func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) async throws
 
     /// Set playback volume (0.0 = silent, 1.0 = full).
     func setVolume(_ gain: Float)
@@ -699,4 +700,13 @@ protocol AudioOutput: Actor, Sendable {
 
     /// Reanchor the playback cursor to a specific server time position.
     func reanchorCursor(to: Int64)
+}
+
+extension AudioOutput {
+    func setOutputSuppressed(_ suppressed: Bool) async throws {
+        if suppressed {
+            outputSubmissionGate.close()
+        }
+        try await setOutputSuppressed(suppressed, authority: outputSubmissionGate.authority)
+    }
 }

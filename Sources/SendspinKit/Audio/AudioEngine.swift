@@ -55,11 +55,19 @@ actor AudioEngine {
     /// Output delay in milliseconds, applied in the local scheduling domain.
     private var outputDelayMs: Int = 0
     private var playbackActivityEnabled = true
-    private var outputSuppressed = false
+    private(set) var outputSuppressed = false
     private var suppressionEpoch: UInt64 = 0
     private let suppressionOperations = AudioSubmissionGate()
 
+    nonisolated func closeOutputAdmission() {
+        output.outputSubmissionGate.close()
+    }
+
     func setOutputSuppressed(_ suppressed: Bool) async throws {
+        if suppressed {
+            closeOutputAdmission()
+        }
+        let authority = output.outputSubmissionGate.authority
         await suppressionOperations.acquireOperation()
         defer { suppressionOperations.releaseOperation() }
         outputSuppressed = true
@@ -78,7 +86,8 @@ actor AudioEngine {
             startupBuffer = nil
         }
         await audioScheduler.clear()
-        try await output.setOutputSuppressed(suppressed)
+        try await output.setOutputSuppressed(suppressed, authority: authority)
+        guard suppressed || output.outputSubmissionGate.hasAuthority(authority) else { throw CancellationError() }
         outputSuppressed = suppressed
         signalStartupCoordinator(.stateChanged)
     }

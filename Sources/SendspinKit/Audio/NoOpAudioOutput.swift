@@ -69,7 +69,8 @@ actor NoOpAudioOutput: AudioOutput {
 
     func clearBuffer() {}
     func clearBuffer(fromTimestamp _: Int64) {}
-    func setOutputSuppressed(_: Bool) {}
+    nonisolated let outputSubmissionGate = AudioSubmissionGate()
+    func setOutputSuppressed(_: Bool, authority _: UInt64) {}
 
     func setVolume(_: Float) {}
 

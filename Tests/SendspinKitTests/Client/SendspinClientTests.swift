@@ -49,7 +49,7 @@ struct SendspinClientTests {
         )
         await client.preparePairingConfiguration()
         let configuration = await pairing.runtime.snapshot()
-        await pairing.runtime.update(PairingManagementConfiguration(
+        try await pairing.runtime.update(PairingManagementConfiguration(
             pairingPsk: configuration.pairingPsk,
             pairingPskEnabled: configuration.pairingPskEnabled,
             unpairedAccessEnabled: configuration.unpairedAccessEnabled,
@@ -89,7 +89,7 @@ struct SendspinClientTests {
 
         let longTermPsk = Psk.generate()
         try await pairing.store.insertOrReplace(PairingRecord(psk: longTermPsk, serverId: "server"))
-        await pairing.runtime.update(PairingManagementConfiguration(
+        try await pairing.runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: enabled.unpairedAccessEnabled

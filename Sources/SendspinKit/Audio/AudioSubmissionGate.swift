@@ -94,7 +94,24 @@ final class AudioSubmissionGate: @unchecked Sendable {
         lock.withLock { waiters.count }
     }
 
+    var authority: UInt64 {
+        lock.withLock { generation }
+    }
+
+    func hasAuthority(_ lease: UInt64) -> Bool {
+        lock.withLock { generation == lease }
+    }
+
+    @discardableResult
+    func reopen(ifAuthorized lease: UInt64) -> Bool {
+        lock.withLock {
+            guard generation == lease else { return false }
+            closed = false
+            return true
+        }
+    }
+
     func reopen() {
-        lock.withLock { closed = false }
+        _ = reopen(ifAuthorized: authority)
     }
 }

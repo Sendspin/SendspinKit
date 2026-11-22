@@ -34,7 +34,9 @@ struct ConcurrentPairingTests {
         #expect(session.client.connection === primaryConnection)
         #expect(session.client.pairingConnection != nil)
         #expect(session.client.currentServerId == primaryId)
-        #expect(session.client.currentMetadata == primaryMetadata)
+        #expect(primaryMetadata != nil)
+        #expect(session.client.currentMetadata == nil)
+        #expect(session.client.pairingPresentationGate.isHeld)
         #expect(session.client.currentActivities == [.playback])
         #expect(await side.disconnectCalled == false)
 
@@ -104,6 +106,12 @@ struct ConcurrentPairingTests {
         #expect(await sentGoodbyeReasons(from: primary).last == .anotherServer)
         #expect(await primary.disconnectCalled)
 
+        #expect(session.client.pairingPresentationGate.isHeld)
+        let window = try #require(await session.client.pairingWindow)
+        try await session.client.cancelPairingWindow(window.id)
+        try #require(await waitUntil {
+            await MainActor.run { !session.client.pairingPresentationGate.isHeld }
+        })
         try await side.injectText(metadataStateJSON(title: "Promoted Track"))
         #expect(await waitUntil { await MainActor.run { session.client.currentMetadata?.title == "Promoted Track" } })
         try await side.injectText(streamStartPCMJSON())

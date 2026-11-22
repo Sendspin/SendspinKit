@@ -116,6 +116,7 @@ extension SendspinClient {
         // Capture the parked connection's complete projection before retiring the
         // primary. The side remains in its pairing activation while the gate is
         // unresolved, so this is the stable state that promotion must inherit.
+        let presentationValidity = pairingPresentationGate.receipt()
         let snapshot = await side.projectionSnapshot()
         guard !isTerminated, pairingConnection === side, connection === primary else { return false }
         sessionEpoch += 1
@@ -147,7 +148,7 @@ extension SendspinClient {
         drainConnectionEventsTask = pairingConnectionDrainTask
         pairingConnectionDrainTask = nil
 
-        applyPromotedProjection(snapshot)
+        applyPromotedProjection(snapshot, presentationValidity: presentationValidity)
         updateConnectionState(.connected)
         gate.resolve(token, verdict: .admit)
         sideDelivery?.promoteToPrimary()

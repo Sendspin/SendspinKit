@@ -110,16 +110,38 @@ struct PairingManagementConfiguration: Sendable, Equatable {
 /// Shared mutable pairing settings. The facade remains the policy owner.
 actor PairingConfigurationRuntime {
     private var configuration: PairingManagementConfiguration
+    private var outputRuntime: PairingWindowRuntime?
+    private let updates = AudioSubmissionGate()
+
+    private var outputAuthority: @Sendable () -> Bool = { true }
+
+    func attachOutputRuntime(
+        _ runtime: PairingWindowRuntime,
+        authority: @escaping @Sendable () -> Bool = { true }
+    ) async throws {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        guard authority() else { throw SendspinDeviceError.invalidLease }
+        try await runtime.setDynamicOffered(configuration.dynamicPairingCodeEnabled, authority: authority)
+        guard authority() else { throw SendspinDeviceError.invalidLease }
+        outputRuntime = runtime
+        outputAuthority = authority
+    }
 
     init(configuration: PairingManagementConfiguration) {
         self.configuration = configuration
     }
 
-    func snapshot() -> PairingManagementConfiguration {
-        configuration
+    func snapshot() async -> PairingManagementConfiguration {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        return configuration
     }
 
-    func update(_ configuration: PairingManagementConfiguration) {
+    func update(_ configuration: PairingManagementConfiguration) async throws {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        try await outputRuntime?.setDynamicOffered(configuration.dynamicPairingCodeEnabled, authority: outputAuthority)
         self.configuration = configuration
     }
 }

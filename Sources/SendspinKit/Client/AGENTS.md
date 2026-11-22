@@ -106,10 +106,14 @@ for SwiftUI.
   publish hold before window; session events never mutate window state. FIFO init commitment checks
   runtime authorization synchronously. Static fifth failure exhausts without closing; disconnect frees
   ownership without resetting counters; expiry preserves committed attempts; success closes its own window.
-- **Pairing implementation limits:** the internal engine/backend audio suppression operation waits for
-  callback submissions and native queue stop/reset; it is not yet wired to device holds. Host acknowledgement
-  cannot satisfy the remaining internal output barriers, so production dynamic init remains fail-closed. Dynamic failed-round counters are window-owned;
-  local window cancellation revokes delivery and aborts active attempts. See `docs/api-migration-pairing-windows.md`.
+- **Pairing output transactions:** opening with dynamic offering closes registered data/facade gates and
+  awaits engine/backend suppression, including native submission leases and queue stop/reset. Static-only
+  windows expose no output hold. Device attachment validates current lease/configuration identity across
+  suspension; configuration snapshots serialize with barrier updates. Failed updates throw and keep prior
+  usable configuration behind closed presentation gates. Production internal readiness stays false pending
+  the full authenticated all-channel matrix; host acknowledgement alone cannot enable dynamic init.
+  Dynamic failed-round counters remain window-owned; cancellation revokes delivery and active attempts.
+  See `docs/api-migration-pairing-windows.md`.
 - **Connection pairing state:** the connection owns attempt identity, timeout, activation counter and
   client-abort discard state, not window authorization. Attempt cancellation leaves the device window
   open. Re-handshake clears attempt state and resets the activation counter.
@@ -119,7 +123,9 @@ for SwiftUI.
 - **The `currentArtwork` MainActor observer honors session and presentation validity tokens.**
   `ConnectionDataDelivery` can retire a presentation generation independently of primary/parked mode;
   retained audio/artwork/visualizer values and queued artwork observers cannot survive that transition.
-  Device-runtime transitions do not yet invoke this component; dynamic pairing remains fail-closed.
+  Device-runtime transitions invoke these barriers. Control events carry enqueue-time presentation
+  receipts; setup and promotion snapshots revalidate presentation generation. Release restores current
+  protocol projection, not queued content. Dynamic pairing remains fail-closed pending full matrix proof.
 
 ## Invariants
 - The connection never references the facade or any `@MainActor` type (one-way dependency).

@@ -9,6 +9,17 @@ final class PairingPresentationGate: @unchecked Sendable {
         lock.withLock { hold != nil }
     }
 
+    func receipt() -> SessionValidityToken? {
+        lock.withLock { hold == nil ? validity : nil }
+    }
+
+    @MainActor
+    func project(_ receipt: SessionValidityToken?, _ operation: (Bool) -> Void) {
+        lock.withLock {
+            operation(hold == nil && receipt === validity)
+        }
+    }
+
     func transition(to hold: PairingOutputHoldID?) {
         lock.withLock {
             validity.invalidate()

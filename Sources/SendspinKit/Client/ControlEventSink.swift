@@ -1,25 +1,47 @@
 import Foundation
 
-/// Ordered, unbounded sink for `ConnectionEvent`s sent from the connection to the facade drain.
-/// The locking, depth-tracking, and watermark hysteresis live in ``WatermarkedSink``.
-typealias ControlEventSink = WatermarkedSink<ConnectionEvent>
+struct ControlEventReceipt: Sendable {
+    let event: ConnectionEvent
+    let presentationValidity: SessionValidityToken?
+}
 
-extension WatermarkedSink where Element == ConnectionEvent {
-    /// Control events are sparse (mostly clock-sync chatter and rare lifecycle
-    /// transitions): a backlog of even a few dozen means the facade drain has
-    /// stalled, so warn far earlier than the data plane's 512.
-    static var highWatermark: Int {
-        32
-    }
+final class ControlEventSink: Sendable {
+    static let highWatermark = 32
 
-    /// Initializes the sink with an optional warning hook (for testing).
-    /// - Parameter onWarning: Closure called when depth crosses the high watermark. Defaults to `Log.client.warning`.
-    convenience init(onWarning: (@Sendable (String) -> Void)? = nil) {
-        self.init(
+    let presentationGate: PairingPresentationGate
+    private let sink: WatermarkedSink<ControlEventReceipt>
+
+    init(presentationGate: PairingPresentationGate = PairingPresentationGate(), onWarning: (@Sendable (String) -> Void)? = nil) {
+        self.presentationGate = presentationGate
+        sink = WatermarkedSink(
             highWatermark: Self.highWatermark,
             onWarning: onWarning ?? { message in
                 Log.client.warning("ControlEventSink: \(message)")
             }
         )
+    }
+
+    var elements: AsyncMapSequence<AsyncStream<ControlEventReceipt>, ConnectionEvent> {
+        sink.elements.map(\.event)
+    }
+
+    var receipts: AsyncStream<ControlEventReceipt> {
+        sink.elements
+    }
+
+    var depth: Int {
+        sink.depth
+    }
+
+    func enqueue(_ event: ConnectionEvent) {
+        sink.enqueue(ControlEventReceipt(event: event, presentationValidity: presentationGate.receipt()))
+    }
+
+    func decrementDepth() {
+        sink.decrementDepth()
+    }
+
+    func finish() {
+        sink.finish()
     }
 }

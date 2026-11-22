@@ -5,6 +5,149 @@ import Testing
 @MainActor
 @Suite("Facade every-activation admission")
 struct FacadeAdmissionTests {
+    @Test func directDeviceGestureBeforeConnectionSurvivesSequentialOwner() async throws {
+        let device = SendspinDevice.ephemeral()
+        let first = try SendspinClient(
+            device: device, name: "First", roles: [.metadataV1], pairing: .display, access: .allowUnpaired
+        )
+        let window = try await device.openPairingWindow()
+        let hold = try #require(await device.pairingOutputHold)
+        await first.close()
+        let second = try SendspinClient(
+            device: device, name: "Second", roles: [.metadataV1], pairing: .display, access: .allowUnpaired
+        )
+        second.audioOutputFactory = { _, _ in NoOpAudioOutput() }
+        _ = try await connectClient(second, activeRoles: [.metadataV1], activities: [.playback])
+        let primary = try #require(second.connection)
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        async let accepted: Void = second.acceptConnection(transport)
+        try await server.establishSession(activities: [], activeRoles: [])
+        try await accepted
+        let side = try #require(second.pairingConnection)
+        #expect(await device.pairingWindow?.id == window)
+        #expect(await device.pairingOutputHold?.id == hold.id)
+        #expect(await primary.audioEngineForTesting.outputSuppressed)
+        #expect(await side.audioEngineForTesting.outputSuppressed)
+        #expect(second.pairingPresentationGate.isHeld)
+        #expect(second.currentMetadata == nil)
+        await second.close()
+    }
+
+    @Test func windowWithoutDynamicOfferingDoesNotSuppressOutput() async throws {
+        let client = try makeTestClient()
+        _ = try await connectClient(client)
+        let connection = try #require(client.connection)
+        _ = try await client.openPairingWindow()
+        #expect(await connection.audioEngineForTesting.outputSuppressed == false)
+        #expect(!client.pairingPresentationGate.isHeld)
+        await client.disconnect()
+    }
+
+    @Test func publicWindowSuppressesBothAdmittedEnginesBeforeReturning() async throws {
+        let pairingPsk = Psk.generate()
+        let client = try SendspinClient(
+            identity: .generate(), name: "Dynamic output hold", roles: [.playerV1, .controllerV1, .metadataV1],
+            playerConfig: PlayerConfiguration(bufferCapacity: 1_024, supportedFormats: [
+                AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+            ]),
+            pairing: PairingConfiguration(
+                pairingPsk: pairingPsk,
+                store: InMemoryPairingRecordStore(pairingPsk: pairingPsk),
+                enabled: false,
+                dynamicPairingCodeEnabled: true
+            ),
+            audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider(),
+            audioOutputFactory: { _, _ in NoOpAudioOutput() }
+        )
+        let primaryServer = try await connectClient(client, activities: [.playback])
+        let primary = try #require(client.connection)
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        async let accepted: Void = client.acceptConnection(transport)
+        try await server.establishSession(activities: [], activeRoles: [])
+        try await accepted
+        let side = try #require(client.pairingConnection)
+        _ = try await client.openPairingWindow()
+        #expect(await primary.audioEngineForTesting.outputSuppressed)
+        #expect(await side.audioEngineForTesting.outputSuppressed)
+        #expect(client.currentMetadata == nil)
+        #expect(client.currentArtwork == nil)
+        #expect(client.currentGroup == nil)
+        #expect(client.pairingPresentationGate.isHeld)
+        let title = "Held authenticated metadata"
+        let message = ServerStateMessage(payload: ServerStatePayload(
+            metadata: ServerMetadataState(title: .value(title))
+        ))
+        try await primaryServer.sendJSON(#require(String(data: JSONEncoder().encode(message), encoding: .utf8)))
+        try #require(await waitUntil {
+            await primary.projectionSnapshot().metadata?.title == title
+        })
+        #expect(client.currentMetadata == nil)
+        await client.disconnect()
+    }
+
+    @Test func heldPresentationRetainsControlLifecycle() throws {
+        let client = try makeTestClient()
+        client.pairingPresentationGate.transition(to: PairingOutputHoldID())
+        client.applyConnectionEvent(ControlEventReceipt(
+            event: .serverActivated(activities: [.playback], activeRoles: [.metadataV1]),
+            presentationValidity: nil
+        ))
+        client.applyConnectionEvent(ControlEventReceipt(event: .clockSyncEstablished, presentationValidity: nil))
+        #expect(client.currentActivities == [.playback])
+        #expect(client.isClockSynced)
+        #expect(client.currentMetadata == nil)
+    }
+
+    @Test func queuedEncryptedContentCannotCrossPresentationGeneration() async throws {
+        let client = try makeTestClient()
+        let server = try await connectClient(client)
+        let connection = try #require(client.connection)
+        try #require(await waitUntil { connection.controlSink.depth == 0 })
+        let events = client.events()
+        let observed = Task { @MainActor in
+            var titles: [String] = []
+            for await event in events {
+                if case let .metadataReceived(metadata) = event, let title = metadata.title {
+                    titles.append(title)
+                }
+                if case .disconnected = event {
+                    return titles
+                }
+            }
+            return titles
+        }
+        let gate = AdmissionSuspensionGate()
+        client.controlEventWillApply = { await gate.wait() }
+        func sendTitle(_ title: String) async throws {
+            let message = ServerStateMessage(payload: ServerStatePayload(
+                metadata: ServerMetadataState(title: .value(title))
+            ))
+            try await server.sendJSON(#require(String(data: JSONEncoder().encode(message), encoding: .utf8)))
+        }
+        try await sendTitle("Queued old content")
+        try #require(await waitUntil { await gate.entered })
+        client.pairingPresentationGate.transition(to: PairingOutputHoldID())
+        client.applyPairingPresentationHold()
+        try await sendTitle("Latest protocol content")
+        try #require(await waitUntil {
+            await connection.projectionSnapshot().metadata?.title == "Latest protocol content"
+        })
+        client.pairingPresentationGate.transition(to: nil)
+        await client.restorePairingPresentation()
+        #expect(client.currentMetadata?.title == "Latest protocol content")
+        client.controlEventWillApply = nil
+        await gate.release()
+        try #require(await waitUntil { connection.controlSink.depth == 0 })
+        #expect(client.currentMetadata?.title == "Latest protocol content")
+        try await sendTitle("Fresh content")
+        try #require(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Fresh content" } })
+        await client.disconnect()
+        #expect(client.connectionState == .disconnected)
+        #expect(await observed.value == ["Fresh content"])
+    }
+
     @Test("An initially empty side escalates, promotes and retains its gate for later declarations")
     func emptySideEscalatesAndDeescalates() async throws {
         let client = try makeTestClient()

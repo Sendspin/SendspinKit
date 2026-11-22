@@ -79,7 +79,12 @@ actor StubClock: ClockSyncProtocol {
 actor SpyAudioOutput: AudioOutput {
     private var outputSuppressed = false
 
-    func setOutputSuppressed(_ suppressed: Bool) {
+    nonisolated let outputSubmissionGate = AudioSubmissionGate()
+
+    func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) throws {
+        if !suppressed {
+            guard outputSubmissionGate.reopen(ifAuthorized: authority) else { throw CancellationError() }
+        }
         outputSuppressed = suppressed
     }
 

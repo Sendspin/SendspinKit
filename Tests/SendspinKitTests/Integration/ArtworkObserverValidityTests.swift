@@ -1,4 +1,5 @@
 import Foundation
+import os
 @testable import SendspinKit
 import Testing
 
@@ -31,6 +32,57 @@ struct ArtworkObserverValidityTests {
         var frame = Data([BinaryMessageType.artworkChannel0.rawValue + UInt8(channel)])
         frame.append(Data(repeating: 0xFF, count: 100))
         return frame
+    }
+
+    @Test
+    func artworkObserverAllowsVisualizerFinalOfferBeforeSessionLock() async throws {
+        let client = try SendspinClient(
+            identity: .generate(), name: "Lock order client", roles: [.artworkV1, .visualizerV1],
+            artworkConfig: ArtworkConfiguration(channels: [
+                ArtworkChannel(source: .album, format: .jpeg, width: 300, height: 300)
+            ]),
+            visualizerConfig: VisualizerConfiguration(types: [], rateMax: 1)
+        )
+        let observer = HeldArtworkObserver()
+        let offer = OSAllocatedUnfairLock<(@Sendable (ArtworkData) -> Void)?>(initialState: nil)
+        let offered = OSAllocatedUnfairLock(initialState: false)
+        client.artworkObserverWillApply = { await observer.hold() }
+        client.artworkObserverDidApply = { await observer.complete() }
+        client.artworkObserverWillLockSession = { artwork in
+            let action = offer.withLock { $0 }
+            action?(artwork)
+        }
+        _ = try await connectClient(client, activeRoles: [.artworkV1])
+        let connection = try #require(client.connection)
+        let delivery = try #require(await connection.dataDelivery)
+        let validity = try #require(client.sessionValidity)
+        let frame = VisualizerFrame(
+            type: .beat, data: Data([1]), presentationTime: .now.adding(.seconds(60)),
+            serverTimestamp: 1, configuration: VisualizerStreamConfiguration(types: [.beat], rateMax: 1)
+        )
+        offer.withLock { action in
+            action = { artwork in
+                let available = artwork.presentationValidity?.isAvailableForTesting() == true
+                #expect(available, "Presentation validity must remain unlocked before the observer acquires session validity")
+                guard available else { return }
+                delivery.offerVisualizerIfValid(frame, validity: validity)
+                offered.withLock { $0 = true }
+            }
+        }
+        let artwork = ArtworkData(channel: 0, data: Data([2]), localDisplayTime: nil)
+        delivery.yieldArtworkIfValid(artwork, validity: validity, deliveryValidity: SessionValidityToken())
+        try #require(await waitUntil { await observer.entered })
+        await observer.release()
+        try #require(await waitUntil { await observer.completed })
+        #expect(offered.withLock { $0 })
+        #expect(client.currentArtwork?.data == artwork.data)
+        if offered.withLock({ $0 }) {
+            let subscription = try client.acquireVisualizerFrames()
+            var iterator = subscription.makeAsyncIterator()
+            try #require(client.visualizerFrameMailbox.retainedByteCount > 0)
+            #expect(await iterator.next()?.matchesPayload(frame) == true)
+        }
+        await client.disconnect()
     }
 
     @Test

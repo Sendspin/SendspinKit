@@ -838,7 +838,7 @@ struct StaticPairingWindowTests {
 
         let runtime = try #require(await MainActor.run { session.client.pairingConfiguration?.runtime })
         let pairingPsk = await runtime.snapshot().pairingPsk
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: true,
@@ -857,7 +857,7 @@ struct StaticPairingWindowTests {
         }
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == 1)
 
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: true,

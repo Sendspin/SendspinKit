@@ -67,6 +67,137 @@ actor PairingWindowRuntime {
     private var emittingRounds: Set<Lease> = []
     private var committedEmittingRounds: Set<PairingInitAuthorization.Reservation> = []
     private var internalBarriersReady = false
+    private var outputParticipants: [UUID: PairingOutputParticipant] = [:]
+    private var outputGeneration: UInt64 = 0
+    private var dynamicOffered = false
+    private var retainedAttemptHold = false
+    private var outputFailure: (any Error)?
+    private var outputReleaseTask: Task<Void, Never>?
+    private let outputOperations = AudioSubmissionGate()
+
+    func awaitOutputTransition() async throws {
+        await outputReleaseTask?.value
+        if let outputFailure {
+            throw outputFailure
+        }
+    }
+
+    private var participantHold: PairingOutputHoldID? {
+        (dynamicOffered || retainedAttemptHold) ? hold?.id : nil
+    }
+
+    func setDynamicOffered(
+        _ offered: Bool,
+        authority: @escaping @Sendable () -> Bool = { true }
+    ) async throws {
+        guard authority() else { throw SendspinDeviceError.invalidLease }
+        guard dynamicOffered != offered else {
+            if let outputFailure {
+                throw outputFailure
+            }
+            return
+        }
+        let previousOffered = dynamicOffered
+        let previousRetained = retainedAttemptHold
+        if !offered, initAuthorization.hasCommittedAttempts {
+            retainedAttemptHold = true
+        }
+        dynamicOffered = offered
+        if offered, hold == nil, window != nil || initAuthorization.hasCommittedAttempts {
+            hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
+            eventSource.publish(.outputHoldChanged(hold))
+        }
+        outputGeneration &+= 1
+        if participantHold != nil {
+            for participant in outputParticipants.values {
+                participant.close(participantHold)
+            }
+        }
+        let transitionGeneration = outputGeneration
+        do {
+            try await synchronizeOutputParticipants()
+            guard authority(), outputGeneration == transitionGeneration else { throw SendspinDeviceError.invalidLease }
+            for participant in outputParticipants.values {
+                participant.close(participantHold)
+            }
+            if participantHold == nil, hold != nil {
+                hold = nil
+                eventSource.publish(.outputHoldChanged(nil))
+                for participant in outputParticipants.values {
+                    await participant.complete()
+                }
+            }
+        } catch {
+            guard authority(), outputGeneration == transitionGeneration else { throw error }
+            dynamicOffered = previousOffered
+            retainedAttemptHold = previousRetained
+            outputGeneration &+= 1
+            for participant in outputParticipants.values {
+                participant.close(hold?.id)
+            }
+            do {
+                try await synchronizeOutputParticipants()
+            } catch {
+                outputFailure = error
+                throw error
+            }
+            throw error
+        }
+    }
+
+    func registerOutputParticipant(_ id: UUID, participant: PairingOutputParticipant) async throws {
+        internalBarriersReady = false
+        participant.close(participantHold)
+        outputParticipants[id] = participant
+        outputGeneration &+= 1
+        if hold != nil {
+            try await synchronizeOutputParticipants()
+        }
+    }
+
+    func removeOutputParticipant(_ id: UUID) {
+        outputParticipants.removeValue(forKey: id)
+        outputGeneration &+= 1
+        internalBarriersReady = false
+    }
+
+    func openWithOutputBarriers() async throws -> PairingWindowID {
+        let id = open()
+        if participantHold != nil {
+            try await synchronizeOutputParticipants()
+        }
+        guard window?.id == id else { throw SendspinDeviceError.stalePairingWindow(id) }
+        return id
+    }
+
+    private func synchronizeOutputParticipants() async throws {
+        await outputOperations.acquireOperation()
+        defer { outputOperations.releaseOperation() }
+        try await applyCurrentOutputParticipants()
+    }
+
+    private func applyCurrentOutputParticipants() async throws {
+        while true {
+            let generation = outputGeneration
+            let currentHold = participantHold
+            let participants = Array(outputParticipants.values)
+            do {
+                for participant in participants {
+                    try await participant.apply(currentHold)
+                }
+            } catch {
+                if error is CancellationError, outputGeneration != generation {
+                    continue
+                }
+                outputFailure = error
+                internalBarriersReady = false
+                throw error
+            }
+            guard outputGeneration == generation, participantHold == currentHold else { continue }
+            outputFailure = nil
+            return
+        }
+    }
 
     init(time: PairingWindowTime = PairingWindowTime(), lifetime: Duration = .seconds(300)) {
         self.time = time
@@ -87,8 +218,16 @@ actor PairingWindowRuntime {
         let expiresAt = time.now().adding(lifetime)
         owner = nil
         internalBarriersReady = false
-        hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
-        eventSource.publish(.outputHoldChanged(hold))
+        let previousHold = hold
+        retainedAttemptHold = false
+        hold = dynamicOffered ? PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false) : nil
+        outputGeneration &+= 1
+        for participant in outputParticipants.values {
+            participant.close(participantHold)
+        }
+        if previousHold != hold {
+            eventSource.publish(.outputHoldChanged(hold))
+        }
         window = PairingWindowSnapshot(id: id, expiresAt: expiresAt, state: .open, failedStaticAttempts: 0, failedDynamicRounds: 0)
         initAuthorization.update(window)
         eventSource.publish(.windowChanged(window))
@@ -114,6 +253,9 @@ actor PairingWindowRuntime {
     }
 
     func acknowledge(_ id: PairingOutputHoldID) throws {
+        if let outputFailure {
+            throw outputFailure
+        }
         guard let hold, hold.id == id else { throw SendspinDeviceError.stalePairingOutputHold(id) }
         guard !hold.acknowledged else { return }
         self.hold = PairingOutputHoldSnapshot(id: id, acknowledged: true)
@@ -235,6 +377,7 @@ actor PairingWindowRuntime {
     }
 
     func disconnect(_ connection: UUID) {
+        removeOutputParticipant(connection)
         initAuthorization.disconnect(connection)
         for reservation in committedEmittingRounds where reservation.connection == connection {
             _ = failDynamicRound(reservation)
@@ -284,9 +427,52 @@ actor PairingWindowRuntime {
     }
 
     private func releaseHoldIfUnused() {
-        guard window == nil, attempts.isEmpty, !initAuthorization.hasCommittedAttempts, hold != nil else { return }
+        if !initAuthorization.hasCommittedAttempts {
+            retainedAttemptHold = false
+        }
+        guard !dynamicOffered || window == nil, attempts.isEmpty,
+              !initAuthorization.hasCommittedAttempts, hold != nil else { return }
         internalBarriersReady = false
-        hold = nil
-        eventSource.publish(.outputHoldChanged(nil))
+        outputGeneration &+= 1
+        guard !outputParticipants.isEmpty else {
+            hold = nil
+            eventSource.publish(.outputHoldChanged(nil))
+            return
+        }
+        let generation = outputGeneration
+        let participants = Array(outputParticipants.values)
+        outputReleaseTask = Task {
+            await outputOperations.acquireOperation()
+            defer { outputOperations.releaseOperation() }
+            guard outputGeneration == generation, !dynamicOffered || window == nil,
+                  attempts.isEmpty, !initAuthorization.hasCommittedAttempts else { return }
+            do {
+                for participant in participants {
+                    try await participant.apply(nil)
+                    guard outputGeneration == generation else {
+                        try await applyCurrentOutputParticipants()
+                        return
+                    }
+                }
+                hold = nil
+                for participant in outputParticipants.values {
+                    participant.close(nil)
+                }
+                for participant in participants {
+                    await participant.complete()
+                }
+                guard outputGeneration == generation, hold == nil else { return }
+                eventSource.publish(.outputHoldChanged(nil))
+            } catch {
+                if error is CancellationError, outputGeneration != generation {
+                    return
+                }
+                outputFailure = error
+                internalBarriersReady = false
+                for participant in outputParticipants.values {
+                    participant.close(participantHold)
+                }
+            }
+        }
     }
 }

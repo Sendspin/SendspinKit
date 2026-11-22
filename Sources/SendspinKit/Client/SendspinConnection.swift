@@ -52,7 +52,7 @@ actor SendspinConnection {
 
     /// Outbound control-plane sink. Depth-tracked: the facade drain calls
     /// `decrementDepth()` per consumed event (immutable Sendable, cross-actor safe).
-    nonisolated let controlSink = ControlEventSink()
+    nonisolated let controlSink: ControlEventSink
 
     // Lifecycle state
     var lifecycle: ConnectionLifecycle = .idle
@@ -305,6 +305,7 @@ actor SendspinConnection {
     ///   - engine: Audio engine (injected for testing; default creates a production engine)
     init(
         transport: any SendspinTransport,
+        presentationGate: PairingPresentationGate = PairingPresentationGate(),
         channel: consuming NoiseChannel,
         serverId: String,
         serverName: String,
@@ -366,6 +367,7 @@ actor SendspinConnection {
         clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
         engine: AudioEngine
     ) {
+        controlSink = ControlEventSink(presentationGate: presentationGate)
         self.transport = transport
         self.channel = channel
         currentServerId = serverId
@@ -450,7 +452,7 @@ actor SendspinConnection {
     // MARK: - Public interface
 
     /// Control-plane event stream (terminates with `.disconnected`).
-    nonisolated var events: AsyncStream<ConnectionEvent> {
+    nonisolated var events: AsyncMapSequence<AsyncStream<ControlEventReceipt>, ConnectionEvent> {
         controlSink.elements
     }
 

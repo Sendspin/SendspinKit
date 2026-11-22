@@ -35,7 +35,7 @@ struct PublicSurfaceTests {
             unpairedAccessEnabled: true
         )
         let runtime = PairingConfigurationRuntime(configuration: configuration)
-        await runtime.update(configuration)
+        try await runtime.update(configuration)
         #expect(await runtime.snapshot() == configuration)
 
         let client = try SendspinClient(

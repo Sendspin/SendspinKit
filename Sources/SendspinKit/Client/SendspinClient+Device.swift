@@ -14,7 +14,7 @@ extension SendspinClient {
             sessionEpoch += 1
             if let runtime = pairingConfiguration?.runtime {
                 let configuration = await runtime.snapshot()
-                await runtime.update(PairingManagementConfiguration(
+                try await runtime.update(PairingManagementConfiguration(
                     pairingPsk: configuration.pairingPsk,
                     pairingPskEnabled: configuration.pairingPskEnabled,
                     unpairedAccessEnabled: policy == .allowUnpaired,
@@ -80,6 +80,7 @@ extension SendspinClient {
             ownedDevice = device
             pairingWindowRuntime = device.pairingWindowRuntime
             deviceLease = lease
+            try device.configureOwner(lease, pairing: pairingConfiguration?.runtime)
         } catch {
             try? device.release(lease)
             throw error

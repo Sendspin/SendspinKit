@@ -84,16 +84,40 @@ public final class SendspinDevice: @unchecked Sendable {
     public func openPairingWindow() async throws -> PairingWindowID {
         try await transactionMutex.withLock {
             guard !stateLock.withLock({ invalidated || resetting }) else { throw SendspinDeviceError.deviceReset }
-            return await pairingWindowRuntime.open()
+            while true {
+                let snapshot = stateLock.withLock { (ownerLease, ownerPairingConfiguration) }
+                let authority: @Sendable () -> Bool = { [self] in
+                    stateLock.withLock {
+                        ownerLease == snapshot.0 && ownerPairingConfiguration === snapshot.1
+                    }
+                }
+                do {
+                    try await snapshot.1?.attachOutputRuntime(pairingWindowRuntime, authority: authority)
+                } catch {
+                    if !authority() {
+                        continue
+                    }
+                    throw error
+                }
+                guard authority() else { continue }
+                return try await pairingWindowRuntime.openWithOutputBarriers()
+            }
         }
     }
 
     public func cancelPairingWindow(_ id: PairingWindowID) async throws {
         try await pairingWindowRuntime.cancel(id)
+        try await pairingWindowRuntime.awaitOutputTransition()
     }
 
     public func acknowledgePairingOutputSuppressed(_ id: PairingOutputHoldID) async throws {
         try await pairingWindowRuntime.acknowledge(id)
+    }
+
+    func attachPairingConfiguration(_ configuration: PairingConfigurationRuntime, lease: UUID) async throws {
+        try await configuration.attachOutputRuntime(pairingWindowRuntime, authority: { [self] in
+            stateLock.withLock { ownerLease == lease && ownerPairingConfiguration === configuration }
+        })
     }
 
     private static let snapshotVersion = 1
@@ -111,6 +135,15 @@ public final class SendspinDevice: @unchecked Sendable {
     private let stateLock = NSLock()
     private var state: DeviceState
     private var ownerLease: UUID?
+    private var ownerPairingConfiguration: PairingConfigurationRuntime?
+
+    func configureOwner(_ lease: UUID, pairing: PairingConfigurationRuntime?) throws {
+        try stateLock.withLock {
+            guard ownerLease == lease else { throw SendspinDeviceError.invalidLease }
+            ownerPairingConfiguration = pairing
+        }
+    }
+
     private var protectionLeases: [UUID: Set<String>] = [:]
     private var resetting = false
     private var invalidated = false
@@ -299,6 +332,7 @@ public final class SendspinDevice: @unchecked Sendable {
         defer { stateLock.unlock() }
         guard ownerLease == lease else { throw SendspinDeviceError.invalidLease }
         ownerLease = nil
+        ownerPairingConfiguration = nil
     }
 
     public func reset() async throws {

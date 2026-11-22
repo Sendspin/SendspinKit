@@ -85,7 +85,11 @@ actor AudioPlayer {
     private var allocatedBuffers: [AudioQueueBufferRef] = []
     private var outputSuppressed = false
     private var suppressionGeneration: UInt64 = 0
-    private nonisolated let submissionGate = AudioSubmissionGate()
+    nonisolated let outputSubmissionGate = AudioSubmissionGate()
+    private nonisolated var submissionGate: AudioSubmissionGate {
+        outputSubmissionGate
+    }
+
     private var outputDeviceLiveWaiter: OutputDeviceLiveWaiter?
 
     private var _isPlaying: Bool = false
@@ -899,7 +903,7 @@ actor AudioPlayer {
         }
     }
 
-    func setOutputSuppressed(_ suppressed: Bool) async throws {
+    func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) async throws {
         await submissionGate.acquireOperation()
         defer { submissionGate.releaseOperation() }
         guard suppressed || outputSuppressed else { return }
@@ -928,7 +932,7 @@ actor AudioPlayer {
             }
         } else {
             await submissionGate.waitUntilIdle()
-            guard suppressionGeneration == generation else { return }
+            guard submissionGate.hasAuthority(authority) else { throw CancellationError() }
             lockedState.withLock { state in
                 state.clearPCM()
                 state.draining = false
@@ -936,13 +940,19 @@ actor AudioPlayer {
                 state.drainTailBuffer = nil
                 state.prewarming = true
             }
-            submissionGate.reopen()
+            guard submissionGate.reopen(ifAuthorized: authority),
+                  let releaseTicket = submissionGate.begin()
+            else { throw CancellationError() }
+            // A hold must drain native restart work before stopping and resetting the queue.
+            defer { submissionGate.end() }
+            guard submissionGate.isCurrent(releaseTicket) else { throw CancellationError() }
             outputSuppressed = false
             guard let queue = audioQueue else { return }
             for buffer in allocatedBuffers {
                 fillBuffer(queue: queue, buffer: buffer)
             }
             pendingStartBuffers.removeAll(keepingCapacity: true)
+            guard submissionGate.isCurrent(releaseTicket) else { throw CancellationError() }
             let status = AudioQueueStart(queue, nil)
             guard status == noErr else {
                 submissionGate.close()

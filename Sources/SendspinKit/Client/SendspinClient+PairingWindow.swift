@@ -1,6 +1,15 @@
 import Foundation
 
 extension SendspinClient {
+    func attachPairingOutputRuntime() async throws {
+        guard let configuration = pairingConfiguration?.runtime else { return }
+        if let ownedDevice, let deviceLease {
+            try await ownedDevice.attachPairingConfiguration(configuration, lease: deviceLease)
+        } else {
+            try await configuration.attachOutputRuntime(pairingWindowRuntime)
+        }
+    }
+
     public var pairingEvents: AsyncStream<PairingDeviceEvent> {
         pairingWindowRuntime.events
     }
@@ -15,15 +24,17 @@ extension SendspinClient {
 
     public func openPairingWindow() async throws -> PairingWindowID {
         try requireOpen()
+        try await attachPairingOutputRuntime()
         if let ownedDevice {
             return try await ownedDevice.openPairingWindow()
         }
-        return await pairingWindowRuntime.open()
+        return try await pairingWindowRuntime.openWithOutputBarriers()
     }
 
     public func cancelPairingWindow(_ id: PairingWindowID) async throws {
         try requireOpen()
         try await pairingWindowRuntime.cancel(id)
+        try await pairingWindowRuntime.awaitOutputTransition()
     }
 
     public func acknowledgePairingOutputSuppressed(_ id: PairingOutputHoldID) async throws {
