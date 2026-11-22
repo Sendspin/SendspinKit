@@ -207,17 +207,20 @@ struct ConcurrentPairingTests {
         await session.client.disconnect()
     }
 
-    @Test("disconnecting the primary closes both the primary and parked pairing side")
-    func primaryDisconnectClosesBoth() async throws {
+    @Test("primary peer loss preserves its independently admitted pairing side")
+    func primaryPeerLossPromotesSide() async throws {
         let session = try await makeSession()
         let side = try await admitPairingSide(to: session.client)
+        let survivor = try #require(session.client.pairingConnection)
 
         await session.primary.simulateClose(.peerClosed(code: nil))
 
         #expect(await waitUntil { await MainActor.run {
-            session.client.connection == nil && session.client.pairingConnection == nil
+            session.client.connection === survivor && session.client.pairingConnection == nil
         } })
-        #expect(session.client.connectionState == .disconnected)
+        #expect(session.client.connectionState == .connected)
+        #expect(await side.disconnectCalled == false)
+        await session.client.disconnect()
         #expect(await side.disconnectCalled)
     }
 

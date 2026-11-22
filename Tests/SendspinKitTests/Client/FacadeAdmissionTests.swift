@@ -79,6 +79,143 @@ struct FacadeAdmissionTests {
         await client.disconnect()
     }
 
+    @Test(
+        "An admitted pairing side survives primary loss or rejection and retains its activation gate",
+        arguments: [(false, false), (true, false), (true, true)]
+    )
+    func pairingSideSurvivesPrimaryTermination(_ scenario: (Bool, Bool)) async throws {
+        let (protect, rejectPrimary) = scenario
+        let client = try SendspinClient(
+            identity: .generate(), name: "Survivor", roles: [], unpairedAccessEnabled: true,
+            pairing: PairingConfiguration(
+                pairingPsk: .generate(),
+                enabled: false,
+                staticPairingCode: "12345678",
+                staticPairingCodeEnabled: true
+            ),
+            audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider(),
+            handshakeTimeout: .seconds(3), audioOutputFactory: { _, _ in NoOpAudioOutput() }
+        )
+        let primaryTransport = MockTransport()
+        let primaryServer = MockNoiseServer(transport: primaryTransport, psk: .sentinel)
+        async let primaryAccepted: Void = client.acceptConnection(primaryTransport)
+        try await primaryServer.establishSession(activities: [.playback], activeRoles: [])
+        try await primaryAccepted
+        try await waitForState(client, expected: .connected, timeout: .seconds(3))
+        let sideTransport = MockTransport()
+        let sideServer = MockNoiseServer(transport: sideTransport, psk: .sentinel)
+        async let sideAccepted: Void = client.acceptConnection(sideTransport)
+        try await sideServer.beginAdmission()
+        try await sendPairingActivation(sideServer, activities: [.pairing])
+        try await sideAccepted
+        let side = try #require(client.pairingConnection)
+        let validity = try #require(client.pairingSessionValidity)
+        let gate = try #require(client.pairingActivationGate)
+        try #require(await waitUntil { await sideServer.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count == 1 })
+        let attempt = try #require(await side.pairingAttemptSnapshot()?.id)
+        if protect {
+            try await side.openPairingWindow(attemptID: attempt)
+            try #require(await waitUntil { await sideServer.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1 })
+        }
+        if rejectPrimary {
+            try await sendPairingActivation(primaryServer, activities: [.playback, .pairing])
+        } else {
+            await primaryTransport.disconnect()
+        }
+        try #require(await waitUntil { await MainActor.run { client.connection === side } })
+        #expect(client.sessionValidity === validity)
+        #expect(client.primaryActivationGate === gate)
+        #expect(await sideTransport.disconnectCalled == false)
+        #expect(await side.pairingAttemptSnapshot()?.id == attempt)
+        try await sideServer.sendActivation(activities: [.playback], activeRoles: [])
+        try #require(await waitUntil { await side.activities == [.playback] })
+        #expect(client.connection === side)
+        #expect(client.currentActivities == [.playback])
+        await client.disconnect()
+        #expect(await sideTransport.disconnectCalled)
+    }
+
+    @Test("Suspended initial publication cannot overwrite close or replacement ownership", arguments: [false, true])
+    func suspendedInitialPublication(_ replace: Bool) async throws {
+        let client = try makeTestClient()
+        let gate = AdmissionSuspensionGate()
+        client.initialStateWillPublish = { await gate.wait() }
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let accepting = Task { try await client.acceptConnection(transport) }
+        try await server.establishSession(activities: [.playback], activeRoles: [.metadataV1])
+        try #require(await waitUntil { await gate.entered })
+        let old = try #require(client.connection)
+        let oldValidity = try #require(client.sessionValidity)
+        client.initialStateWillPublish = nil
+        if replace {
+            let replacementTransport = MockTransport()
+            let replacementServer = MockNoiseServer(transport: replacementTransport, psk: .sentinel)
+            async let replacementAccepted: Void = client.acceptConnection(replacementTransport)
+            try await replacementServer.establishSession(activities: [.playback], activeRoles: [.metadataV1])
+            try await replacementAccepted
+            let replacement = try #require(client.connection)
+            #expect(replacement !== old)
+            let drain = try #require(client.drainConnectionEventsTask)
+            let validity = client.sessionValidity
+            await gate.release()
+            try await accepting.value
+            #expect(client.connection === replacement)
+            #expect(client.sessionValidity === validity)
+            #expect(client.drainConnectionEventsTask == drain)
+            #expect(client.connectionState == .connected)
+            #expect(await replacementTransport.disconnectCalled == false)
+            await client.disconnect()
+        } else {
+            await client.close()
+            await gate.release()
+            do {
+                try await accepting.value
+                Issue.record("Closed admission must report termination")
+            } catch is TerminatedError {}
+            #expect(client.connection == nil)
+            #expect(client.drainConnectionEventsTask == nil)
+            #expect(client.connectionState == .disconnected)
+        }
+        #expect(!oldValidity.isValid)
+        #expect(await transport.disconnectCallCount == 1)
+        #expect(await old.lifecycle == .stopped)
+    }
+
+    @Test("First activation is bounded at thirty seconds and expiry releases the provisional slot")
+    func firstActivationDeadlineReleasesCandidate() async throws {
+        let client = try makeTestClient(handshakeTimeout: HandshakeDriver.firstActivationTimeout * 2)
+        _ = try await connectClient(client, activities: [.playback])
+        let incumbent = client.connection
+        let gate = AdmissionSuspensionGate()
+        client.activationSleep = { try await gate.sleep($0) }
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let accepting = Task { try await client.acceptConnection(transport) }
+        try await server.beginAdmission()
+        try #require(await waitUntil { await gate.entered })
+        let requested = try #require(await gate.requestedDuration)
+        #expect(requested <= HandshakeDriver.firstActivationTimeout)
+        #expect(requested > HandshakeDriver.firstActivationTimeout / 2)
+        #expect(client.arbitrationInProgress)
+        await gate.release()
+        do { try await accepting.value } catch {
+            #expect(error as? HandshakeError == .timeout || error as? HandshakeError == .transportClosed)
+        }
+        #expect(!client.arbitrationInProgress)
+        #expect(await transport.disconnectCalled)
+        #expect(client.connection === incumbent)
+        client.activationSleep = { try await Task.sleep(for: $0) }
+        let nextTransport = MockTransport()
+        let next = MockNoiseServer(transport: nextTransport, psk: .sentinel)
+        async let nextAccepted: Void = client.acceptConnection(nextTransport)
+        try await next.establishSession(activities: [], activeRoles: [])
+        try await nextAccepted
+        #expect(client.pairingConnection != nil)
+        #expect(await nextTransport.disconnectCalled == false)
+        await client.disconnect()
+    }
+
     private nonisolated func sendPairingActivation(_ server: MockNoiseServer, activities: Set<Activity>) async throws {
         let message = ServerActivateMessage(payload: ServerActivatePayload(
             activities: Array(activities), activeRoles: [],

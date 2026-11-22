@@ -141,8 +141,10 @@ struct SessionAdmissionIntegrationTests {
         }
     }
 
-    @Test("Clearing an attempt retains in-flight init protection until its stale completion resolves")
-    func clearedInFlightInitRetainsReservation() async throws {
+    enum InitCompletion: CaseIterable { case cleared, failed, superseded }
+
+    @Test("Clearing an attempt retains in-flight init protection until its stale completion resolves", arguments: InitCompletion.allCases)
+    func clearedInFlightInitRetainsReservation(_ completion: InitCompletion) async throws {
         let coordinator = SessionAdmissionCoordinator()
         let holder = try await makeEstablishedConnection(
             admissionCoordinator: coordinator, activities: [], activeRoles: [],
@@ -157,18 +159,45 @@ struct SessionAdmissionIntegrationTests {
         await holder.connection.clockSyncTask?.cancel()
         await holder.connection.clockSyncTask?.value
         try #require(await waitUntil { await !holder.connection.outboundInFlight })
-        await holder.transport.parkNextOutboundFrame()
+        if completion == .failed {
+            await holder.transport.holdNextOutboundCompletion()
+        } else {
+            await holder.transport.parkNextOutboundFrame()
+        }
         let sending = Task { try await holder.connection.openPairingWindow(attemptID: attempt) }
-        try #require(await waitUntil { await holder.transport.isOutboundFrameParked })
+        try #require(await waitUntil {
+            if completion == .failed {
+                return await holder.transport.isOutboundCompletionHeld
+            }
+            return await holder.transport.isOutboundFrameParked
+        })
         await holder.connection.clearPairingAttempt()
+        if completion == .superseded {
+            await holder.connection.admitPairingAttempt()
+        }
+        let newerAttempt = await holder.connection.pairingAttemptSnapshot()?.id
         let rival = UUID()
         #expect(coordinator.admit(id: rival, serverId: "rival", activities: [.playback, .pairing]) == .reject)
-        await holder.transport.releaseOutboundFrame()
-        try await sending.value
+        if completion == .failed {
+            sending.cancel()
+            try await sending.value
+            #expect(await waitUntil { await holder.connection.lifecycle == .stopped })
+        } else {
+            await holder.transport.releaseOutboundFrame()
+            try await sending.value
+        }
         #expect(await holder.connection.pairingInitSent == false)
-        #expect(await holder.connection.pairingAttemptSnapshot() == nil)
-        #expect(coordinator
-            .admit(id: rival, serverId: "rival", activities: [.playback, .pairing]) == .admit(displacing: [holder.connection.admissionID]))
+        #expect(await holder.connection.pairingAttemptSnapshot()?.id == newerAttempt)
+        if completion == .superseded {
+            #expect(newerAttempt != nil)
+            #expect(newerAttempt != attempt)
+        }
+        let decision = coordinator.admit(id: rival, serverId: "rival", activities: [.playback, .pairing])
+        if completion == .failed {
+            #expect(decision != .reject)
+        } else {
+            #expect(decision == .admit(displacing: [holder.connection.admissionID]))
+        }
         await holder.connection.shutdown()
     }
 

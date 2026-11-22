@@ -50,7 +50,14 @@ for SwiftUI.
   cannot resume activation effects or nonterminal FIFO sends; teardown and transport close are run-once.
   Last-playback persistence is ordered by accepted coordinator decisions. Pairing protection starts at
   actual init-send reservation, survives an in-flight clear, and reconciles completion by attempt identity.
-  The future device-wide pairing window is separate from this client-owned admission lifetime.
+  A terminal primary retires only itself: an admitted side retains its transport, attempt, gate,
+  delivery token and drain when promoted. Explicit client disconnect/close still retires both.
+  Every post-install setup suspension revalidates epoch, identity and admitted membership before
+  facade publication or drain assignment; abandoned setup invalidates and shuts down only its owner.
+  Competing handshakes use one provisional slot; the first activation has an absolute deadline of
+  the smaller of the configured timeout and thirty seconds. Unsupported-method retries after the
+  first activation use the ordinary phase timeout. The future device-wide pairing window is separate
+  from this client-owned admission lifetime.
 - **Activation admission:** long-term PSKs admit empty or playback activities; pairing PSKs and
   Sentinel also admit pairing and combined playback/pairing, with playback requiring unpaired access.
   Adding pairing does not quiesce playback; omitted roles persist subject to the session's rules.

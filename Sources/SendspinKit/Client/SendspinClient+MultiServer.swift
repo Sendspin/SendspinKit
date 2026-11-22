@@ -23,6 +23,8 @@ extension SendspinClient {
         ownership: AdvertisingTransportOwnership? = nil,
         afterAcceptance: (@Sendable () async -> Void)? = nil
     ) async throws {
+        // One provisional competing handshake is permitted at a time. Its bounded
+        // activation wait releases this slot; admitted sessions remain independent.
         guard !arbitrationInProgress else {
             await transport.disconnect()
             return
@@ -51,7 +53,7 @@ extension SendspinClient {
                     unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
                     pairingStore: pairingConfiguration?.store
                 ),
-                phaseTimeout: handshakeTimeout
+                phaseTimeout: handshakeTimeout, activationSleep: activationSleep
             )
             await setupConnection(
                 with: transport, outcome: outcome, negotiation: negotiation,

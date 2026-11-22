@@ -70,10 +70,13 @@ enum HandshakeDriver {
         )
     }
 
+    static let firstActivationTimeout: Duration = .seconds(30)
+
     static func establish(
         on transport: any SendspinTransport,
         configuration: Configuration,
-        phaseTimeout: Duration = NoiseSessionEstablisher.defaultPhaseTimeout
+        phaseTimeout: Duration = NoiseSessionEstablisher.defaultPhaseTimeout,
+        activationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> Result {
         var protectionLease: PairingRecordProtectionLease?
         do {
@@ -108,13 +111,18 @@ enum HandshakeDriver {
                 offeredDynamicFormats: Set(clientHello.supportedPairMethods[PairMethod.dynamicPairingCode]?.formats ?? [])
             )
 
+            var firstActivation = true
+            let firstDeadline = ContinuousClock.now.advanced(by: min(phaseTimeout, firstActivationTimeout))
             while true {
                 let activateData = try await nextJSON(
                     from: transport,
                     channel: &outcome.channel,
                     expected: ServerActivateMessage.typeString,
-                    timeout: phaseTimeout
+                    timeout: phaseTimeout,
+                    deadline: firstActivation ? firstDeadline : nil,
+                    sleep: activationSleep
                 )
+                firstActivation = false
                 let activate = try JSONDecoder().decode(ServerActivateMessage.self, from: activateData)
                 let activities = Set(activate.payload.activities)
                 let resolvedRoles = Set(activate.payload.activeRoles ?? []).intersection(configuration.supportedRoles)
@@ -217,10 +225,13 @@ enum HandshakeDriver {
         from transport: any SendspinTransport,
         channel: inout NoiseChannel,
         expected: String,
-        timeout: Duration
+        timeout: Duration,
+        deadline: ContinuousClock.Instant? = nil,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> Data {
         while true {
-            let frame = try await nextFrame(from: transport, timeout: timeout)
+            let remaining = deadline.map { ContinuousClock.now.duration(to: $0) } ?? timeout
+            let frame = try await nextFrame(from: transport, timeout: max(.zero, remaining), sleep: sleep)
             guard case let .binary(ciphertext, receivedAt) = frame else {
                 throw HandshakeDriverError.protocolError
             }
@@ -240,7 +251,8 @@ enum HandshakeDriver {
 
     private static func nextFrame(
         from transport: any SendspinTransport,
-        timeout: Duration
+        timeout: Duration,
+        sleep: @escaping @Sendable (Duration) async throws -> Void
     ) async throws -> TransportFrame {
         try await withTaskCancellationHandler(operation: {
             try await withThrowingTaskGroup(of: TransportFrame?.self) { group in
@@ -248,7 +260,7 @@ enum HandshakeDriver {
                     await transport.nextFrame()
                 }
                 group.addTask {
-                    try await Task.sleep(for: timeout)
+                    try await sleep(timeout)
                     await transport.disconnect()
                     throw HandshakeError.timeout
                 }
