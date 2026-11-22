@@ -37,6 +37,20 @@ struct AudioRenderState: @unchecked Sendable {
         resetCorrection()
     }
 
+    mutating func clearPCM(fromTimestamp timestamp: Int64) {
+        guard frameSize > 0, sampleRate > 0 else { return }
+        let discarded = timestampSpans.discardChunks(from: timestamp, frameSize: frameSize, ring: &pcmRingBuffer)
+        flowDiagnostics.clearedFrames += Int64(discarded)
+        acceptedEnd = timestampSpans.end
+        if let end = acceptedEnd {
+            acceptedEnd?.advance(end.frames, sampleRate: sampleRate)
+        }
+        if let first = timestampSpans.first {
+            cursorMicroseconds = first.serverTime
+            cursorRemainder = first.remainder
+        }
+    }
+
     private mutating func resetCorrection() {
         correctionSchedule = CorrectionSchedule()
         dropCounter = 0
@@ -54,7 +68,7 @@ struct AudioRenderState: @unchecked Sendable {
         let endpoint = serverTimestamp.addingReportingOverflow((duration + Int64(sampleRate) - 1) / Int64(sampleRate))
         guard !endpoint.overflow else { return 0 }
         var span = PCMTimestampSpan(
-            frames: frames, serverTime: serverTimestamp, timelineAdjustmentUs: timelineAdjustmentUs,
+            frames: frames, serverTime: serverTimestamp, originalTimestamp: serverTimestamp, timelineAdjustmentUs: timelineAdjustmentUs,
             generation: mappingGeneration
         )
         let continuous = acceptedEnd.map { PCMTimestampSpans.isContinuous(span, after: $0, sampleRate: sampleRate) } ?? false
@@ -319,9 +333,8 @@ struct AudioRenderState: @unchecked Sendable {
                     if pcmRingBuffer.availableToRead >= fs {
                         pcmRingBuffer.skip(fs)
                         flowDiagnostics.correctionDrops += 1
-                        let boundary = timestampSpans.first?.frames == 1
                         consumeTimestamp(1)
-                        if boundary {
+                        if needsPlacement {
                             checkEligibility = true
                             continue
                         }
@@ -348,8 +361,8 @@ struct AudioRenderState: @unchecked Sendable {
                 pcmRingBuffer.read(into: dest + outOffset, count: fs)
                 memcpy(lastFrameStorage.baseAddress!, dest + outOffset, fs)
                 lastFrameValid = true
-                checkEligibility = timestampSpans.first?.frames == 1
                 consumeTimestamp(1)
+                checkEligibility = needsPlacement
                 advanceRenderTime(1)
                 outOffset += fs
             } else {

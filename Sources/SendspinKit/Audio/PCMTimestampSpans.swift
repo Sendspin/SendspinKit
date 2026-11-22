@@ -3,6 +3,7 @@ import Foundation
 struct PCMTimestampSpan {
     var frames: Int = 0
     var serverTime: Int64 = 0
+    var originalTimestamp: Int64?
     var remainder: Int64 = 0
     var timelineAdjustmentUs: Int64?
     var generation: UInt64 = 0
@@ -56,6 +57,7 @@ struct PCMTimestampSpans: @unchecked Sendable {
     private func canMerge(_ span: PCMTimestampSpan, sampleRate: Int) -> Bool {
         guard count > 0 else { return false }
         var end = storage[(head + count - 1) % capacity]
+        guard end.originalTimestamp == span.originalTimestamp else { return false }
         end.advance(end.frames, sampleRate: sampleRate)
         return Self.isContinuous(span, after: end, sampleRate: sampleRate)
     }
@@ -80,6 +82,26 @@ struct PCMTimestampSpans: @unchecked Sendable {
             count -= 1
         }
         return end
+    }
+
+    mutating func discardChunks(from timestamp: Int64, frameSize: Int, ring: inout PCMRingBuffer) -> Int {
+        var sourceBytes = 0
+        var retainedBytes = 0
+        var retainedSpans = 0
+        for index in 0 ..< count {
+            let span = storage[(head + index) % capacity]
+            let bytes = span.frames * frameSize
+            if (span.originalTimestamp ?? span.serverTime) < timestamp {
+                ring.compactBytes(from: sourceBytes, count: bytes, to: retainedBytes)
+                storage[(head + retainedSpans) % capacity] = span
+                retainedSpans += 1
+                retainedBytes += bytes
+            }
+            sourceBytes += bytes
+        }
+        count = retainedSpans
+        ring.truncate(toByteCount: retainedBytes)
+        return (sourceBytes - retainedBytes) / frameSize
     }
 
     mutating func reset() {
