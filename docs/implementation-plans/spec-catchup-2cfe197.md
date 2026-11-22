@@ -410,6 +410,14 @@ Restored behavioral mutations fail after successful compilation: restoring the s
 
 Only these two review findings are addressed; AC-06 remains pending independent review, not declared complete. No broad suspension cross-product, public API or chunk 7 change is included. Examples, hardware audio and external conformance are not run. The five unrelated helpers remain untouched; no remote or sibling writes occur.
 
+### Chunk 6 projection replay correction — independent review pending
+
+`completeConnectionSetup` seeds initial primary projection only when installing its first control-event drain. A retained primary with a transferred/live drain returns without replaying handshake projection over later activation events. Current-slot selection, identity/token authorization, drain transfer and failed-survivor reconciliation remain unchanged.
+
+`suspendedSideSetupFollowsOwnership` retains its primary-loss and demote-back cases and adds an initially empty side that activates playback while setup publication is held. The test awaits both promotion and facade playback before resuming setup, then checks playback activities and the same connection identity, validity token, activation gate and drain without sending an extra activation. Restoring `currentActivities = context.outcomeActivities` on the retained-drain path compiles and fails the new playback assertion; the mutation is restored before final gates.
+
+Final timeout/pipefail gates pass: full suite twice (1222 tests/131 suites, 1.424 s and 1.432 s), strict cooperative pool (1222 tests, 1.975 s), release build, full SwiftFormat lint, strict SwiftLint (zero violations), targeted changed-file LSP diagnostics and whitespace check. Logs use `/tmp/ac06-projection-*.log`. This addresses only the remaining projection replay finding. AC-06 remains pending independent review; no broader suspension cross-product, public API or chunk 7 work is included. Examples, hardware audio and external conformance are not run. The five helpers remain untouched; no sibling or remote writes occur.
+
 ## Completion gates and local-only discipline
 
 * Re-read endpoint spec sections and compare every matrix row with implemented behavior, tests or documented role exclusion. Rebase the plan if local main changes; never assume `4554968` remains current.

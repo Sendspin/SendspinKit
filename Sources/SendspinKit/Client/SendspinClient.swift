@@ -1053,29 +1053,29 @@ public final class SendspinClient {
         // Drain control events without retaining the client: upgrade weak `self` per event.
         // Otherwise a parked task prevents deinit and its cleanup safety net.
         guard connection === newConnection else { return }
-        if drainConnectionEventsTask == nil {
-            drainConnectionEventsTask = Task { [weak self] in
-                guard newConnection === self?.connection else { return }
-                if let sequence = self?.audioOutputSnapshotSequence,
-                   sequence > negotiation.outputSnapshotSequence,
-                   let currentAudioOutput = self?.currentAudioOutput {
-                    await newConnection.receiveAudioOutputSnapshot(
-                        currentAudioOutput,
-                        sequence: sequence
-                    )
-                }
-                for await event in newConnection.events {
-                    // The event left the control buffer regardless of what we do with it.
-                    newConnection.controlSink.decrementDepth()
+        // A transferred drain already owns projection updates, including later activations.
+        guard drainConnectionEventsTask == nil else { return }
+        drainConnectionEventsTask = Task { [weak self] in
+            guard newConnection === self?.connection else { return }
+            if let sequence = self?.audioOutputSnapshotSequence,
+               sequence > negotiation.outputSnapshotSequence,
+               let currentAudioOutput = self?.currentAudioOutput {
+                await newConnection.receiveAudioOutputSnapshot(
+                    currentAudioOutput,
+                    sequence: sequence
+                )
+            }
+            for await event in newConnection.events {
+                // The event left the control buffer regardless of what we do with it.
+                newConnection.controlSink.decrementDepth()
 
-                    guard let self else { return }
-                    // Identity guard: if connection was replaced, ignore this stale event.
-                    guard newConnection === connection || newConnection === pairingConnection else { return }
-                    if newConnection === connection {
-                        applyConnectionEvent(event)
-                    } else {
-                        applyPairingConnectionEvent(event)
-                    }
+                guard let self else { return }
+                // Identity guard: if connection was replaced, ignore this stale event.
+                guard newConnection === connection || newConnection === pairingConnection else { return }
+                if newConnection === connection {
+                    applyConnectionEvent(event)
+                } else {
+                    applyPairingConnectionEvent(event)
                 }
             }
         }

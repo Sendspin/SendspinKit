@@ -55,8 +55,10 @@ for SwiftUI.
   Pre-install setup uses an epoch claim; installed setup instead revalidates admitted identity and
   its live validity token after every suspension. Projection promotion/demotion preserves that authority.
   Completion uses the current slot, preserves transferred drains and never publishes side state over
-  a newer primary. Abandoned setup invalidates and shuts down only its owner. If a survivor terminates
-  while its promotion snapshot is pending, failed promotion finalizes an ownerless facade exactly once
+  a newer primary. An existing primary drain owns projection updates: resumed setup must not replay
+  handshake projection over later activations. Abandoned setup invalidates and shuts down only its owner.
+  If a survivor terminates while its promotion snapshot is pending, failed promotion finalizes an
+  ownerless facade exactly once
   without clearing a newer owner.
   Competing handshakes use one provisional slot; the first activation has an absolute deadline of
   the smaller of the configured timeout and thirty seconds. Unsupported-method retries after the

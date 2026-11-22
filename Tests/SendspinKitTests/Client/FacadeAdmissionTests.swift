@@ -182,10 +182,14 @@ struct FacadeAdmissionTests {
         #expect(await old.lifecycle == .stopped)
     }
 
-    @Test("Suspended side setup follows retained ownership across promotion and demotion", arguments: [false, true])
-    func suspendedSideSetupFollowsOwnership(_ demote: Bool) async throws {
+    @Test(
+        "Suspended side setup follows retained ownership across promotion and demotion",
+        arguments: [(false, false), (true, false), (false, true)]
+    )
+    func suspendedSideSetupFollowsOwnership(_ scenario: (Bool, Bool)) async throws {
+        let (demote, activateWhileHeld) = scenario
         let client = try makeTestClient()
-        let primaryServer = try await connectClient(client, activities: demote ? [] : [.playback])
+        let primaryServer = try await connectClient(client, activities: demote || activateWhileHeld ? [] : [.playback])
         let originalPrimary = try #require(client.connection)
         let suspension = AdmissionSuspensionGate()
         client.initialStateWillPublish = { await suspension.wait() }
@@ -198,12 +202,15 @@ struct FacadeAdmissionTests {
         let validity = try #require(client.pairingSessionValidity)
         let activationGate = try #require(client.pairingActivationGate)
         let drain = try #require(client.pairingConnectionDrainTask)
-        if demote {
+        if demote || activateWhileHeld {
             try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
         } else {
             await primaryServer.transport.disconnect()
         }
         try #require(await waitUntil { await MainActor.run { client.connection === side } })
+        if activateWhileHeld {
+            try #require(await waitUntil { await MainActor.run { client.currentActivities == [.playback] } })
+        }
         client.initialStateWillPublish = nil
         var replacementDrain: Task<Void, Never>?
         if demote {
@@ -232,8 +239,10 @@ struct FacadeAdmissionTests {
             #expect(client.sessionValidity === validity)
             #expect(client.primaryActivationGate === activationGate)
         }
-        try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
-        try #require(await waitUntil { await side.activities == [.playback] })
+        if !activateWhileHeld {
+            try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
+            try #require(await waitUntil { await side.activities == [.playback] })
+        }
         #expect(client.connection === side)
         #expect(client.currentActivities == [.playback])
         await client.disconnect()
