@@ -88,6 +88,28 @@ struct NormativeClockMathTests {
     }
 
     @Test
+    func nonzeroSignificanceEqualityAndSignificantConversions() {
+        for finalMeasurement in [4.0, 4.5] {
+            var filter = SendspinTimeFilter(driftProcessStdDev: 0)
+            filter.update(timeAdded: 1, measurement: 0, maxError: 2)
+            filter.update(timeAdded: 2, measurement: 2, maxError: 2)
+            filter.update(timeAdded: 3, measurement: finalMeasurement, maxError: 2)
+            #expect(filter.driftCovariance == 1)
+            if finalMeasurement == 4 {
+                #expect(filter.drift == 2)
+                #expect(!filter.useDrift)
+                #expect(filter.computeServerTime(7) == 11)
+            } else {
+                #expect(filter.drift == 2.25)
+                #expect(filter.offset == 4.375)
+                #expect(filter.useDrift)
+                #expect(filter.computeServerTime(7) == 20)
+                #expect(filter.computeClientTime(20) == 7)
+            }
+        }
+    }
+
+    @Test
     func count99And100RespectForgettingWarmup() {
         var filter = SendspinTimeFilter(driftProcessStdDev: 0)
         for time in 1 ... 99 {
