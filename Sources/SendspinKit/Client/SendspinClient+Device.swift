@@ -78,6 +78,7 @@ extension SendspinClient {
                 )
             )
             ownedDevice = device
+            pairingWindowRuntime = device.pairingWindowRuntime
             deviceLease = lease
         } catch {
             try? device.release(lease)

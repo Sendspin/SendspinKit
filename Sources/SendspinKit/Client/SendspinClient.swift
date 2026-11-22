@@ -11,6 +11,7 @@ public final class SendspinClient {
     let name: String
     var unpairedAccessEnabled: Bool
     @ObservationIgnored var ownedDevice: SendspinDevice?
+    @ObservationIgnored var pairingWindowRuntime = PairingWindowRuntime()
     @ObservationIgnored var deviceLease: UUID?
     @ObservationIgnored var accessPolicyUpdateTask: Task<Void, Error>?
 
@@ -55,7 +56,7 @@ public final class SendspinClient {
     /// Connection-scoped operator authorization, or nil when no window is open. It survives
     /// timed-out, cancelled, and superseded attempts; its identity can cancel the surviving window.
     /// A window does not change the peer's ``TrustLevel``; that is established only after pairing.
-    public private(set) var pairingWindow: PairingWindowSnapshot?
+    public private(set) var connectionPairingWindow: ConnectionPairingWindowSnapshot?
     var pairingSideWindowID: PairingAttemptID?
     /// The audio format currently being streamed by the server, or nil if no stream is active.
     public private(set) var currentStreamFormat: AudioFormatSpec?
@@ -493,12 +494,12 @@ public final class SendspinClient {
         currentPairing = snapshot
     }
 
-    func updatePairingWindow(_ window: PairingWindowSnapshot?) {
-        pairingWindow = window
+    func updatePairingWindow(_ window: ConnectionPairingWindowSnapshot?) {
+        connectionPairingWindow = window
     }
 
     func clearPairingWindow() {
-        pairingWindow = nil
+        connectionPairingWindow = nil
     }
 
     private func updateCodecHeader(_ header: Data?) {
@@ -1201,6 +1202,9 @@ public final class SendspinClient {
             }
             await capabilityTask?.value
             await capabilityProvider.stopMonitoring()
+            if let self, ownedDevice == nil {
+                await pairingWindowRuntime.shutdown()
+            }
             self?.finishClose()
         }
         closeTask = task
@@ -1312,8 +1316,8 @@ public final class SendspinClient {
         case let .paired(snapshot):
             currentPairing = snapshot
             // A late success from an older attempt must not close a newer window.
-            if pairingWindow?.attemptID == snapshot.id {
-                pairingWindow = nil
+            if connectionPairingWindow?.attemptID == snapshot.id {
+                connectionPairingWindow = nil
             }
             emitEvent(.paired(snapshot))
 
@@ -1338,7 +1342,7 @@ public final class SendspinClient {
             emitEvent(.pairingAttemptSuperseded(attemptID))
 
         case let .pairingWindowChanged(window):
-            pairingWindow = window
+            connectionPairingWindow = window
             emitEvent(.pairingWindowChanged(window))
 
         case let .serverConnected(info):

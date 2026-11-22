@@ -326,7 +326,7 @@ struct DynamicPairingTranscriptTests {
         )
         let (emission, _) = try await dynamicServerTranscript(session, operatorOpen: true)
         #expect(emission.format == .digits)
-        #expect(session.client.pairingWindow != nil)
+        #expect(session.client.connectionPairingWindow != nil)
         #expect(emission.payload == fixture.digitsCode)
         #expect(emission.payload == "268386")
         let confirms = try await waitForClientMessage(session.server, type: ClientPairConfirmMessage.typeString)
@@ -414,7 +414,7 @@ struct DynamicPairingTranscriptTests {
             await session.client.disconnect()
             return
         }
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         await session.client.disconnect()
     }
 
@@ -801,7 +801,7 @@ struct PairingFinalFenceTests {
             try await session.client.openPairingWindow(for: attemptID)
         }
         #expect(await waitUntil { await session.server.disconnectCalled })
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         #expect(session.client.currentPairing?.code == nil)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         await session.client.disconnect()
@@ -822,7 +822,7 @@ struct PairingFinalFenceTests {
         )), encoding: .utf8)))
         #expect(await waitUntil { await session.server.disconnectCalled })
         #expect(await waitUntil { await MainActor.run { session.client.connectionState == .disconnected } })
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         #expect(session.client.currentPairing?.code == nil)
         await session.client.disconnect()
     }
@@ -852,7 +852,7 @@ struct PairingFinalFenceTests {
             return
         }
         #expect(error as? SendspinClientError == .stalePairingAttempt(attemptID))
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         #expect(await MainActor.run { session.client.connectionState == .connected })
         await session.client.disconnect()

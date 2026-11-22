@@ -374,7 +374,7 @@ public struct PairingAttemptSnapshot: Sendable, Equatable {
 
 /// The operator-authorized window for one pairing attempt. The owning attempt
 /// identity is explicit because pairing peers are untrusted until pairing succeeds.
-public struct PairingWindowSnapshot: Sendable, Equatable {
+public struct ConnectionPairingWindowSnapshot: Sendable, Equatable {
     public let attemptID: PairingAttemptID
     public let expiresAt: PresentationInstant
 
@@ -389,7 +389,7 @@ public enum ClientEvent: Sendable, Equatable {
     case pairingCodeChanged(PairingAttemptSnapshot)
     case pairingAttemptEnded(PairingAttemptSnapshot)
     case pairingAttemptSuperseded(PairingAttemptID)
-    case pairingWindowChanged(PairingWindowSnapshot?)
+    case pairingWindowChanged(ConnectionPairingWindowSnapshot?)
     case paired(PairingAttemptSnapshot)
     /// The client observed a new advisory audio-output capability snapshot.
     case audioOutputChanged(AudioOutputSnapshot)

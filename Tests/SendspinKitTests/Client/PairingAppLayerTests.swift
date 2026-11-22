@@ -115,7 +115,7 @@ struct PairingAppLayerTests {
         let session = try await makeSession()
         let oldAttempt = try #require(session.client.currentPairing)
         let newerAttemptID = PairingAttemptID()
-        let newerWindow = PairingWindowSnapshot(attemptID: newerAttemptID, expiresAt: .now)
+        let newerWindow = ConnectionPairingWindowSnapshot(attemptID: newerAttemptID, expiresAt: .now)
 
         session.client.applyConnectionEvent(.pairingWindowChanged(newerWindow))
         session.client.applyConnectionEvent(.paired(PairingAttemptSnapshot(
@@ -124,13 +124,13 @@ struct PairingAppLayerTests {
             phase: .succeeded
         )))
 
-        #expect(session.client.pairingWindow == newerWindow)
+        #expect(session.client.connectionPairingWindow == newerWindow)
         session.client.applyConnectionEvent(.paired(PairingAttemptSnapshot(
             id: newerAttemptID,
             peer: oldAttempt.peer,
             phase: .succeeded
         )))
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         await session.client.disconnect()
     }
 
@@ -141,7 +141,7 @@ struct PairingAppLayerTests {
         _ = side
         let oldAttempt = try #require(session.client.currentPairing)
         let newerAttemptID = PairingAttemptID()
-        let newerWindow = PairingWindowSnapshot(attemptID: newerAttemptID, expiresAt: .now)
+        let newerWindow = ConnectionPairingWindowSnapshot(attemptID: newerAttemptID, expiresAt: .now)
 
         session.client.applyPairingConnectionEvent(.pairingWindowChanged(newerWindow))
         session.client.applyPairingConnectionEvent(.paired(PairingAttemptSnapshot(
@@ -150,13 +150,13 @@ struct PairingAppLayerTests {
             phase: .succeeded
         )))
 
-        #expect(session.client.pairingWindow == newerWindow)
+        #expect(session.client.connectionPairingWindow == newerWindow)
         session.client.applyPairingConnectionEvent(.paired(PairingAttemptSnapshot(
             id: newerAttemptID,
             peer: oldAttempt.peer,
             phase: .succeeded
         )))
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         await session.client.disconnect()
     }
 
@@ -180,8 +180,8 @@ struct PairingAppLayerTests {
         try await session.client.openPairingWindow(for: attempt.id)
         try await activatePairing(session.server)
         _ = try await waitForMessage(session.server, type: ClientPairInitMessage.typeString)
-        #expect(session.client.pairingWindow != nil)
-        let windowID = try #require(session.client.pairingWindow?.attemptID)
+        #expect(session.client.connectionPairingWindow != nil)
+        let windowID = try #require(session.client.connectionPairingWindow?.attemptID)
         try await session.client.cancelPairing(attemptID: windowID)
 
         let windowEvents = await observeTask(windowEventsTask, timeout: .seconds(2))
@@ -198,7 +198,7 @@ struct PairingAppLayerTests {
         }
         #expect(events.count == 2)
         #expect(window.attemptID == attempt.id)
-        #expect(session.client.pairingWindow == nil)
+        #expect(session.client.connectionPairingWindow == nil)
         await session.client.disconnect()
     }
 

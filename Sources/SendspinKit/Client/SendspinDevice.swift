@@ -14,6 +14,8 @@ public enum SendspinDeviceError: Error, Sendable, Equatable {
     case storageExhausted
     case recordProtected
     case deviceAlreadyOwned
+    case stalePairingWindow(PairingWindowID)
+    case stalePairingOutputHold(PairingOutputHoldID)
     case invalidCapacity
     case invalidLease
     case namespaceAlreadyOpen
@@ -64,6 +66,35 @@ private final class SendspinDeviceNamespaceRegistry: @unchecked Sendable {
 public final class SendspinDevice: @unchecked Sendable {
     public static let defaultCapacity = 16
     public static let minimumCapacity = 5
+
+    let pairingWindowRuntime = PairingWindowRuntime()
+
+    public var pairingEvents: AsyncStream<PairingDeviceEvent> {
+        pairingWindowRuntime.events
+    }
+
+    public var pairingWindow: PairingWindowSnapshot? {
+        get async { await pairingWindowRuntime.window }
+    }
+
+    public var pairingOutputHold: PairingOutputHoldSnapshot? {
+        get async { await pairingWindowRuntime.hold }
+    }
+
+    public func openPairingWindow() async throws -> PairingWindowID {
+        try await transactionMutex.withLock {
+            guard !stateLock.withLock({ invalidated || resetting }) else { throw SendspinDeviceError.deviceReset }
+            return await pairingWindowRuntime.open()
+        }
+    }
+
+    public func cancelPairingWindow(_ id: PairingWindowID) async throws {
+        try await pairingWindowRuntime.cancel(id)
+    }
+
+    public func acknowledgePairingOutputSuppressed(_ id: PairingOutputHoldID) async throws {
+        try await pairingWindowRuntime.acknowledge(id)
+    }
 
     private static let snapshotVersion = 1
 
@@ -290,6 +321,7 @@ public final class SendspinDevice: @unchecked Sendable {
                 ownerLease = nil
                 protectionLeases.removeAll()
             }
+            await pairingWindowRuntime.shutdown()
             if let namespace, let namespaceReservation {
                 SendspinDeviceNamespaceRegistry.shared.release(namespace, token: namespaceReservation)
                 self.namespaceReservation = nil

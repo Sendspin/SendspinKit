@@ -761,7 +761,7 @@ extension SendspinConnection {
         pairingWindowAttemptID = authorizedAttemptID
         let expiresAt = PresentationInstant.now.adding(pairingWindowLifetime)
         pairingWindowExpiresAt = expiresAt
-        controlSink.enqueue(.pairingWindowChanged(PairingWindowSnapshot(
+        controlSink.enqueue(.pairingWindowChanged(ConnectionPairingWindowSnapshot(
             attemptID: authorizedAttemptID,
             expiresAt: expiresAt
         )))

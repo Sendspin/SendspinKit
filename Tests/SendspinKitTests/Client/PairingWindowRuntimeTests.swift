@@ -1,0 +1,175 @@
+import Foundation
+@testable import SendspinKit
+import Testing
+
+@Suite("Device pairing window runtime")
+struct PairingWindowRuntimeTests {
+    @Test("hold precedes window and acknowledgement never substitutes for internal barriers")
+    func holdOrderingAndReadiness() async throws {
+        let runtime = PairingWindowRuntime()
+        var events = runtime.events.makeAsyncIterator()
+        let id = await runtime.open()
+        let hold = try #require(await runtime.hold)
+        #expect(await events.next() == .outputHoldChanged(hold))
+        #expect(await events.next() == .windowChanged(runtime.window))
+        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: true) == nil)
+        try await runtime.acknowledge(hold.id)
+        try await runtime.acknowledge(hold.id)
+        #expect(await runtime.hold?.acknowledged == true)
+        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: true) == nil)
+        try await runtime.cancel(id)
+        #expect(await runtime.window == nil)
+        #expect(await runtime.hold == nil)
+    }
+
+    @Test("static fifth and dynamic twentieth failure exhaust without closing", arguments: [false, true])
+    func failureLimits(dynamic: Bool) async throws {
+        let runtime = PairingWindowRuntime()
+        let id = await runtime.open()
+        let connection = UUID()
+        let limit = dynamic ? Int(dynamicPairingRoundLimit) : staticPairingWindowFailureLimit
+        for count in 1 ... limit {
+            let lease = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
+            await runtime.failed(lease, flow: dynamic ? .dynamicCode : .staticCode)
+            await runtime.end(lease, reason: .cancelled)
+            let window = try #require(await runtime.window)
+            #expect(window.id == id)
+            #expect(window.state == (count == limit ? .exhausted : .open))
+            #expect(dynamic ? window.failedDynamicRounds == count : window.failedStaticAttempts == count)
+        }
+        await runtime.disconnect(connection)
+        #expect(await runtime.window?.state == .exhausted)
+        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: false) == nil)
+        #expect(await runtime.hold != nil)
+        try await runtime.cancel(id)
+    }
+
+    @Test("disconnect transfers ownership without resetting failure budget")
+    func disconnectReleasesOnlyOwnership() async throws {
+        let runtime = PairingWindowRuntime()
+        let id = await runtime.open()
+        let first = UUID()
+        let second = UUID()
+        let lease = try #require(await runtime.admit(connection: first, requiresOutputHold: false))
+        await runtime.failed(lease, flow: .staticCode)
+        #expect(await runtime.admit(connection: second, requiresOutputHold: false) == nil)
+        await runtime.disconnect(first)
+        let replacement = try #require(await runtime.admit(connection: second, requiresOutputHold: false))
+        #expect(await runtime.window?.failedStaticAttempts == 1)
+        await runtime.failed(lease, flow: .staticCode)
+        await runtime.end(lease, reason: .success)
+        #expect(await runtime.window?.id == id)
+        #expect(await runtime.window?.failedStaticAttempts == 1)
+        await runtime.end(replacement, reason: .timeout)
+        #expect(await runtime.window?.id == id)
+        try await runtime.cancel(id)
+    }
+
+    @Test("virtual lifetime expiry preserves admitted attempt and hold until completion")
+    func virtualExpiryPreservesAttempt() async throws {
+        let clock = ManualClockSyncTime()
+        let runtime = PairingWindowRuntime(time: PairingWindowTime(
+            now: { PresentationInstant(rawMicroseconds: clock.now) },
+            sleepUntil: { try await clock.sleep(until: $0.rawMicroseconds) }
+        ))
+        _ = await runtime.open()
+        let lease = try #require(await runtime.admit(connection: UUID(), requiresOutputHold: false))
+        let deadline = try #require(await runtime.window?.expiresAt)
+        #expect(await waitUntil { clock.waiterCount == 1 })
+        clock.advance(to: deadline.rawMicroseconds)
+        #expect(await waitUntil { await runtime.window == nil })
+        #expect(await runtime.contains(lease))
+        #expect(await runtime.hold != nil)
+        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: false) == nil)
+        await runtime.end(lease, reason: .timeout)
+        #expect(await runtime.hold == nil)
+        #expect(clock.waiterCount == 0)
+    }
+
+    @Test("replacement fences old expiry, success, failures and acknowledgements")
+    func staleCallbacksCannotChangeReplacement() async throws {
+        let runtime = PairingWindowRuntime()
+        let oldID = await runtime.open()
+        let oldHold = try #require(await runtime.hold)
+        let oldLease = try #require(await runtime.admit(connection: UUID(), requiresOutputHold: false))
+        let newID = await runtime.open()
+        let newHold = try #require(await runtime.hold)
+        await runtime.expire(oldID)
+        await runtime.failed(oldLease, flow: .dynamicCode)
+        await runtime.end(oldLease, reason: .success)
+        #expect(await runtime.window?.id == newID)
+        #expect(await runtime.window?.failedDynamicRounds == 0)
+        #expect(await runtime.hold == newHold)
+        await #expect(throws: SendspinDeviceError.stalePairingWindow(oldID)) { try await runtime.cancel(oldID) }
+        await #expect(throws: SendspinDeviceError.stalePairingOutputHold(oldHold.id)) { try await runtime.acknowledge(oldHold.id) }
+        try await runtime.cancel(newID)
+        #expect(await runtime.hold == nil)
+    }
+
+    @Test("cancelled pending rounds consume no failures and success closes authorization")
+    func cancellationAndSuccess() async throws {
+        let runtime = PairingWindowRuntime()
+        _ = await runtime.open()
+        let connection = UUID()
+        let cancelled = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
+        await runtime.end(cancelled, reason: .cancelled)
+        #expect(await runtime.window?.failedStaticAttempts == 0)
+        #expect(await runtime.window?.failedDynamicRounds == 0)
+        let emitting = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
+        await runtime.beganEmittingRound(emitting)
+        await runtime.end(emitting, reason: .cancelled)
+        #expect(await runtime.window?.failedDynamicRounds == 1)
+        await runtime.end(emitting, reason: .cancelled)
+        #expect(await runtime.window?.failedDynamicRounds == 1)
+        let success = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
+        await runtime.end(success, reason: .success)
+        #expect(await runtime.window == nil)
+        #expect(await runtime.hold == nil)
+    }
+
+    @MainActor
+    @Test("standalone gestures share only their client-owned runtime")
+    func standaloneForwarding() async throws {
+        let first = try SendspinClient(identity: .generate(), name: "First", roles: [])
+        let second = try SendspinClient(identity: .generate(), name: "Second", roles: [])
+        let id = try await first.openPairingWindow()
+        #expect(await first.pairingWindow?.id == id)
+        #expect(await second.pairingWindow == nil)
+        let hold = try #require(await first.pairingOutputHold)
+        try await first.acknowledgePairingOutputSuppressed(hold.id)
+        #expect(await first.pairingOutputHold?.acknowledged == true)
+        let runtime = first.pairingWindowRuntime
+        await first.close()
+        #expect(await runtime.window == nil)
+        #expect(await runtime.hold == nil)
+        await second.close()
+    }
+
+    @MainActor
+    @Test("public preconnection window survives sequential device owners and rejects a second live client")
+    func publicSequentialOwners() async throws {
+        let device = SendspinDevice.ephemeral()
+        let id = try await device.openPairingWindow()
+        let first = try SendspinClient(device: device, name: "First", roles: [], access: .pairedOnly)
+        #expect(await first.pairingWindow?.id == id)
+        #expect(first.pairingWindowRuntime === device.pairingWindowRuntime)
+        #expect(throws: SendspinDeviceError.deviceAlreadyOwned) {
+            _ = try SendspinClient(device: device, name: "Rejected", roles: [], access: .pairedOnly)
+        }
+        let connection = UUID()
+        let lease = try #require(await device.pairingWindowRuntime.admit(connection: connection, requiresOutputHold: false))
+        for _ in 0 ..< staticPairingWindowFailureLimit {
+            await device.pairingWindowRuntime.failed(lease, flow: .staticCode)
+        }
+        await device.pairingWindowRuntime.disconnect(connection)
+        await first.close()
+        let second = try SendspinClient(device: device, name: "Second", roles: [], access: .pairedOnly)
+        #expect(await second.pairingWindow?.id == id)
+        #expect(await second.pairingWindow?.state == .exhausted)
+        #expect(await second.pairingWindow?.failedStaticAttempts == staticPairingWindowFailureLimit)
+        #expect(await second.pairingOutputHold?.acknowledged == false)
+        try await second.cancelPairingWindow(id)
+        #expect(await device.pairingWindow == nil)
+        await second.close()
+    }
+}

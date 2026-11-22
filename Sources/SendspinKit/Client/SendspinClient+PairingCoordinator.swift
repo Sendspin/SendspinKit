@@ -8,7 +8,7 @@ extension SendspinClient {
         case let .paired(snapshot):
             updateCurrentPairing(snapshot)
             // A late success from an older attempt must not close a newer window.
-            if pairingWindow?.attemptID == snapshot.id {
+            if connectionPairingWindow?.attemptID == snapshot.id {
                 clearPairingWindow()
             }
             emitEvent(.paired(snapshot))
@@ -179,7 +179,7 @@ extension SendspinClient {
 
     func dropPairingConnection(_ side: SendspinConnection) {
         guard pairingConnection === side else { return }
-        if let pairingSideWindowID, pairingWindow?.attemptID == pairingSideWindowID {
+        if let pairingSideWindowID, connectionPairingWindow?.attemptID == pairingSideWindowID {
             clearPairingWindow()
             emitEvent(.pairingWindowChanged(nil))
         }

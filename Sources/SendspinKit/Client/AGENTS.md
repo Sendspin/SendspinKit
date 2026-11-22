@@ -101,7 +101,12 @@ for SwiftUI.
 - **Pairing configuration has one runtime source of truth.** `PairingConfigurationRuntime` supplies
   the snapshot shared by handshake candidates and active sessions; updates do not rely on
   stale copies held by individual connections.
-- **Pairing state is connection-owned and serialized.** `SendspinConnection` holds the single active
+- **Device-window preparation (step8A):** `PairingWindowRuntime` is device-owned across sequential
+  client leases, or standalone-client-owned. Its ordered device events publish hold before window;
+  host acknowledgement cannot satisfy the unimplemented internal barriers. No connection uses these
+  leases yet. The temporary `connectionPairingWindow` projection below remains separate until step8B;
+  it is not a second supported authorization contract. See `docs/api-migration-pairing-windows.md`.
+- **Unmigrated pairing state is connection-owned and serialized.** `SendspinConnection` holds the single active
   attempt, connection-scoped pairing window and failed-confirmation count, timeout/lifetime tasks,
   pairing-activate counter, and client-abort discard state. Only a client-sent abort opens the
   discard interval. Window identity cancellation closes authorization even without an active attempt.

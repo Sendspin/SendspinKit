@@ -180,7 +180,7 @@ private final class VisualizerAppModel {
     private(set) var phase: Phase = .idle
     private(set) var serverName = ""
     private(set) var pairingSnapshot: PairingAttemptSnapshot?
-    private(set) var pairingWindow: PairingWindowSnapshot?
+    private(set) var pairingWindow: ConnectionPairingWindowSnapshot?
     private(set) var pairingMessage = ""
     private(set) var loudness: Double = 0
     private(set) var spectrum = [Double]()
@@ -276,11 +276,11 @@ private final class VisualizerAppModel {
                     pairingMessage = snapshot.code.map { "\($0.format.rawValue): \($0.payload)" } ?? "Code cleared"
                 case let .pairingAttemptEnded(snapshot):
                     pairingSnapshot = snapshot
-                    pairingWindow = client.pairingWindow
+                    pairingWindow = client.connectionPairingWindow
                     pairingMessage = "Attempt ended: \(snapshot.phase)"
                 case .pairingAttemptSuperseded:
                     pairingSnapshot = client.currentPairing
-                    pairingWindow = client.pairingWindow
+                    pairingWindow = client.connectionPairingWindow
                     pairingMessage = "Pairing attempt superseded"
                 case let .streamEnded(roles):
                     if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
@@ -412,7 +412,7 @@ private final class VisualizerAppModel {
         self.client = nil
     }
 
-    func pairingWindowText(for window: PairingWindowSnapshot) -> String {
+    func pairingWindowText(for window: ConnectionPairingWindowSnapshot) -> String {
         let duration = PresentationClock().duration(from: .now, to: window.expiresAt)
         let remaining = duration > .zero ? duration : .zero
         return "Window expires in \(remaining.formatted(.units(allowed: [.minutes, .seconds])))"
