@@ -106,8 +106,9 @@ for SwiftUI.
   publish hold before window; session events never mutate window state. FIFO init commitment checks
   runtime authorization synchronously. Static fifth failure exhausts without closing; disconnect frees
   ownership without resetting counters; expiry preserves committed attempts; success closes its own window.
-- **Pairing implementation limits:** host acknowledgement cannot satisfy unimplemented internal output
-  barriers, so production dynamic init remains fail-closed. Dynamic failed-round counters are window-owned;
+- **Pairing implementation limits:** the internal engine/backend audio suppression operation waits for
+  callback submissions and native queue stop/reset; it is not yet wired to device holds. Host acknowledgement
+  cannot satisfy the remaining internal output barriers, so production dynamic init remains fail-closed. Dynamic failed-round counters are window-owned;
   local window cancellation revokes delivery and aborts active attempts. See `docs/api-migration-pairing-windows.md`.
 - **Connection pairing state:** the connection owns attempt identity, timeout, activation counter and
   client-abort discard state, not window authorization. Attempt cancellation leaves the device window

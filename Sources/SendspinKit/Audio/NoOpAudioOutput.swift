@@ -69,6 +69,7 @@ actor NoOpAudioOutput: AudioOutput {
 
     func clearBuffer() {}
     func clearBuffer(fromTimestamp _: Int64) {}
+    func setOutputSuppressed(_: Bool) {}
 
     func setVolume(_: Float) {}
 

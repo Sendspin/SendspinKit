@@ -77,6 +77,12 @@ actor StubClock: ClockSyncProtocol {
 
 /// Mock audio output that records all calls and allows control over behavior.
 actor SpyAudioOutput: AudioOutput {
+    private var outputSuppressed = false
+
+    func setOutputSuppressed(_ suppressed: Bool) {
+        outputSuppressed = suppressed
+    }
+
     // A blocking test double owns its executor so it never blocks the cooperative pool.
     private let queue = DispatchSerialQueue(label: "SendspinKitTests.SpyAudioOutput")
     nonisolated var unownedExecutor: UnownedSerialExecutor {
@@ -328,6 +334,7 @@ actor SpyAudioOutput: AudioOutput {
         playTimeMicroseconds _: Int64? = nil,
         timelineAdjustmentUs _: Int64? = nil
     ) async throws {
+        guard !outputSuppressed else { return }
         recordedCalls.append("playPCM(\(pcm.count) bytes)")
         playedPCMTimestamps.append(serverTimestamp)
         playedPCMData.append(pcm)

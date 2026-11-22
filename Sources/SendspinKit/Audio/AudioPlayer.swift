@@ -82,6 +82,10 @@ actor AudioPlayer {
 
     /// Buffers held back for `startPrepared()` when pre-warm is disabled; empty otherwise.
     private var pendingStartBuffers: [AudioQueueBufferRef] = []
+    private var allocatedBuffers: [AudioQueueBufferRef] = []
+    private var outputSuppressed = false
+    private var suppressionGeneration: UInt64 = 0
+    private nonisolated let submissionGate = AudioSubmissionGate()
     private var outputDeviceLiveWaiter: OutputDeviceLiveWaiter?
 
     private var _isPlaying: Bool = false
@@ -332,6 +336,8 @@ actor AudioPlayer {
             allocated.append(buffer)
         }
 
+        allocatedBuffers = allocated
+        guard !outputSuppressed else { return }
         guard !audioQueuePrewarmDisabled else {
             pendingStartBuffers = allocated
             return
@@ -425,6 +431,10 @@ actor AudioPlayer {
 
     /// Start a prepared queue after decoded PCM has been written to the ring.
     func startPrepared() throws {
+        guard !outputSuppressed else {
+            _isPlaying = true
+            return
+        }
         guard audioQueue != nil, let format = currentFormat else {
             throw AudioPlayerError.notStarted
         }
@@ -527,6 +537,8 @@ actor AudioPlayer {
         }
 
         audioQueue = nil
+        allocatedBuffers.removeAll()
+        pendingStartBuffers.removeAll()
         queueIdentity &+= 1
         decoder = nil
         currentFormat = nil
@@ -565,6 +577,11 @@ actor AudioPlayer {
     /// after older scheduled chunks have been handed to the current queue; finite-drain the queue's
     /// existing buffers before disposing it so old PCM is not truncated or replaced with silence.
     func switchHardwareFormat(format: AudioFormatSpec) async throws {
+        if outputSuppressed {
+            try prepareHardwareQueue(format: format)
+            try startPrepared()
+            return
+        }
         guard audioQueue != nil, _isPlaying else {
             throw AudioPlayerError.notStarted
         }
@@ -647,6 +664,7 @@ actor AudioPlayer {
         _ pcmData: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?,
         timelineAdjustmentUs: Int64?, receiptSegment: MediaReceiptSegment?
     ) async throws {
+        guard !outputSuppressed else { return }
         guard audioQueue != nil, currentFormat != nil else {
             throw AudioPlayerError.notStarted
         }
@@ -881,6 +899,59 @@ actor AudioPlayer {
         }
     }
 
+    func setOutputSuppressed(_ suppressed: Bool) async throws {
+        await submissionGate.acquireOperation()
+        defer { submissionGate.releaseOperation() }
+        guard suppressed || outputSuppressed else { return }
+        suppressionGeneration &+= 1
+        let generation = suppressionGeneration
+        if suppressed {
+            outputSuppressed = true
+            submissionGate.close()
+            lockedState.withLock { $0.clearPCM() }
+            await submissionGate.waitUntilIdle()
+            guard suppressionGeneration == generation, outputSuppressed else { return }
+            if let queue = audioQueue {
+                let stopStatus = AudioQueueStop(queue, true)
+                guard stopStatus == noErr else { throw AudioPlayerError.queueStartFailed(stopStatus) }
+                let resetStatus = AudioQueueReset(queue)
+                guard resetStatus == noErr else { throw AudioPlayerError.queueStartFailed(resetStatus) }
+            }
+            lockedState.withLock { state in
+                state.clearPCM()
+                state.totalFramesEnqueued = 0
+                state.enqueuedBufferCount = 0
+                state.draining = false
+                state.drainComplete = true
+                state.drainTailBuffer = nil
+                state.resetDepthTelemetry()
+            }
+        } else {
+            await submissionGate.waitUntilIdle()
+            guard suppressionGeneration == generation else { return }
+            lockedState.withLock { state in
+                state.clearPCM()
+                state.draining = false
+                state.drainComplete = false
+                state.drainTailBuffer = nil
+                state.prewarming = true
+            }
+            submissionGate.reopen()
+            outputSuppressed = false
+            guard let queue = audioQueue else { return }
+            for buffer in allocatedBuffers {
+                fillBuffer(queue: queue, buffer: buffer)
+            }
+            pendingStartBuffers.removeAll(keepingCapacity: true)
+            let status = AudioQueueStart(queue, nil)
+            guard status == noErr else {
+                submissionGate.close()
+                outputSuppressed = true
+                throw AudioPlayerError.queueStartFailed(status)
+            }
+        }
+    }
+
     /// Clear buffered PCM data (for seek/stream clear without stopping playback)
     func clearBuffer() {
         lockedState.withLock { state in
@@ -943,6 +1014,8 @@ actor AudioPlayer {
     }
 
     fileprivate nonisolated func fillBuffer(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+        guard let submission = submissionGate.begin() else { return }
+        defer { submissionGate.end() }
         let capacity = Int(buffer.pointee.mAudioDataBytesCapacity)
         let dest = buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self)
 
@@ -1018,21 +1091,22 @@ actor AudioPlayer {
         }
 
         // --- Post-lock: silence fill, process callback, enqueue ---
-        guard result.enqueue else { return }
+        guard result.enqueue, submissionGate.isCurrent(submission) else { return }
         if result.outOffset < capacity {
             memset(dest + result.outOffset, 0, capacity - result.outOffset)
         }
 
-        // Invoke process callback with the fully assembled buffer (including silence).
-        if let cb = result.cb, let cbFormat = result.cbFormat {
-            let mutableBuffer = UnsafeMutableRawBufferPointer(
-                start: buffer.pointee.mAudioData,
-                count: capacity
-            )
-            cb(mutableBuffer, cbFormat)
+        submissionGate.submit(submission) {
+            if let cb = result.cb, let cbFormat = result.cbFormat {
+                let mutableBuffer = UnsafeMutableRawBufferPointer(
+                    start: buffer.pointee.mAudioData,
+                    count: capacity
+                )
+                cb(mutableBuffer, cbFormat)
+            }
+        } enqueue: {
+            enqueueFilledBuffer(queue: queue, buffer: buffer, capacity: capacity)
         }
-
-        enqueueFilledBuffer(queue: queue, buffer: buffer, capacity: capacity)
     }
 
     private nonisolated func scheduleOutputDeviceLiveResume() {

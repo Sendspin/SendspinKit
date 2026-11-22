@@ -679,6 +679,7 @@ protocol AudioOutput: Actor, Sendable {
     /// Clear buffered PCM without stopping playback (for stream clear or seek).
     func clearBuffer()
     func clearBuffer(fromTimestamp: Int64)
+    func setOutputSuppressed(_ suppressed: Bool) async throws
 
     /// Set playback volume (0.0 = silent, 1.0 = full).
     func setVolume(_ gain: Float)

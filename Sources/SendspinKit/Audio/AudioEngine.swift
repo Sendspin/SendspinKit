@@ -55,6 +55,34 @@ actor AudioEngine {
     /// Output delay in milliseconds, applied in the local scheduling domain.
     private var outputDelayMs: Int = 0
     private var playbackActivityEnabled = true
+    private var outputSuppressed = false
+    private var suppressionEpoch: UInt64 = 0
+    private let suppressionOperations = AudioSubmissionGate()
+
+    func setOutputSuppressed(_ suppressed: Bool) async throws {
+        await suppressionOperations.acquireOperation()
+        defer { suppressionOperations.releaseOperation() }
+        outputSuppressed = true
+        suppressionEpoch &+= 1
+        chunkReceipts.clear(fromTimestamp: nil)
+        cancelStartupReleaseTimer()
+        startupSequence &+= 1
+        startupReleaseInProgress = false
+        startupReleaseDeferredChunks.removeAll()
+        if !outputHasStarted, let format = startupFormat {
+            startupBuffer = StartupBuffer(
+                startGeneration: playerStartGeneration, sequence: startupSequence,
+                format: format, startupLeadUs: startupLeadUs
+            )
+        } else {
+            startupBuffer = nil
+        }
+        await audioScheduler.clear()
+        try await output.setOutputSuppressed(suppressed)
+        outputSuppressed = suppressed
+        signalStartupCoordinator(.stateChanged)
+    }
+
     private let chunkReceipts = MediaReceiptSegments()
 
     func setPlaybackActivityEnabled(_ enabled: Bool) async {
@@ -891,6 +919,7 @@ actor AudioEngine {
         }
 
         let chunkGeneration = generation ?? streamGeneration
+        let epoch = suppressionEpoch
         guard failedDecoderGeneration != chunkGeneration else { return }
         do {
             let pcm = try await output.decode(data)
@@ -939,6 +968,7 @@ actor AudioEngine {
             }
             let timelineAdjustmentUs = playbackTimeline.usesDecodedTimeline
                 ? playTime.saturatingSubtracting(wirePlayTime) : nil
+            guard !outputSuppressed, epoch == suppressionEpoch else { return }
             if startupBuffer != nil || startupReleaseInProgress {
                 if startupReleaseInProgress, startupBuffer == nil {
                     startupReleaseDeferredChunks.append(StartupBufferedChunk(
@@ -998,7 +1028,7 @@ actor AudioEngine {
     /// the ring before starting AudioQueue, then hands any future chunks back to the scheduler.
     private func releaseStartupBufferIfReady(arm: StartupReleaseTimerArm? = nil) async { // swiftlint:disable:this function_body_length
         startupReleaseEvaluations += 1
-        guard !outputHasStarted, !startupReleaseInProgress,
+        guard !outputSuppressed, !outputHasStarted, !startupReleaseInProgress,
               var buffer = startupBuffer, !buffer.chunks.isEmpty else { return }
         if let arm {
             guard buffer.sequence == arm.sequence, arm.token == startupReleaseTimerToken else {
@@ -1440,7 +1470,7 @@ actor AudioEngine {
                 }
             }
 
-            guard playbackActivityEnabled, chunk.isValid, chunk.generation == currentGeneration,
+            guard !outputSuppressed, playbackActivityEnabled, chunk.isValid, chunk.generation == currentGeneration,
                   chunk.generation >= discardBeforeGeneration else { continue }
             let requestedAt = MonotonicClock.absoluteMicroseconds()
             try? await output.playPCM(

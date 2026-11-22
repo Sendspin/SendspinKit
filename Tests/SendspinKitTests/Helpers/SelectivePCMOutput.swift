@@ -8,6 +8,13 @@ private final class RenderStorage: @unchecked Sendable {
 
 actor SelectivePCMOutput: AudioOutput {
     private let storage = RenderStorage()
+    private var outputSuppressed = false
+
+    func setOutputSuppressed(_ suppressed: Bool) {
+        outputSuppressed = suppressed
+        storage.state.clearPCM()
+    }
+
     private(set) var isPlaying = false
     private(set) var handoffs = 0
     private(set) var partialClears = 0
@@ -103,6 +110,7 @@ actor SelectivePCMOutput: AudioOutput {
     }
 
     func playPCM(_ pcm: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?, timelineAdjustmentUs: Int64?) {
+        guard !outputSuppressed else { return }
         storage.state.enqueuePCM(
             pcm,
             serverTimestamp: serverTimestamp,

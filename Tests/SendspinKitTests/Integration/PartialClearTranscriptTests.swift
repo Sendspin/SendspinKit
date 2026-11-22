@@ -10,6 +10,62 @@ private actor ClearAudioValues {
 }
 
 struct PartialClearTranscriptTests {
+    @Test func audioHoldIsInheritedByStartupAndHeldFormatChange() async throws {
+        let clock = StubClock()
+        let output = SelectivePCMOutput()
+        let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 100, releaseLeadTime: 100, now: { 0 })
+        let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
+        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine)
+        await fixture.connection.establishTestClockSync()
+        try await fixture.connection.publishClientState()
+        try await engine.setOutputSuppressed(true)
+        for rate in [44_100, 48_000] {
+            try await fixture.server.injectText(encode(StreamStartMessage(payload: StreamStartPayload(
+                player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: rate, channels: 1, bitDepth: 16, codecHeader: nil),
+                artwork: nil, visualizer: nil
+            ))))
+            await fixture.server.injectBinary(frame([11, 12, 13], timestamp: Int64(rate) * 100))
+        }
+        #expect(await waitUntil { await engine.appliedCommandKinds().filter { $0 == .chunk }.count == 2 })
+        #expect(await output.handoffs == 0)
+        try await engine.setOutputSuppressed(false)
+        await fixture.server.injectBinary(frame([31, 32, 33], timestamp: 5_000_000))
+        #expect(await waitUntil { await output.handoffs == 1 })
+        #expect(await output.render(frames: 3) == [31, 32, 33])
+        #expect(await fixture.connection.playerStreamActive)
+        await fixture.connection.shutdown()
+    }
+
+    @Test func audioHoldRetiresSuspendedPCMAndResumesCurrentStream() async throws {
+        let clock = StubClock()
+        let output = SelectivePCMOutput()
+        let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 100, releaseLeadTime: 100, now: { 0 })
+        let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
+        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine)
+        await fixture.connection.establishTestClockSync()
+        try await fixture.connection.publishClientState()
+        try await fixture.server.injectText(encode(StreamStartMessage(payload: StreamStartPayload(
+            player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 48_000, channels: 1, bitDepth: 16, codecHeader: nil),
+            artwork: nil, visualizer: nil
+        ))))
+        #expect(await waitUntil { await output.isPlaying })
+        let oldTimestamp: Int64 = 1_000_000
+        await output.suspendSubmission(at: oldTimestamp)
+        await fixture.server.injectBinary(frame([11, 12, 13], timestamp: oldTimestamp))
+        #expect(await waitUntil { await output.suspendedTimestamp == oldTimestamp })
+        try await engine.setOutputSuppressed(true)
+        await fixture.server.injectBinary(frame([21, 22, 23], timestamp: oldTimestamp + 1_000))
+        #expect(await waitUntil { await engine.appliedCommandKinds().filter { $0 == .chunk }.count == 2 })
+        try await engine.setOutputSuppressed(false)
+        await output.releaseSubmission()
+        await fixture.server.injectBinary(frame([31, 32, 33], timestamp: oldTimestamp + 2_000))
+        #expect(await waitUntil { await output.handoffs == 1 })
+        #expect(await output.render(frames: 3) == [31, 32, 33])
+        #expect(await output.stops == 0)
+        #expect(await fixture.connection.playerStreamActive)
+        await fixture.connection.shutdown()
+    }
+
     @Test(arguments: [false, true], [44_100, 48_000])
     func authenticatedPartialClearPreservesPrefixAndSuppressesCommittedReplacement(committed: Bool, sampleRate: Int) async throws {
         let clock = StubClock()
