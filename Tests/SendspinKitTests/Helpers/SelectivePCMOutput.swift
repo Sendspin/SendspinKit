@@ -14,6 +14,17 @@ actor SelectivePCMOutput: AudioOutput {
     private var releaseWaiter: OutputDeviceLiveWaiter?
     private var pauseRelease = false
     private(set) var releasePaused = false
+    private var suppressionWaiter: OutputDeviceLiveWaiter?
+    private var pauseSuppression = false
+    private(set) var suppressionPaused = false
+
+    func suspendSuppression() {
+        pauseSuppression = true
+    }
+
+    func resumeSuppression() {
+        suppressionWaiter?.resume()
+    }
 
     func suspendRelease() {
         pauseRelease = true
@@ -24,6 +35,20 @@ actor SelectivePCMOutput: AudioOutput {
     }
 
     func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) async throws {
+        if suppressed, pauseSuppression {
+            pauseSuppression = false
+            let waiter = OutputDeviceLiveWaiter()
+            suppressionWaiter = waiter
+            suppressionPaused = true
+            await withTaskCancellationHandler {
+                await withCheckedContinuation { waiter.install($0) }
+            } onCancel: {
+                waiter.resume()
+            }
+            suppressionPaused = false
+            suppressionWaiter = nil
+            try Task.checkCancellation()
+        }
         if !suppressed, pauseRelease {
             pauseRelease = false
             let waiter = OutputDeviceLiveWaiter()

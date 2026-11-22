@@ -1414,7 +1414,8 @@ public final class SendspinClient {
             switch event {
             case .metadataReceived, .metadataCleared, .controllerStateUpdated, .controllerStateCleared,
                  .colorStateUpdated, .colorStateCleared, .groupUpdated, .artworkStreamStarted,
-                 .visualizerStreamStarted, .streamAccepted, .streamStarted, .streamFormatChanged:
+                 .visualizerStreamStarted, .streamAccepted, .streamStarted, .streamFormatChanged,
+                 .lastPlayedServerChanged:
                 applyPairingPresentationHold()
                 return
             case let .serverConnected(info):

@@ -198,6 +198,7 @@ private final class VisualizerAppModel {
     private var displayLink: DisplayLinkDriver?
     private var scheduler = VisualizerPresentationScheduler(capacityBytes: 65_536)
     private var hasStarted = false
+    private var outputHeld = false
 
     init(options: LaunchOptions) {
         self.options = options
@@ -271,7 +272,19 @@ private final class VisualizerAppModel {
                 guard let self else { return }
                 switch event {
                 case let .windowChanged(window): pairingWindow = window
-                case .outputHoldChanged: break
+                case let .outputHoldChanged(hold):
+                    outputHeld = hold != nil
+                    if let hold {
+                        clearPresentedVisualizer()
+                        serverName = ""
+                        if !hold.acknowledged {
+                            do {
+                                try await client.acknowledgePairingOutputSuppressed(hold.id)
+                            } catch {
+                                pairingMessage = "Output suppression acknowledgement failed"
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -280,7 +293,7 @@ private final class VisualizerAppModel {
                 guard let self else { return }
                 switch event {
                 case let .serverConnected(info):
-                    serverName = info.name
+                    serverName = outputHeld ? "" : info.name
                     phase = .connected
                 case let .pairingCodeChanged(snapshot):
                     pairingSnapshot = snapshot
@@ -328,6 +341,7 @@ private final class VisualizerAppModel {
             guard let self else { return }
             await VisualizerFrameIngestor.consume(from: subscription) { frame in
                 await MainActor.run {
+                    guard !self.outputHeld, frame.isValid else { return }
                     _ = self.scheduler.ingest(frame)
                 }
             }
@@ -343,7 +357,7 @@ private final class VisualizerAppModel {
     }
 
     private func displayTick() {
-        guard phase != .closed else { return }
+        guard phase != .closed, !outputHeld else { return }
         displayTickCount += 1
         let batch = scheduler.tick(at: presentationClock.now)
         for type in batch.clearedTypes {

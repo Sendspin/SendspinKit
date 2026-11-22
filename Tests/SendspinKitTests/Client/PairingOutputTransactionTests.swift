@@ -25,6 +25,40 @@ private actor PairingParticipantProbe {
 struct PairingOutputTransactionTests {
     private enum BarrierFailure: Error { case rejected }
 
+    @Test("joining participants revoke readiness and obsolete completion cannot authorize a replacement")
+    func participantJoinRecomputesCurrentGeneration() async throws {
+        let runtime = PairingWindowRuntime()
+        try await runtime.setDynamicOffered(true)
+        _ = try await runtime.openWithOutputBarriers()
+        let old = try #require(await runtime.hold)
+        try await runtime.acknowledge(old.id)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) != nil)
+        let barrier = AdmissionSuspensionGate()
+        let id = UUID()
+        let registration = Task {
+            try await runtime.registerOutputParticipant(id, participant: PairingOutputParticipant(
+                close: { _ in }, apply: { _ in await barrier.wait() }, complete: {}
+            ))
+        }
+        try #require(await waitUntil { await barrier.entered })
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
+        let replacement = Task { try await runtime.openWithOutputBarriers() }
+        try #require(await waitUntil { await runtime.hold?.id != old.id })
+        let current = try #require(await runtime.hold)
+        await #expect(throws: SendspinDeviceError.stalePairingOutputHold(old.id)) { try await runtime.acknowledge(old.id) }
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
+        await barrier.release()
+        try await registration.value
+        _ = try await replacement.value
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
+        try await runtime.acknowledge(current.id)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) != nil)
+        await runtime.removeOutputParticipant(id)
+        try await runtime.awaitOutputTransition()
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) != nil)
+        await runtime.shutdown()
+    }
+
     @Test("late offering closes final gates before hold notification")
     func lateOfferingClosesBeforePublication() async throws {
         let runtime = PairingWindowRuntime()
@@ -255,7 +289,7 @@ struct PairingOutputTransactionTests {
         let current = try await replacement.value
         #expect(await engine.outputSuppressed)
         #expect(output.outputSubmissionGate.begin() == nil)
-        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) != nil)
         try await runtime.cancel(current)
         try await runtime.awaitOutputTransition()
         #expect(await engine.outputSuppressed == false)

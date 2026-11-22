@@ -106,23 +106,18 @@ for SwiftUI.
   publish hold before window; session events never mutate window state. FIFO init commitment checks
   runtime authorization synchronously. Static fifth failure exhausts without closing; disconnect frees
   ownership without resetting counters; expiry preserves committed attempts; success closes its own window.
-- **Pairing output transactions:** close registered data/facade gates before publishing a dynamic hold;
-  opening awaits engine/backend suppression, including native submission leases and queue stop/reset.
-  Static-only windows expose no hold. Across suspension, device attachment validates lease/configuration
-  identity and configuration snapshots serialize with barriers. Failed updates throw and retain prior
-  configuration behind closed gates; host acknowledgement alone cannot enable dynamic init.
-  Cancellation revokes delivery and active attempts.
-  See `docs/api-migration-pairing-windows.md`.
+- **Pairing output transactions:** close registered data/facade gates before publishing a dynamic hold; opening awaits engine/backend suppression, native submission leases and queue stop/reset. Static-only windows expose no hold.
+  Device attachment validates lease/configuration identity across suspension; configuration snapshots serialize with barriers. Failed updates throw and retain prior configuration behind closed gates.
+  FIFO init checks current generation, internal readiness and host acknowledgement under authorization lock; cancellation revokes delivery and active attempts. See `docs/api-migration-pairing-windows.md`.
 - **Connection pairing state:** the connection owns attempt identity, timeout, activation counter and
   client-abort discard state, not window authorization. Attempt cancellation leaves the device window
   open. Re-handshake clears attempt state and resets the activation counter.
 - **The encoder has no key strategy.** Every outbound `Codable` model declares explicit `CodingKeys`,
   including keys whose wire spelling differs from Swift naming; never rely on encoder key-strategy
   configuration for protocol output.
-- **Presentation validity:** retiring a generation invalidates retained media and queued artwork observers
-  independently of primary/parked mode. Control receipts capture generation at enqueue; setup/promotion
-  revalidate it before application. Release captures and enqueues authoritative protocol projection in one
-  connection-actor operation; the ordered drain checks owner and release generation, without content replay.
+- **Presentation validity:** retiring a generation invalidates retained media and queued artwork observers independently of primary/parked mode.
+  Control receipts capture generation at enqueue; setup/promotion revalidate it before application.
+  Release captures and enqueues authoritative protocol projection in one connection-actor operation; the ordered drain checks owner and release generation, without content replay.
 
 ## Invariants
 - The connection never references the facade or any `@MainActor` type (one-way dependency).

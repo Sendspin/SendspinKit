@@ -8,12 +8,27 @@ final class PairingInitAuthorization: @unchecked Sendable {
         let window: PairingWindowID
         let connection: UUID
         let attempt: PairingAttemptID
+        let requiresOutputHold: Bool
+        let outputGeneration: UInt64
+        let holdID: PairingOutputHoldID?
     }
 
     private let lock = NSRecursiveLock()
     private let now: @Sendable () -> PresentationInstant
     private var window: PairingWindowSnapshot?
     private var owner: UUID?
+    private var outputGeneration: UInt64 = 0
+    private var holdID: PairingOutputHoldID?
+    private var outputReady = false
+
+    func updateOutput(generation: UInt64, hold: PairingOutputHoldSnapshot?, ready: Bool) {
+        lock.withLock {
+            outputGeneration = generation
+            holdID = hold?.id
+            outputReady = ready && hold?.acknowledged == true
+        }
+    }
+
     private var reservations: Set<Reservation> = []
     private var committed: Set<Reservation> = []
     private var revoked: Set<Reservation> = []
@@ -91,11 +106,15 @@ final class PairingInitAuthorization: @unchecked Sendable {
         }
     }
 
-    func reserve(connection: UUID, attempt: PairingAttemptID) -> Reservation? {
+    func reserve(connection: UUID, attempt: PairingAttemptID, requiresOutputHold: Bool = false) -> Reservation? {
         lock.withLock {
             guard let window, window.state == .open, now().rawMicroseconds < window.expiresAt.rawMicroseconds,
-                  owner == nil || owner == connection else { return nil }
-            let reservation = Reservation(window: window.id, connection: connection, attempt: attempt)
+                  owner == nil || owner == connection,
+                  !requiresOutputHold || outputReady else { return nil }
+            let reservation = Reservation(
+                window: window.id, connection: connection, attempt: attempt,
+                requiresOutputHold: requiresOutputHold, outputGeneration: outputGeneration, holdID: holdID
+            )
             reservations.insert(reservation)
             return reservation
         }
@@ -106,7 +125,10 @@ final class PairingInitAuthorization: @unchecked Sendable {
         lock.withLock {
             guard reservations.remove(reservation) != nil, let window, window.id == reservation.window,
                   window.state == .open, now().rawMicroseconds < window.expiresAt.rawMicroseconds,
-                  owner == nil || owner == reservation.connection, admission() else { return false }
+                  owner == nil || owner == reservation.connection,
+                  !reservation
+                      .requiresOutputHold || (outputReady && reservation.outputGeneration == outputGeneration && reservation.holdID == holdID),
+                  admission() else { return false }
             owner = reservation.connection
             committed.insert(reservation)
             return true

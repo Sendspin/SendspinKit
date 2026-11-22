@@ -61,14 +61,27 @@ actor PairingWindowRuntime {
     private let lifetime: Duration
     private var expiryTask: Task<Void, Never>?
     private(set) var window: PairingWindowSnapshot?
-    private(set) var hold: PairingOutputHoldSnapshot?
+    private(set) var hold: PairingOutputHoldSnapshot? {
+        didSet { synchronizeInitOutputAuthorization() }
+    }
+
     private var owner: UUID?
     private var attempts: Set<Lease> = []
     private var emittingRounds: Set<Lease> = []
     private var committedEmittingRounds: Set<PairingInitAuthorization.Reservation> = []
-    private var internalBarriersReady = false
+    private var internalBarriersReady = false {
+        didSet { synchronizeInitOutputAuthorization() }
+    }
+
     private var outputParticipants: [UUID: PairingOutputParticipant] = [:]
-    private var outputGeneration: UInt64 = 0
+    private var outputGeneration: UInt64 = 0 {
+        didSet { synchronizeInitOutputAuthorization() }
+    }
+
+    private func synchronizeInitOutputAuthorization() {
+        initAuthorization.updateOutput(generation: outputGeneration, hold: hold, ready: internalBarriersReady)
+    }
+
     private var dynamicOffered = false
     #if DEBUG
         private var holdWillPublish: (@Sendable (PairingOutputHoldSnapshot) -> Void)?
@@ -104,6 +117,7 @@ actor PairingWindowRuntime {
             }
             return
         }
+        internalBarriersReady = false
         let previousOffered = dynamicOffered
         let previousRetained = retainedAttemptHold
         if !offered, initAuthorization.hasCommittedAttempts {
@@ -115,6 +129,7 @@ actor PairingWindowRuntime {
             hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
         }
         outputGeneration &+= 1
+        internalBarriersReady = false
         if participantHold != nil {
             for participant in outputParticipants.values {
                 participant.close(participantHold)
@@ -142,6 +157,7 @@ actor PairingWindowRuntime {
             }
         } catch {
             guard authority(), outputGeneration == transitionGeneration else { throw error }
+            internalBarriersReady = false
             dynamicOffered = previousOffered
             retainedAttemptHold = previousRetained
             outputGeneration &+= 1
@@ -169,9 +185,20 @@ actor PairingWindowRuntime {
     }
 
     func removeOutputParticipant(_ id: UUID) {
+        internalBarriersReady = false
         outputParticipants.removeValue(forKey: id)
         outputGeneration &+= 1
         internalBarriersReady = false
+        if participantHold != nil {
+            outputReleaseTask = Task {
+                do {
+                    try await synchronizeOutputParticipants()
+                } catch {
+                    outputFailure = error
+                    internalBarriersReady = false
+                }
+            }
+        }
     }
 
     func openWithOutputBarriers() async throws -> PairingWindowID {
@@ -208,6 +235,11 @@ actor PairingWindowRuntime {
             }
             guard outputGeneration == generation, participantHold == currentHold else { continue }
             outputFailure = nil
+            let becameReady = !internalBarriersReady && currentHold != nil
+            internalBarriersReady = currentHold != nil
+            if becameReady, !outputParticipants.isEmpty {
+                eventSource.publish(.outputHoldChanged(hold))
+            }
             return
         }
     }
@@ -286,7 +318,7 @@ actor PairingWindowRuntime {
     func reserveInit(connection: UUID, attempt: PairingAttemptID, requiresOutputHold: Bool) -> PairingInitAuthorization.Reservation? {
         expireIfDue()
         guard !requiresOutputHold || (internalBarriersReady && hold?.acknowledged == true) else { return nil }
-        return initAuthorization.reserve(connection: connection, attempt: attempt)
+        return initAuthorization.reserve(connection: connection, attempt: attempt, requiresOutputHold: requiresOutputHold)
     }
 
     func beginDynamicRound(_ reservation: PairingInitAuthorization.Reservation) -> Bool {

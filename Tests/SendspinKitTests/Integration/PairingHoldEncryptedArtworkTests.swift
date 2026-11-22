@@ -52,6 +52,14 @@ struct PairingHoldEncryptedArtworkTests {
         #expect(client.currentArtwork == nil)
         #expect(retained.allSatisfy { !$0.isValid })
         let hold = try #require(await client.pairingOutputHold)
+        var heldEvents: [ClientEvent] = []
+        let eventStream = client.events()
+        let eventConsumer = Task { @MainActor in
+            for await event in eventStream {
+                heldEvents.append(event)
+            }
+        }
+        defer { eventConsumer.cancel() }
         try await client.acknowledgePairingOutputSuppressed(hold.id)
         for index in 0 ..< 4 {
             try await sendArtwork(server, channel: index, value: 2)
@@ -75,6 +83,8 @@ struct PairingHoldEncryptedArtworkTests {
         #expect(client.currentMetadata == nil)
         #expect(client.currentControllerState == nil)
         #expect(client.currentGroup == nil)
+        #expect(heldEvents.isEmpty)
+        eventConsumer.cancel()
         try await client.cancelPairingWindow(window)
         try #require(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Held title 2" } })
         #expect(client.currentControllerState?.volume == 2)

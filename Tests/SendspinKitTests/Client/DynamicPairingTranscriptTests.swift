@@ -81,15 +81,17 @@ private func makeDynamicTestSession(
     windowLifetime: Duration = .seconds(300),
     nonceBOverride: Data? = nil,
     pairingHandshakeHashOverride: Data? = nil,
-    pairingScalarBOverride: Data? = nil
+    pairingScalarBOverride: Data? = nil,
+    output: (any AudioOutput)? = nil,
+    player: Bool = false
 ) async throws -> DynamicTestSession {
     let pairingPsk = Psk.generate()
     let resolvedStore: any PairingRecordStore = store ?? InMemoryPairingRecordStore(pairingPsk: pairingPsk)
     let client = try SendspinClient(
         identity: .generate(),
         name: "Dynamic Pairing Test Client",
-        roles: primary ? [.playerV1, .controllerV1] : [],
-        playerConfig: primary ? PlayerConfiguration(
+        roles: primary || player ? [.playerV1, .controllerV1] : [],
+        playerConfig: primary || player ? PlayerConfiguration(
             bufferCapacity: 65_536,
             supportedFormats: [AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16)],
             volumeMode: .none,
@@ -107,7 +109,7 @@ private func makeDynamicTestSession(
         nonceBOverride: nonceBOverride,
         pairingHandshakeHashOverride: pairingHandshakeHashOverride,
         pairingScalarBOverride: pairingScalarBOverride,
-        audioOutputFactory: { _, _ in NoOpAudioOutput() }
+        audioOutputFactory: { _, _ in output ?? NoOpAudioOutput() }
     )
     let transport = MockTransport()
     let server = MockNoiseServer(transport: transport, psk: .sentinel)
@@ -790,6 +792,136 @@ struct PairingWindowTests {
 @MainActor
 @Suite("Pairing final fences", .timeLimit(.minutes(1)))
 struct PairingFinalFenceTests {
+    @Test("production barriers and host acknowledgement are both required", arguments: [false, true])
+    func productionReadinessRequiresBothBarriers(hostFirst: Bool) async throws {
+        let output = SelectivePCMOutput()
+        let session = try await makeDynamicTestSession(output: output, player: true)
+        if hostFirst {
+            await output.suspendSuppression()
+        }
+        let opening = Task { try await session.client.openPairingWindow() }
+        if hostFirst {
+            try #require(await waitUntil { await output.suppressionPaused })
+        } else {
+            _ = try await opening.value
+        }
+        let hold = try #require(await session.client.pairingOutputHold)
+        if hostFirst {
+            try await session.client.acknowledgePairingOutputSuppressed(hold.id)
+        }
+        try await activateDynamic(session.server)
+        _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        #expect(session.client.currentPairing?.code == nil)
+        let connection = try #require(session.client.connection)
+        #expect(await connection.pairingAttemptTask == nil)
+        if hostFirst {
+            await output.resumeSuppression()
+            _ = try await opening.value
+        } else {
+            try await session.client.acknowledgePairingOutputSuppressed(hold.id)
+        }
+        _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
+        let fixture = try dynamicFixture()
+        let reply = ServerPairInitMessage(payload: ServerPairInitPayload(nonceA: Base64URL.encode(dataFromHex(fixture.nonceA))))
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(reply), encoding: .utf8)))
+        try #require(await waitUntil { await MainActor.run { session.client.currentPairing?.code != nil } })
+        await session.client.close()
+    }
+
+    @Test("queued init requires the current joined participant barrier", arguments: [false, true])
+    func queuedInitRechecksJoinedBarrier(fails: Bool) async throws {
+        let session = try await makeDynamicTestSession(output: SelectivePCMOutput(), player: true)
+        let window = try await session.client.openPairingWindow()
+        let hold = try #require(await session.client.pairingOutputHold)
+        try await activateDynamic(session.server)
+        _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let connection = try #require(session.client.connection)
+        await connection.clockSyncTask?.cancel()
+        await connection.clockSyncTask?.value
+        let transport = session.server.transport
+        await transport.parkNextOutboundFrame()
+        let blocker = Task { try await connection.sendWrapped(ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: -1))) }
+        try #require(await waitUntil { await transport.isOutboundFrameParked })
+        try await session.client.acknowledgePairingOutputSuppressed(hold.id)
+        try #require(await waitUntil { await connection.pairingWindowReservation != nil })
+        let old = try #require(await connection.pairingWindowReservation)
+        try await connection.requireOutboundWaiters(1)
+        let barrier = AdmissionSuspensionGate()
+        let participantID = UUID()
+        let runtime = session.client.pairingWindowRuntime
+        let registration = Task {
+            try await runtime.registerOutputParticipant(participantID, participant: PairingOutputParticipant(
+                close: { _ in }, apply: { _ in
+                    await barrier.wait()
+                    if fails {
+                        throw PairingInitAuthorizationError.revoked
+                    }
+                }, complete: {}
+            ))
+        }
+        try #require(await waitUntil { await barrier.entered })
+        let pendingBefore = await session.server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
+        await transport.releaseOutboundFrame()
+        try await blocker.value
+        try #require(await waitUntil {
+            await session.server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count == pendingBefore + 1
+        })
+        #expect(await connection.pairingWindowReservation == nil)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        #expect(await connection.pairingAttemptTask == nil)
+        #expect(session.client.currentPairing?.code == nil)
+        #expect(!runtime.initAuthorization.isCommitted(old))
+        await barrier.release()
+        if fails {
+            await #expect(throws: PairingInitAuthorizationError.self) { try await registration.value }
+            #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+            #expect(await connection.pairingAttemptTask == nil)
+            await runtime.removeOutputParticipant(participantID)
+            try await runtime.awaitOutputTransition()
+        } else {
+            try await registration.value
+        }
+        _ = try await waitForClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        let fresh = try #require(await connection.pairingWindowReservation)
+        #expect(fresh != old)
+        #expect(runtime.initAuthorization.isCommitted(fresh))
+        #expect(!runtime.initAuthorization.isCommitted(old))
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1)
+        let fixture = try dynamicFixture()
+        let reply = ServerPairInitMessage(payload: ServerPairInitPayload(nonceA: Base64URL.encode(dataFromHex(fixture.nonceA))))
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(reply), encoding: .utf8)))
+        try #require(await waitUntil { await MainActor.run { session.client.currentPairing?.code != nil } })
+        try await session.client.cancelPairingWindow(window)
+        await runtime.removeOutputParticipant(participantID)
+        await session.client.close()
+        #expect(!runtime.initAuthorization.hasCommittedAttempts)
+        #expect(await runtime.hold == nil)
+    }
+
+    @Test("missing host acknowledgement stays pending through window expiry")
+    func productionMissingHostAcknowledgementExpiresWithoutCode() async throws {
+        let session = try await makeDynamicTestSession()
+        let window = try await session.client.openPairingWindow()
+        let hold = try #require(await session.client.pairingOutputHold)
+        try await activateDynamic(session.server)
+        _ = try await waitForClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let connection = try #require(session.client.connection)
+        #expect(await connection.pairingAttemptTask == nil)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        #expect(session.client.currentPairing?.code == nil)
+        await session.client.pairingWindowRuntime.expire(window)
+        try await session.client.pairingWindowRuntime.awaitOutputTransition()
+        #expect(await session.client.pairingWindow == nil)
+        #expect(await session.client.pairingOutputHold == nil)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        await #expect(throws: SendspinDeviceError.stalePairingOutputHold(hold.id)) {
+            try await session.client.acknowledgePairingOutputSuppressed(hold.id)
+        }
+        await session.client.close()
+    }
+
     @Test("unacknowledged current hold keeps dynamic attempt pending")
     func unacknowledgedHoldKeepsAttemptPending() async throws {
         let session = try await makeDynamicTestSession()
