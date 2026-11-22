@@ -128,6 +128,54 @@ struct PairingWindowRuntimeTests {
     }
 
     @MainActor
+    @Test("retained closed standalone client finishes existing and future pairing subscriptions")
+    func standaloneCloseFinishesEvents() async throws {
+        let client = try SendspinClient(identity: .generate(), name: "Terminal", roles: [])
+        let events = client.pairingEvents
+        _ = try await client.openPairingWindow()
+        await client.close()
+        var iterator = events.makeAsyncIterator()
+        #expect(await iterator.next() != nil)
+        #expect(await iterator.next() != nil)
+        #expect(await iterator.next() == .windowChanged(nil))
+        #expect(await iterator.next() == .outputHoldChanged(nil))
+        #expect(await iterator.next() == nil)
+        var late = client.pairingEvents.makeAsyncIterator()
+        #expect(await late.next() == nil)
+    }
+
+    @MainActor
+    @Test("cancelled host subscription recovers current state without stealing device or internal events")
+    func subscriptionsRecoverAcrossOwners() async throws {
+        let device = SendspinDevice.ephemeral()
+        let first = try SendspinClient(device: device, name: "First", roles: [], access: .pairedOnly)
+        let cancelledStream = first.pairingEvents
+        let cancelled = Task { for await _ in cancelledStream {} }
+        cancelled.cancel()
+        await cancelled.value
+        var durable = device.pairingEvents.makeAsyncIterator()
+        var internalObserver = device.pairingWindowRuntime.events.makeAsyncIterator()
+        let id = try await first.openPairingWindow()
+        let hold = try #require(await device.pairingOutputHold)
+        let window = try #require(await device.pairingWindow)
+        #expect(await durable.next() == .outputHoldChanged(hold))
+        #expect(await durable.next() == .windowChanged(window))
+        #expect(await internalObserver.next() == .outputHoldChanged(hold))
+        #expect(await internalObserver.next() == .windowChanged(window))
+        await first.close()
+        let second = try SendspinClient(device: device, name: "Second", roles: [], access: .pairedOnly)
+        var recovered = second.pairingEvents.makeAsyncIterator()
+        #expect(await recovered.next() == .outputHoldChanged(hold))
+        #expect(await recovered.next() == .windowChanged(window))
+        try await second.cancelPairingWindow(id)
+        #expect(await durable.next() == .windowChanged(nil))
+        #expect(await durable.next() == .outputHoldChanged(nil))
+        #expect(await recovered.next() == .windowChanged(nil))
+        #expect(await recovered.next() == .outputHoldChanged(nil))
+        await second.close()
+    }
+
+    @MainActor
     @Test("standalone gestures share only their client-owned runtime")
     func standaloneForwarding() async throws {
         let first = try SendspinClient(identity: .generate(), name: "First", roles: [])

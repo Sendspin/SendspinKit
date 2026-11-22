@@ -51,8 +51,11 @@ actor PairingWindowRuntime {
     enum Flow: Sendable { case staticCode, dynamicCode }
     enum End: Sendable { case cancelled, timeout, success }
 
-    nonisolated let events: AsyncStream<PairingDeviceEvent>
-    private let continuation: AsyncStream<PairingDeviceEvent>.Continuation
+    private nonisolated let eventSource = PairingDeviceEvents()
+    nonisolated var events: AsyncStream<PairingDeviceEvent> {
+        eventSource.subscribe()
+    }
+
     private let time: PairingWindowTime
     private let lifetime: Duration
     private var expiryTask: Task<Void, Never>?
@@ -66,12 +69,11 @@ actor PairingWindowRuntime {
     init(time: PairingWindowTime = PairingWindowTime(), lifetime: Duration = .seconds(300)) {
         self.time = time
         self.lifetime = lifetime
-        (events, continuation) = AsyncStream.makeStream()
     }
 
     deinit {
         expiryTask?.cancel()
-        continuation.finish()
+        eventSource.finish()
     }
 
     func open() -> PairingWindowID {
@@ -81,9 +83,9 @@ actor PairingWindowRuntime {
         owner = nil
         internalBarriersReady = false
         hold = PairingOutputHoldSnapshot(id: PairingOutputHoldID(), acknowledged: false)
-        continuation.yield(.outputHoldChanged(hold))
+        eventSource.publish(.outputHoldChanged(hold))
         window = PairingWindowSnapshot(id: id, expiresAt: expiresAt, state: .open, failedStaticAttempts: 0, failedDynamicRounds: 0)
-        continuation.yield(.windowChanged(window))
+        eventSource.publish(.windowChanged(window))
         let sleepUntil = time.sleepUntil
         expiryTask = Task { [weak self] in
             do { try await sleepUntil(expiresAt) } catch { return }
@@ -105,7 +107,7 @@ actor PairingWindowRuntime {
         guard let hold, hold.id == id else { throw SendspinDeviceError.stalePairingOutputHold(id) }
         guard !hold.acknowledged else { return }
         self.hold = PairingOutputHoldSnapshot(id: id, acknowledged: true)
-        continuation.yield(.outputHoldChanged(self.hold))
+        eventSource.publish(.outputHoldChanged(self.hold))
     }
 
     func admit(connection: UUID, requiresOutputHold: Bool) -> Lease? {
@@ -135,7 +137,7 @@ actor PairingWindowRuntime {
             id: window.id, expiresAt: window.expiresAt, state: exhausted ? .exhausted : .open,
             failedStaticAttempts: staticCount, failedDynamicRounds: dynamicCount
         )
-        continuation.yield(.windowChanged(self.window))
+        eventSource.publish(.windowChanged(self.window))
     }
 
     func end(_ lease: Lease, reason: End) {
@@ -178,6 +180,7 @@ actor PairingWindowRuntime {
             closeWindow()
         }
         releaseHoldIfUnused()
+        eventSource.finish()
     }
 
     private func expireIfDue() {
@@ -191,13 +194,13 @@ actor PairingWindowRuntime {
         expiryTask = nil
         window = nil
         owner = nil
-        continuation.yield(.windowChanged(nil))
+        eventSource.publish(.windowChanged(nil))
     }
 
     private func releaseHoldIfUnused() {
         guard window == nil, attempts.isEmpty, hold != nil else { return }
         internalBarriersReady = false
         hold = nil
-        continuation.yield(.outputHoldChanged(nil))
+        eventSource.publish(.outputHoldChanged(nil))
     }
 }
