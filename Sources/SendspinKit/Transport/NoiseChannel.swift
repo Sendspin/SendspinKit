@@ -103,10 +103,9 @@ struct NoiseChannel: ~Copyable {
         return frames
     }
 
-    /// Decrypt one wire frame. Returns the complete plaintext message
-    /// (`[type byte][payload]`) or `nil` while a fragmented message is still being
-    /// reassembled. Completion carries the final fragment's delivery stamp, independent
-    /// of when decryption runs. Every thrown error is terminal for the connection.
+    /// Decrypt one wire frame. Returns the complete `[type byte][payload]` message with the
+    /// final fragment's delivery stamp, or `nil` mid-reassembly. Every thrown error is
+    /// terminal for the connection.
     mutating func decryptFrame(_ frame: Data, receivedAt: PresentationInstant) throws -> (payload: Data, receivedAt: PresentationInstant)? {
         let plaintext = try transport.receive.decrypt(associatedData: Data(), ciphertext: frame)
         guard let frameType = plaintext.first else { throw NoiseError.malformedMessage }
