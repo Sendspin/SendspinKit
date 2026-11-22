@@ -113,6 +113,69 @@ struct DiscoveryOrderingTests {
         #expect(await discovery.isTerminated)
     }
 
+    @Test(arguments: [false, true])
+    func failedBrowserWithdrawsPublishedServiceBeforeReplacement(hasUnrelatedService: Bool) async throws {
+        let network = NetworkMock()
+        let discovery = network.discovery()
+        try await discovery.startDiscovery()
+        let oldBrowser = try network.browser()
+        await discovery.handleBrowseSnapshot(oldBrowser.snapshot([name: service]))
+        let oldResolution = try network.resolution()
+        await discovery.completeResolution(oldResolution, remoteEndpoint: remote("192.0.2.1"))
+        #expect(await discovery.sortedDiscoveries().map(\.serviceName) == [name])
+
+        await discovery.handleStateChange(.failed(.posix(.ENETDOWN)), epoch: oldBrowser.epoch)
+        #expect(await discovery.sortedDiscoveries().isEmpty)
+        #expect(await !(discovery.isTerminated))
+        let current = try network.browser()
+        let unrelatedName = "unrelated-service"
+        let unrelated = DiscoveryService(
+            endpoint: .service(name: unrelatedName, type: SendspinDefaults.serverServiceType, domain: "local.", interface: nil),
+            metadata: ["path": SendspinDefaults.webSocketPath]
+        )
+        await discovery.handleBrowseSnapshot(current.snapshot(hasUnrelatedService ? [unrelatedName: unrelated] : [:]))
+        #expect(await discovery.sortedDiscoveries().isEmpty)
+        if hasUnrelatedService {
+            try await discovery.completeResolution(network.resolution(), remoteEndpoint: remote("192.0.2.2"))
+        }
+        await discovery.handleBrowseSnapshot(oldBrowser.snapshot([name: service]))
+        await discovery.completeResolution(oldResolution, remoteEndpoint: remote("192.0.2.1"))
+        await discovery.handleStateChange(.failed(.posix(.ENETDOWN)), epoch: oldBrowser.epoch)
+        let replacementNames = hasUnrelatedService ? [unrelatedName] : []
+        #expect(await discovery.sortedDiscoveries().map(\.serviceName) == replacementNames)
+        #expect(network.browserCount == 2)
+        await discovery.stopDiscovery()
+        #expect(await discovery.sortedDiscoveries().isEmpty)
+        #expect(await discovery.isTerminated)
+
+        var snapshots: [[String]] = []
+        for await servers in await discovery.servers {
+            snapshots.append(servers.map(\.serviceName))
+        }
+        let expected = hasUnrelatedService
+            ? [[], [name], [], [], [unrelatedName], []]
+            : [[], [name], [], []]
+        #expect(snapshots == expected)
+    }
+
+    @Test
+    func stopWithdrawsPublishedServiceBeforeFinishingStream() async throws {
+        let network = NetworkMock()
+        let discovery = network.discovery()
+        try await discovery.startDiscovery()
+        let browser = try network.browser()
+        await discovery.handleBrowseSnapshot(browser.snapshot([name: service]))
+        try await discovery.completeResolution(network.resolution(), remoteEndpoint: remote("192.0.2.1"))
+        await discovery.stopDiscovery()
+        #expect(await discovery.sortedDiscoveries().isEmpty)
+        #expect(await discovery.isTerminated)
+        var snapshots: [[String]] = []
+        for await servers in await discovery.servers {
+            snapshots.append(servers.map(\.serviceName))
+        }
+        #expect(snapshots == [[], [name], []])
+    }
+
     @Test
     func replacedBrowserCannotRemovePublishOrRestartCurrentBrowser() async throws {
         let network = NetworkMock()

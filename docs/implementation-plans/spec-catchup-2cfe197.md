@@ -266,6 +266,31 @@ diagnostics are clean. The endpoint/path policy and ErrorRecovery host documenta
 unchanged. External interoperability is not run here; independent research remains separate.
 Stop for independent review of this correction; AC-10 remains partial and CHUNK11 unstarted.
 
+#### Discovery invalidation withdrawal coverage
+
+Re-review of `d5d27dcc` confirms `invalidateBrowser()` already clears `discoveries` and
+publishes an empty snapshot before restart or terminal stream finish. This checkpoint adds
+missing behavioral coverage rather than claiming a new production fix. The existing
+same-service replacement test remains, alongside `failedBrowserWithdrawsPublishedServiceBeforeReplacement`
+parameterized for an empty replacement snapshot and an unrelated-only replacement. Each starts
+with a resolved/published old service, asserts empty state immediately after failure, and checks
+the stream's empty withdrawal precedes replacement publication. Old browse/state/resolution
+callbacks cannot restore that service. Automatic restart remains nonterminal.
+`stopWithdrawsPublishedServiceBeforeFinishingStream` checks empty entries after explicit stop
+and the final empty snapshot before stream completion. Tests drain only after terminal stop,
+so missing publication produces bounded assertion failures rather than an indefinite wait.
+
+Temporarily omitting the existing discovery clear/empty-yield block compiles and fails twelve
+state/stream-order assertions in 0.001 s; the mutation is restored. No production code changes
+are needed. The first focused compile exposed missing actor-property awaits in the new tests;
+those accesses are corrected, and the focused seven-test ordering suite passes.
+
+Final timed/pipefail gates pass: two full runs (1310 tests in 141 suites; 1.427 s and 1.396 s),
+two strict-pool runs (same counts, zero issues; 2.175 s and 2.159 s), release build (14.22 s),
+all eight examples, full SwiftFormat lint and strict SwiftLint. Targeted production/test LSP
+diagnostics are clean. External interoperability is separate and not executed here; execution
+permission remains pending. Stop for independent re-review; AC-10 remains partial.
+
 ### 11. Rendered correction quality and disturbance tracking
 
 Owner: audio implementation chunk spanning `SyncCorrection.swift` (current symbol `CorrectionPlanner`; refer to this responsibility as the sync correction planner, not an assumed existing `SyncCorrectionPlanner` type), `AudioRenderState`, `AudioEngine`, and `AudioScheduler`. Depends on 4 and 7; integrate 9's held-time resumption. Keep the existing small frame correction strategy where it meets the requirements; do not rename/rebuild it merely to match a planning label.
