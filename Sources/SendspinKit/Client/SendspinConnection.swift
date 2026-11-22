@@ -475,6 +475,9 @@ actor SendspinConnection {
 
     /// Update the preferred player format and publish it in client/state.
     func setPreferredPlayerFormat(_ format: AudioFormatSpec?) async throws {
+        if let format {
+            try PlayerConfiguration.validateSampleRate(format.sampleRate)
+        }
         if let format, effectivePlayerFormats?.contains(format) != true {
             throw OutputFormatError.noMatchingFormat
         }

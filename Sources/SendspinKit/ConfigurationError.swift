@@ -88,7 +88,8 @@ extension ConfigurationError: LocalizedError {
         case let .invalidChannelCount(v):
             "Channel count must be between 1 and \(AudioFormatSpec.maxChannels), got \(v)"
         case let .invalidSampleRate(v):
-            "Sample rate must be between 1 and \(AudioFormatSpec.maxSampleRate) Hz, got \(v)"
+            "Sample rate: 1...\(AudioFormatSpec.maxSampleRate) Hz; player minimum: " +
+                "\(PlayerConfiguration.minimumSupportedSampleRate) Hz (PlayerConfiguration.minimumSupportedSampleRate); got \(v)"
         case let .unsupportedBitDepth(v):
             "Bit depth must be one of \(AudioFormatSpec.supportedBitDepths.sorted()), got \(v)"
         case .nonPositiveBufferCapacity:

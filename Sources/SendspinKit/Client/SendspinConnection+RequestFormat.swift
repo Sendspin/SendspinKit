@@ -21,11 +21,17 @@ extension SendspinConnection {
     /// Publish an application-selected player format in the full client/state snapshot.
     /// The server re-evaluates an active stream or remembers the preference for the next one.
     func setPlayerFormatPreference(codec: AudioCodec?, channels: Int?, sampleRate: Int?, bitDepth: Int?) async throws {
+        if let sampleRate {
+            try PlayerConfiguration.validateSampleRate(sampleRate)
+        }
         let target = try matchingEffectiveFormat(codec: codec, channels: channels, sampleRate: sampleRate, bitDepth: bitDepth)
         try await applyPlayerFormatPreference(target)
     }
 
     func applyPlayerFormatPreference(_ target: AudioFormatSpec?) async throws {
+        if let target {
+            try PlayerConfiguration.validateSampleRate(target.sampleRate)
+        }
         let previousPreference = preferredPlayerFormat
         let previousPending = pendingOutputFormatRequest
         let previousSuppression = automaticRequestsSuppressed

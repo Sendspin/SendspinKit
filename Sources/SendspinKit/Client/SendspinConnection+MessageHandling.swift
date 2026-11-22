@@ -1457,6 +1457,7 @@ extension SendspinConnection {
         // Validate format
         let format: AudioFormatSpec
         do {
+            try PlayerConfiguration.validateSampleRate(playerInfo.sampleRate)
             format = try AudioFormatSpec(
                 codec: codec,
                 channels: playerInfo.channels,

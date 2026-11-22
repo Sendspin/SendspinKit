@@ -170,6 +170,13 @@ let defaultHandshakeTimeout: Duration = .seconds(30)
 
 /// Configuration for player role
 public struct PlayerConfiguration: Sendable {
+    /// Lowest rate permitting one whole-frame correction within the sliding speed budget.
+    public static let minimumSupportedSampleRate = Int(ceil(1 / (CorrectionPlanner.defaultMaxSpeedCorrection * CorrectionPlanner.speedWindowSeconds)))
+
+    static func validateSampleRate(_ sampleRate: Int) throws(ConfigurationError) {
+        guard sampleRate >= minimumSupportedSampleRate else { throw .invalidSampleRate(sampleRate) }
+    }
+
     /// Buffer capacity in bytes
     public let bufferCapacity: Int
 
@@ -240,6 +247,9 @@ public struct PlayerConfiguration: Sendable {
     ) throws(ConfigurationError) {
         guard bufferCapacity > 0 else { throw .nonPositiveBufferCapacity }
         guard !supportedFormats.isEmpty else { throw .emptySupportedFormats }
+        for format in supportedFormats {
+            try Self.validateSampleRate(format.sampleRate)
+        }
         guard supportedFormats.contains(where: { $0.codec == .flac || $0.codec == .pcm }) else { throw .missingLosslessFormat }
         guard initialOutputDelayMs >= 0, initialOutputDelayMs <= maxOutputDelayMs else {
             throw .outputDelayOutOfRange(initialOutputDelayMs)

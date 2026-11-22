@@ -192,6 +192,7 @@ struct CorrectionPlanner {
     static let accuracyFloorUs: Int64 = 1_000
     static let defaultTargetSeconds: Double = 2.0
     static let defaultMaxSpeedCorrection: Double = 0.005
+    static let speedWindowSeconds: Double = 0.150
 
     /// Whole-frame corrections must fit even the window starting immediately before an event.
     static func minimumInterval(sampleRate: UInt32) -> UInt32 {
