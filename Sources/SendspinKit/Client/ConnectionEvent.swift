@@ -8,6 +8,8 @@ import Foundation
 ///
 /// The terminal event is `.disconnected(reason:)`, which completes the control stream.
 enum ConnectionEvent: Equatable {
+    case pairingPresentationRestored(SendspinConnection.ProjectionSnapshot)
+
     /// Server handshake completed, roles negotiated
     case serverConnected(ServerInfo)
 

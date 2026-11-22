@@ -37,6 +37,10 @@ final class ControlEventSink: Sendable {
         sink.enqueue(ControlEventReceipt(event: event, presentationValidity: presentationGate.receipt()))
     }
 
+    func enqueueRestoration(_ snapshot: SendspinConnection.ProjectionSnapshot, validity: SessionValidityToken) {
+        sink.enqueue(ControlEventReceipt(event: .pairingPresentationRestored(snapshot), presentationValidity: validity))
+    }
+
     func decrementDepth() {
         sink.decrementDepth()
     }

@@ -36,7 +36,7 @@ extension SendspinClient {
             if let side = pairingConnection {
                 dropPairingConnection(side)
             }
-        case .serverConnected, .audioOutputChanged, .outputFormatStatusChanged,
+        case .pairingPresentationRestored, .serverConnected, .audioOutputChanged, .outputFormatStatusChanged,
              .metadataReceived, .metadataCleared, .controllerStateUpdated,
              .controllerStateCleared, .colorStateUpdated, .colorStateCleared,
              .groupUpdated, .artworkStreamStarted, .visualizerStreamStarted,

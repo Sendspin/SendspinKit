@@ -497,15 +497,14 @@ public final class SendspinClient {
         currentCodecHeader = header
     }
 
+    @ObservationIgnored var pairingRestorationWillEnqueue: (@Sendable () async -> Void)?
     @ObservationIgnored var controlEventWillApply: (@Sendable () async -> Void)?
-    @ObservationIgnored var presentationRevision: UInt64 = 0
 
     func restorePairingPresentation() async {
         guard let receipt = pairingPresentationGate.receipt(), let connection else { return }
-        let revision = presentationRevision
-        let snapshot = await connection.projectionSnapshot()
-        guard self.connection === connection, receipt.isValid, presentationRevision == revision else { return }
-        applyPromotedProjection(snapshot, presentationValidity: receipt)
+        await pairingRestorationWillEnqueue?()
+        guard self.connection === connection, receipt.isValid, !isTerminated else { return }
+        await connection.enqueuePairingPresentationRestoration(validity: receipt)
     }
 
     func applyPairingPresentationHold() {
@@ -1398,8 +1397,12 @@ public final class SendspinClient {
     /// event to the public stream. Called per event by the drain
     /// task, which holds `self` only for the duration of the call.
     func applyConnectionEvent(_ receipt: ControlEventReceipt) {
-        presentationRevision &+= 1
         pairingPresentationGate.project(receipt.presentationValidity) { allowed in
+            if case let .pairingPresentationRestored(snapshot) = receipt.event {
+                guard allowed else { return }
+                applyPromotedProjection(snapshot, presentationAllowed: true)
+                return
+            }
             applyConnectionEvent(receipt.event, presentationAllowed: allowed)
         }
     }
@@ -1425,6 +1428,9 @@ public final class SendspinClient {
             }
         }
         switch event {
+        case .pairingPresentationRestored:
+            break
+
         case let .paired(snapshot):
             currentPairing = snapshot
             emitEvent(.paired(snapshot))

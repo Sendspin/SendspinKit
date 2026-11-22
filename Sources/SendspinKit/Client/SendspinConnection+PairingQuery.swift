@@ -10,7 +10,7 @@ extension SendspinConnection {
         let isPairingAttempt: Bool
     }
 
-    struct ProjectionSnapshot: Sendable {
+    struct ProjectionSnapshot: Sendable, Equatable {
         let serverId: String
         let activities: Set<Activity>
         let trustLevel: TrustLevel
@@ -62,6 +62,12 @@ extension SendspinConnection {
             .pending
         }
         return PairingAttemptSnapshot(id: id, peer: peer, phase: phase, code: dynamicPairingAttempt?.emission)
+    }
+
+    /// Capture and enqueue without suspension so later protocol updates follow the restoration.
+    func enqueuePairingPresentationRestoration(validity: SessionValidityToken) {
+        guard validity.isValid else { return }
+        controlSink.enqueueRestoration(projectionSnapshot(), validity: validity)
     }
 
     func projectionSnapshot() -> ProjectionSnapshot {

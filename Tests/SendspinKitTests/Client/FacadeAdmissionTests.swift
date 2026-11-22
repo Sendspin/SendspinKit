@@ -183,11 +183,10 @@ struct FacadeAdmissionTests {
         })
         client.pairingPresentationGate.transition(to: nil)
         await client.restorePairingPresentation()
-        #expect(client.currentMetadata?.title == "Latest protocol content")
+        #expect(client.currentMetadata == nil)
         client.controlEventWillApply = nil
         await gate.release()
-        try #require(await waitUntil { connection.controlSink.depth == 0 })
-        #expect(client.currentMetadata?.title == "Latest protocol content")
+        try #require(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Latest protocol content" } })
         try await sendTitle("Fresh content")
         try #require(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Fresh content" } })
         await client.disconnect()

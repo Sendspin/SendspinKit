@@ -536,6 +536,14 @@ Review of `9110bd0` found two transaction boundaries requiring correction. `setu
 
 Final verification: two full runs pass 1292 tests in 136 suites (1.427 s and 1.396 s), two strict-pool runs pass with zero issues (2.065 s and 2.064 s), release and all eight examples build, full SwiftFormat lint, strict SwiftLint, whitespace and all four changed-Swift-target diagnostics pass. No testing helpers remain. Logs use `/tmp/review9110-*` and `/tmp/sendspin-strictpool-review9110-final*`. Production `internalBarriersReady` remains false; the full authenticated all-channel matrix is still pending. Stop for independent re-review before enablement.
 
+## Ordered presentation restoration correction
+
+The encrypted public-window artwork regression exposed latest metadata restoration failing only in the concurrent full suite. Restoration no longer abandons its authoritative snapshot when unrelated queued receipts drain. The connection captures projection and enqueues one internal restoration receipt without suspension; earlier control receipts drain first, later protocol updates follow it, and the facade validates emitting owner and release-generation validity. No retry loop, public held-content replay, or readiness enablement is introduced.
+
+`PairingHoldEncryptedArtworkTests` covers all four raw artwork channels, retained invalidation, facade clearing and latest metadata/controller/group/color release state. Its cancellable diagnostic gates drain held receipts while restoration is suspended, require latest protocol restoration before fresh state, reject a queued restore after a replacement hold, and preserve an encrypted replacement connection. Restoring the old revision guard compiles and fails three assertions, including deterministic missing latest-held restoration. The mutation is removed. The earlier retry experiment remains removed.
+
+Two full runs pass 1294 tests in 137 suites; two strict-pool runs pass with zero issues (2.050 s and 2.083 s). Release and all eight examples build. Verification logs use `/tmp/restore-*` and `/tmp/sendspin-strictpool-restore-final*`. Full AC-09 software acceptance remains incomplete, production readiness stays false, and native/acoustic behavior remains unmeasured and permission-gated. The VisualizerClient host-clear/acknowledgement draft remains a separate uncommitted change.
+
 ## Completion gates and local-only discipline
 
 * Re-read endpoint spec sections and compare every matrix row with implemented behavior, tests or documented role exclusion. Rebase the plan if local main changes; never assume `4554968` remains current.
