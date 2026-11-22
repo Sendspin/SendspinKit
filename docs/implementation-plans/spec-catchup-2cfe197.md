@@ -215,7 +215,8 @@ validation, including failed/unresolved resolution and unknown TXT fields. Seven
 asserted obsolete scope stripping or invalid-path fallback; their safe-path/address cases move
 to the endpoint suite and their unsafe expectations are replaced with rejection/preservation.
 Existing manual transport tests continue to prove `wss` uses TLS, independently of mDNS policy.
-Removal invalidates pending resolution generations so a late callback cannot republish a service.
+Removal invalidates pending resolution generations. The callback-order correction below
+adds the browser-order and lifecycle admission needed for that guarantee across actor hops.
 
 `docs/discovery-and-host-policy.md` documents mDNS removal cancellation, persistent user/yield
 suppression, shutdown retry eligibility, plain-text rendering and privacy responsibilities.
@@ -237,6 +238,33 @@ catalog/environment setup investigation remains pending, not an established unav
 prerequisite. Scoped URL behavior is verified on the current macOS runtime, not every supported
 OS runtime. AC-09's accepted software/hardware-pending status is unchanged. CHUNK11 remains
 unstarted. The prior implementation attempt ended in a harness failure, not a test failure.
+
+#### Discovery callback-order correction
+
+Browser callbacks stamp complete snapshots synchronously before creating actor-hop tasks.
+A dedicated serial browser queue preserves callback delivery order; actor admission accepts
+only increasing sequence numbers in the active browser epoch. The whole snapshot is authoritative,
+including services whose earlier add callback has not entered the actor. Resolution publication
+requires the active epoch, current per-service generation and current snapshot membership.
+Browser invalidation clears snapshots, discoveries and pending resolves before automatic restart.
+Queued old-browser browse/state callbacks cannot affect its replacement. `stopDiscovery()` retains
+its existing terminal stream contract; automatic failure restart remains nonterminal.
+
+Five deterministic `DiscoveryOrderingTests` use internal browser/resolver seams without real DNS,
+sleeps or polling. They reverse stamped add/remove admission, skip an earlier retained-service
+snapshot, reverse old/new completion for an identical re-added service, and deliver browse/state/
+resolution work after stop and automatic restart. Assertions check resolution counts, current
+addresses, browser counts and termination state. Three compiled/restored mutations fail behavioral
+assertions: dropping the sequence guard (one issue), dropping the generation guard (one issue),
+and dropping browse lifecycle admission (three issues). This tests actor admission and publication;
+it does not simulate Network.framework's DNS resolution or prove every OS's callback implementation.
+
+Final timed/pipefail gates pass: two full runs of 1308 tests in 141 suites (1.438 s and 1.473 s),
+two strict-pool runs with the same counts and zero issues (2.086 s and 2.126 s), release build,
+all eight examples, full SwiftFormat lint and strict SwiftLint. Targeted production/test LSP
+diagnostics are clean. The endpoint/path policy and ErrorRecovery host documentation remain
+unchanged. External interoperability is not run here; independent research remains separate.
+Stop for independent review of this correction; AC-10 remains partial and CHUNK11 unstarted.
 
 ### 11. Rendered correction quality and disturbance tracking
 

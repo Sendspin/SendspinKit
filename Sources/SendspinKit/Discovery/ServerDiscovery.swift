@@ -12,6 +12,11 @@ public actor ServerDiscovery {
     /// Keyed by Bonjour service name — the canonical DNS-SD identity within a service type.
     private var discoveries: [String: DiscoveredServer] = [:]
     private var resolveGenerations: [String: UUID] = [:]
+    private var browserEpoch: UUID?
+    private var latestSequence: UInt64 = 0
+    private var browseServices: [String: DiscoveryService] = [:]
+    private var startBrowser: (@Sendable (DiscoveryCallbackSequence) -> Void)?
+    private var resolveService: (@Sendable (DiscoveryResolution) -> Void)?
 
     /// Marked `nonisolated(unsafe)` because it is accessed in `deinit` (non-isolated).
     /// `AsyncStream.Continuation` is thread-safe; `finish()` is safe to call from any context.
@@ -50,11 +55,29 @@ public actor ServerDiscovery {
         updateContinuation = continuation
     }
 
+    init(
+        startBrowser: @escaping @Sendable (DiscoveryCallbackSequence) -> Void,
+        resolveService: @escaping @Sendable (DiscoveryResolution) -> Void
+    ) {
+        var continuation: AsyncStream<[DiscoveredServer]>.Continuation?
+        servers = AsyncStream { continuation = $0 }
+        updateContinuation = continuation
+        self.startBrowser = startBrowser
+        self.resolveService = resolveService
+    }
+
     /// Start discovering servers.
     /// - Throws: ``TerminatedError`` if this instance has been permanently stopped.
     public func startDiscovery() throws {
-        guard browser == nil else { return }
+        guard browserEpoch == nil else { return }
         guard updateContinuation != nil else { throw TerminatedError() }
+        let callbacks = DiscoveryCallbackSequence()
+        browserEpoch = callbacks.epoch
+        latestSequence = 0
+        if let startBrowser {
+            startBrowser(callbacks)
+            return
+        }
 
         let parameters = NWParameters()
         parameters.includePeerToPeer = true
@@ -66,32 +89,21 @@ public actor ServerDiscovery {
         self.browser = browser
 
         browser.stateUpdateHandler = { [weak self] state in
-            Task { await self?.handleStateChange(state) }
+            Task { await self?.handleStateChange(state, epoch: callbacks.epoch) }
         }
 
-        browser.browseResultsChangedHandler = { [weak self] results, changes in
-            Task { await self?.handleBrowseResults(results, changes: changes) }
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            let snapshot = callbacks.snapshot(Self.services(from: results))
+            Task { await self?.handleBrowseSnapshot(snapshot) }
         }
 
-        browser.start(queue: .global(qos: .userInitiated))
+        browser.start(queue: DispatchQueue(label: "SendspinKit.discovery"))
     }
 
     /// Stop discovering servers.
     /// Finishes the ``servers`` stream — any `for await` loop consuming it will exit.
     /// This is terminal; create a new instance to browse again.
     public func stopDiscovery() {
-        browser?.cancel()
-        browser = nil
-        discoveries.removeAll()
-        resolveGenerations.removeAll()
-        for connection in pendingResolves {
-            connection.cancel()
-        }
-        pendingResolves.removeAll()
-        for task in resolveTimeoutTasks.values {
-            task.cancel()
-        }
-        resolveTimeoutTasks.removeAll()
         terminateStream()
     }
 
@@ -100,6 +112,7 @@ public actor ServerDiscovery {
     /// Finish the servers stream and nil out the continuation, making this
     /// discovery instance permanently unable to yield new results.
     private func terminateStream() {
+        invalidateBrowser()
         updateContinuation?.finish()
         updateContinuation = nil
     }
@@ -107,18 +120,18 @@ public actor ServerDiscovery {
     /// Return discoveries sorted by name for stable ordering.
     /// `Dictionary.values` has no guaranteed order, so sorting prevents
     /// unnecessary UI reloads from non-deterministic element shuffling.
-    private func sortedDiscoveries() -> [DiscoveredServer] {
+    func sortedDiscoveries() -> [DiscoveredServer] {
         discoveries.values.sorted { $0.name < $1.name }
     }
 
-    private func handleStateChange(_ state: NWBrowser.State) {
+    func handleStateChange(_ state: NWBrowser.State, epoch: UUID) {
+        guard browserEpoch == epoch, updateContinuation != nil else { return }
         switch state {
         case .ready:
             consecutiveFailures = 0
         case let .failed(error):
             Log.discovery.error("Browser failed: \(error)")
-            browser?.cancel()
-            browser = nil
+            invalidateBrowser()
 
             consecutiveFailures += 1
             guard consecutiveFailures < Self.maxConsecutiveFailures else {
@@ -140,36 +153,64 @@ public actor ServerDiscovery {
         }
     }
 
-    private func handleBrowseResults(_: Set<NWBrowser.Result>, changes: Set<NWBrowser.Result.Change>) {
-        for change in changes {
-            switch change {
-            case let .added(result):
-                resolveAndAdd(result)
+    private func invalidateBrowser() {
+        browserEpoch = nil
+        browser?.cancel()
+        browser = nil
+        browseServices.removeAll()
+        resolveGenerations.removeAll()
+        for connection in pendingResolves {
+            connection.cancel()
+        }
+        for task in resolveTimeoutTasks.values {
+            task.cancel()
+        }
+        pendingResolves.removeAll()
+        resolveTimeoutTasks.removeAll()
+        if !discoveries.isEmpty {
+            discoveries.removeAll()
+            updateContinuation?.yield([])
+        }
+    }
 
-            case let .removed(result):
-                removeServer(for: result)
+    private nonisolated static func services(from results: Set<NWBrowser.Result>) -> [String: DiscoveryService] {
+        var services: [String: DiscoveryService] = [:]
+        for result in results {
+            guard case let .service(name, _, _, _) = result.endpoint else { continue }
+            let metadata: [String: String] = if case let .bonjour(txt) = result.metadata {
+                txt.dictionary
+            } else {
+                [:]
+            }
+            services[name] = DiscoveryService(endpoint: result.endpoint, metadata: metadata)
+        }
+        return services
+    }
 
-            case .changed(old: _, new: let result, flags: _):
-                resolveAndAdd(result)
-
-            case .identical:
-                break
-
-            @unknown default:
-                break
+    func handleBrowseSnapshot(_ snapshot: DiscoverySnapshot) {
+        guard browserEpoch == snapshot.epoch, updateContinuation != nil, snapshot.sequence > latestSequence else { return }
+        latestSequence = snapshot.sequence
+        let previous = browseServices
+        browseServices = snapshot.services
+        for name in previous.keys where snapshot.services[name] == nil {
+            resolveGenerations.removeValue(forKey: name)
+            discoveries.removeValue(forKey: name)
+        }
+        updateContinuation?.yield(sortedDiscoveries())
+        for (name, service) in snapshot.services where previous[name] != service {
+            let resolution = DiscoveryResolution(epoch: snapshot.epoch, generation: UUID(), name: name, service: service)
+            resolveGenerations[name] = resolution.generation
+            if let resolveService {
+                resolveService(resolution)
+            } else {
+                resolveAndAdd(resolution)
             }
         }
     }
 
-    private func resolveAndAdd(_ result: NWBrowser.Result) {
-        guard case let .service(name, type, domain, interface) = result.endpoint else {
-            return
-        }
-
-        let generation = UUID()
-        resolveGenerations[name] = generation
-        // Create a temporary connection to resolve the service endpoint to host:port
-        let descriptor = NWEndpoint.service(name: name, type: type, domain: domain, interface: interface)
+    private func resolveAndAdd(_ resolution: DiscoveryResolution) {
+        let name = resolution.name
+        let descriptor = resolution.service.endpoint
         let connection = NWConnection(to: descriptor, using: .tcp)
         let connectionID = ObjectIdentifier(connection)
         pendingResolves.append(connection)
@@ -178,7 +219,7 @@ public actor ServerDiscovery {
             switch state {
             case .ready:
                 Task {
-                    await self?.extractServerInfo(from: connection, result: result, name: name, generation: generation)
+                    await self?.completeResolution(resolution, remoteEndpoint: connection.currentPath?.remoteEndpoint)
                     connection.cancel()
                 }
             case .failed:
@@ -232,13 +273,15 @@ public actor ServerDiscovery {
         return txtName
     }
 
-    private func extractServerInfo(from connection: NWConnection, result: NWBrowser.Result, name: String, generation: UUID) {
-        guard case .service = result.endpoint, resolveGenerations[name] == generation,
-              case let .bonjour(txtRecord) = result.metadata,
+    func completeResolution(_ resolution: DiscoveryResolution, remoteEndpoint: NWEndpoint?) {
+        let name = resolution.name
+        guard browserEpoch == resolution.epoch, updateContinuation != nil,
+              resolveGenerations[name] == resolution.generation,
+              browseServices[name] == resolution.service,
               let server = Self.resolvedServer(
                   serviceName: name,
-                  remoteEndpoint: connection.currentPath?.remoteEndpoint,
-                  metadata: txtRecord.dictionary
+                  remoteEndpoint: remoteEndpoint,
+                  metadata: resolution.service.metadata
               )
         else { return }
 
@@ -258,15 +301,6 @@ public actor ServerDiscovery {
             port: endpoint.port,
             metadata: metadata
         )
-    }
-
-    private func removeServer(for result: NWBrowser.Result) {
-        guard case let .service(name, _, _, _) = result.endpoint else { return }
-
-        resolveGenerations.removeValue(forKey: name)
-        if discoveries.removeValue(forKey: name) != nil {
-            updateContinuation?.yield(sortedDiscoveries())
-        }
     }
 
     /// Callers should call stopDiscovery() before releasing. The cancel/finish
