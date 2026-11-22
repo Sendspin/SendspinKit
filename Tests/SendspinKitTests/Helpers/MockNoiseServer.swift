@@ -29,6 +29,12 @@ actor MockNoiseServer {
     /// The decrypted inner payload of Noise message 2 (spec: the literal `{}`).
     private(set) var message2Payload: Data?
     private(set) var decryptedMessages: [Data] = []
+    var clockSyncTime: ManualClockSyncTime?
+
+    func setClockSyncTime(_ time: ManualClockSyncTime) {
+        clockSyncTime = time
+    }
+
     private var nextClientMessageIndex = 0
     private var readbackTask: Task<Void, Never>?
 

@@ -156,6 +156,7 @@ extension SendspinConnection {
     func handleRehandshake(_ message: NoiseHandshakeMessage) async {
         guard !rehandshakeInProgress else { return }
         rehandshakeInProgress = true
+        retireClockBurst()
         var candidateLease: PairingRecordProtectionLease?
         do {
             let candidates = try await candidateProvider()
@@ -450,6 +451,7 @@ extension SendspinConnection {
             }
             if completedRehandshake {
                 rehandshakeInProgress = false
+                retireClockBurst()
             }
             controlSink.enqueue(.serverActivated(activities: activities, activeRoles: activeRoles))
             if nextActivities.contains(.pairing), message.payload.pairing?.method == PairMethod.pairingPsk {
@@ -477,10 +479,15 @@ extension SendspinConnection {
                 bypassRehandshakeGate: awaitingRehandshakeActivation
             )
             if awaitingRehandshakeActivation {
-                awaitingRehandshakeActivation = false
-                rehandshakeInProgress = false
+                resumeClockAfterRehandshake()
             }
         }
+    }
+
+    private func resumeClockAfterRehandshake() {
+        awaitingRehandshakeActivation = false
+        rehandshakeInProgress = false
+        retireClockBurst()
     }
 
     func admitPairingAttempt() {
@@ -1257,6 +1264,11 @@ extension SendspinConnection {
         _ message: ServerTimeMessage,
         clientReceived: Int64
     ) async {
+        guard !rehandshakeInProgress, clockBurst.receive(message, clientReceived: clientReceived) else { return }
+        clockSyncWake.continuation.yield(())
+    }
+
+    func applyClockSample(_ message: ServerTimeMessage, clientReceived: Int64) async {
         await clock.processServerTime(
             clientTransmitted: message.payload.clientTransmitted,
             serverReceived: message.payload.serverReceived,

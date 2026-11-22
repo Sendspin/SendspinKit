@@ -186,7 +186,7 @@ struct NonPlayerRoleAlignmentTests {
             initialVisualizerState: requested,
             scheduleNow: { 100 }
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )

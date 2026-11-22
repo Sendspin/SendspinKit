@@ -35,6 +35,28 @@ extension SendspinConnection {
         await transport.disconnect()
     }
 
+    func sendClockRequest() async throws {
+        let generation = clockBurst.generation
+        await acquireOutboundSlot()
+        defer { releaseOutboundSlot() }
+        try Task.checkCancellation()
+        guard generation == clockBurst.generation, !rehandshakeInProgress,
+              lifecycle == .running, !outboundFailed,
+              let transmitted = clockBurst.beginRequest(now: clockSyncNow()) else { return }
+        let start = clockBurst.started
+        try await sendWrappedInOutboundSlot(
+            ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: transmitted)),
+            requireRunningLifecycle: true
+        )
+        guard generation == clockBurst.generation else { return }
+        clockBurst.sentCountAfterSuccessfulSend()
+        if let start, clockSyncNow() - start > ClockSyncBurstStateMachine.startInterval {
+            // A blocked transport/FIFO cannot satisfy the start-spacing bound.
+            // Keep actual sends and immediately start the next burst when complete.
+            Log.client.warning("Clock burst delayed by outbound transport or scheduling")
+        }
+    }
+
     func sendWrapped(
         _ message: some Codable & Sendable,
         bypassRehandshakeGate: Bool = false,

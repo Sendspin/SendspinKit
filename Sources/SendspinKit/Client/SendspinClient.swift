@@ -166,6 +166,8 @@ public final class SendspinClient {
     var outboundTransportFactory: @Sendable (URL) -> any ClientDialingTransport
     var audioOutputFactory: @Sendable (PlayerConfiguration, (@Sendable (AudioOutputTransition) -> Void)?) -> any AudioOutput = AudioEngine
         .makeProductionOutput
+    @ObservationIgnored var clockSyncNow: @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() }
+    @ObservationIgnored var clockSyncSleep: @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) }
     let sessionNegotiationHook: @Sendable () async -> Void
     private var audioOutputCapabilityTask: Task<Void, Never>?
     var audioOutputSnapshotSequence: UInt64 = 0
@@ -909,6 +911,8 @@ public final class SendspinClient {
             requiredLeadTimeMs: playerConfig?.requiredLeadTimeMs ?? defaultRequiredLeadTimeMs,
             minBufferMs: playerConfig?.minBufferMs ?? defaultMinBufferMs,
             clock: clockSync,
+            clockSyncNow: clockSyncNow,
+            clockSyncSleep: clockSyncSleep,
             engine: audioEngine
         )
         // No suspension occurs between the re-check above and this install.

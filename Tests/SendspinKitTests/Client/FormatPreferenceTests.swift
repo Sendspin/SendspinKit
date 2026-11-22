@@ -237,6 +237,7 @@ struct FormatPreferenceTests {
     private func connect(_ client: SendspinClient) async throws -> MockNoiseServer {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted

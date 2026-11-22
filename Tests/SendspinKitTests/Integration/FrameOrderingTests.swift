@@ -465,6 +465,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -517,6 +518,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -572,6 +574,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -634,6 +637,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -692,6 +696,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -749,6 +754,7 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted

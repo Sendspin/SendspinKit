@@ -81,37 +81,73 @@ extension SendspinConnection {
         }
     }
 
-    /// Clock sync loop: continuous background sampling.
-    /// Cancellation-cooperative via Task.sleep.
+    /// Replies and chosen deadlines advance one connection-owned burst at a time.
     func clockSyncLoop() async {
-        var sampleCount: UInt32 = 0
-        while !Task.isCancelled {
-            // Send client/time samples. The clock sync itself is handled by
-            // processServerTime in the message loop. This loop just keeps the
-            // sampling going with the tuned double-tap cadence: first 2 samples
-            // ~10ms apart (for quick filter initialization), then 1s steady-state.
-            do {
-                let now = MonotonicClock.nowMicroseconds()
-                try await sendWrapped(ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: now)))
-                sampleCount = sampleCount &+ 1
-            } catch {
-                // The re-handshake gate rejects sends transiently — sampling must
-                // resume once the exchange completes. Only a terminal teardown
-                // (which sets shuttingDown) ends the loop.
-                if shuttingDown || lifecycle != .running {
-                    break
+        let wake = clockSyncWake
+        await withTaskCancellationHandler {
+            var iterator = wake.stream.makeAsyncIterator()
+            while !Task.isCancelled {
+                clockSyncDeadlineTask?.cancel()
+                clockSyncDeadlineTask = nil
+                guard !rehandshakeInProgress else {
+                    guard await iterator.next() != nil else { break }
+                    continue
                 }
+                clockBurst.expire(now: clockSyncNow())
+                if clockBurst.isComplete, let best = clockBurst.complete() {
+                    await applyClockSample(best.message, clientReceived: best.received)
+                }
+                if clockBurst.canSend,
+                   clockBurst.started != nil || clockSyncNow() >= clockBurst.nextStart {
+                    do {
+                        try await sendClockRequest()
+                    } catch {
+                        if Task.isCancelled || lifecycle != .running {
+                            break
+                        }
+                    }
+                    if clockBurst.pendingT1 == nil, !rehandshakeInProgress {
+                        armClockDeadline(clockSyncNow() + 1)
+                    }
+                }
+                if let deadline = clockBurst.deadline {
+                    armClockDeadline(deadline)
+                } else if clockBurst.started == nil, !rehandshakeInProgress {
+                    armClockDeadline(clockBurst.nextStart)
+                }
+                guard await iterator.next() != nil else { break }
             }
-
-            // First two samples 10 ms apart so the filter's count==1→2
-            // branch fires quickly (that branch initializes drift from the
-            // finite difference between the first two samples); then relax
-            // to a 1-second cadence.
-            let delay: Duration = sampleCount < 2
-                ? .milliseconds(10)
-                : .seconds(1)
-            try? await Task.sleep(for: delay)
+            clockSyncDeadlineTask?.cancel()
+            clockSyncDeadlineTask = nil
+            clockBurst.reset()
+        } onCancel: {
+            wake.continuation.finish()
         }
+    }
+
+    func armClockDeadline(_ deadline: Int64) {
+        clockSyncDeadlineTask?.cancel()
+        let generation = clockBurst.generation
+        let sleep = clockSyncSleep
+        clockSyncDeadlineTask = Task { [weak self] in
+            do {
+                try await sleep(deadline)
+                try Task.checkCancellation()
+                await self?.clockDeadlineReached(generation: generation)
+            } catch {}
+        }
+    }
+
+    func clockDeadlineReached(generation: UInt64) {
+        guard generation == clockBurst.generation else { return }
+        clockSyncWake.continuation.yield(())
+    }
+
+    func retireClockBurst() {
+        clockBurst.reset()
+        clockSyncDeadlineTask?.cancel()
+        clockSyncDeadlineTask = nil
+        clockSyncWake.continuation.yield(())
     }
 
     /// Report drain: consume engine reports and translate to control events.

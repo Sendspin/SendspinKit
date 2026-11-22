@@ -20,6 +20,8 @@ final class EstablishedConnectionFixture {
 func makeEstablishedConnection(
     transport suppliedTransport: MockTransport? = nil,
     clock: any ClockSyncProtocol = ClockSynchronizer(),
+    clockSyncNow: @escaping @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() },
+    clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
     activities: Set<Activity> = [.playback],
     activeRoles: Set<VersionedRole> = [.playerV1],
     psk: Psk = .sentinel,
@@ -130,6 +132,8 @@ func makeEstablishedConnection(
         requiredLeadTimeMs: requiredLeadTimeMs,
         minBufferMs: minBufferMs,
         clock: clock,
+        clockSyncNow: clockSyncNow,
+        clockSyncSleep: clockSyncSleep,
         engine: directEngine
     )
     if startConnection {

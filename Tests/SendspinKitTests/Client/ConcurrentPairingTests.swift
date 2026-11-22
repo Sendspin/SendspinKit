@@ -267,6 +267,7 @@ struct ConcurrentPairingTests {
     private func admitPairingSide(to client: SendspinClient) async throws -> MockNoiseServer {
         let transport = MockTransport()
         let side = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: side)
         async let accepted: Void = client.acceptConnection(transport)
         try await side.beginAdmission(name: "Pairing Side")
         try await sendDynamicPairingActivation(to: side)

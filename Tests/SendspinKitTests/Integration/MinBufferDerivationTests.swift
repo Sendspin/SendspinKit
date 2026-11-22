@@ -24,7 +24,7 @@ struct MinBufferDerivationTests {
             clock: MockClockSynchronizer(offset: 0, drift: 0),
             minBufferMs: 1
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
@@ -64,7 +64,7 @@ struct MinBufferDerivationTests {
             clock: MockClockSynchronizer(offset: 0, drift: 0),
             minBufferMs: 7
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
@@ -118,7 +118,7 @@ struct MinBufferDerivationTests {
         let fixture = try await makeEstablishedConnection(
             clock: MockClockSynchronizer(offset: 0, drift: 0), requiredLeadTimeMs: lead, minBufferMs: 1
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
@@ -146,7 +146,7 @@ struct MinBufferDerivationTests {
     @Test("fragmented audio is measured once after Noise reassembly")
     func fragmentedAudioArrivalMeasurementUsesCompletedMessage() async throws {
         let fixture = try await makeEstablishedConnection(clock: MockClockSynchronizer(offset: 0, drift: 0), minBufferMs: 1)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )

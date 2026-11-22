@@ -37,8 +37,7 @@ struct SendspinConnectionTests {
         await connection.start()
 
         // Sync the clock so audio chunks pass the pre-sync gate and reach the engine.
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
+        await connection.establishTestClockSync()
 
         // Inject stream/start, then a real binary audio frame.
         try await transport.injectText(streamStartJSON(codec: "pcm"))
@@ -108,8 +107,7 @@ struct SendspinConnectionTests {
         }
 
         await connection.start()
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
+        await connection.establishTestClockSync()
         try await transport.injectText(streamStartJSON())
 
         // Positive control: a chunk emitted while the token is still valid reaches the
@@ -514,38 +512,36 @@ struct SendspinConnectionTests {
         let connection = try await makeConnectionWithClockAndTransport(clock, transport)
         await connection.start()
 
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        let sampleTimestamps: [
-            (clientTransmitted: Int64, serverReceived: Int64, serverTransmitted: Int64)
-        ] = [
-            (now, now + 100, now + 200),
-            (now + 1_000, now + 1_100, now + 1_200),
-            (now + 2_000, now + 2_100, now + 2_200)
-        ]
+        var sampleTimestamps: [(clientTransmitted: Int64, serverReceived: Int64, serverTransmitted: Int64)] = []
 
         // Bracket the arrival window in the MONOTONIC domain (the connection stamps
         // clientReceived via MonotonicClock.nowMicroseconds()). A stale/constant stamp
         // would fall outside this bracket.
         let monoBefore = MonotonicClock.nowMicroseconds()
 
-        for (clientTx, serverRx, serverTx) in sampleTimestamps {
+        for _ in 0 ..< ClockSyncBurstStateMachine.requestCount {
+            try #require(await waitUntil { await connection.clockBurst.pendingT1 != nil })
+            let clientTx = try #require(await connection.clockBurst.pendingT1)
+            sampleTimestamps.append((clientTx, clientTx + 1, clientTx + 1))
             let json = try serverTimeJSON(
-                clientTransmitted: clientTx, serverReceived: serverRx, serverTransmitted: serverTx
+                clientTransmitted: clientTx, serverReceived: clientTx + 1, serverTransmitted: clientTx + 1
             )
             await transport.injectText(json)
+            try #require(await waitUntil { await connection.clockBurst.pendingT1 != clientTx })
         }
 
-        let recorded = await clock.waitForRecordedSamples(count: sampleTimestamps.count)
+        let recorded = await clock.waitForRecordedSamples(count: 1)
         let monoAfter = MonotonicClock.nowMicroseconds()
 
         #expect(
-            recorded.count == sampleTimestamps.count,
-            "All server/time frames should be delivered in receipt order, got \(recorded.count) of \(sampleTimestamps.count)"
+            recorded.count == 1,
+            "A completed burst must deliver exactly one selected sample"
         )
 
-        for (index, (_, serverRx, serverTx)) in sampleTimestamps.enumerated() {
-            guard index < recorded.count else { break }
-            let sample = recorded[index]
+        for (index, sample) in recorded.enumerated() {
+            let selected = try #require(sampleTimestamps.first { $0.serverReceived == sample.serverReceived })
+            let serverRx = selected.serverReceived
+            let serverTx = selected.serverTransmitted
 
             #expect(
                 sample.serverReceived == serverRx,
@@ -747,8 +743,7 @@ struct SendspinConnectionTests {
         #expect(chunksEnqueuedPreSync == 0, "Pre-sync chunk must NOT be enqueued to the engine")
 
         // Sync the clock, then inject a post-sync chunk.
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
+        await connection.establishTestClockSync()
         try await server.sendEncrypted(audioChunkFrame(index: 1))
 
         #expect(
@@ -780,13 +775,11 @@ struct SendspinConnectionTests {
 
         await connection.start()
 
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now + 1_000, serverReceived: now + 1_100, serverTransmitted: now + 1_200))
+        await connection.completeTestClockBurst()
 
         // Poll for both snapshots instead of assuming a fixed span is enough; under
         // parallel load the second can land well after 100ms.
-        let expectedSnapshots = 2
+        let expectedSnapshots = 1
         #expect(
             await waitUntil {
                 await output.recordedCalls.count(where: { $0 == "updateTimeSnapshot()" }) >= expectedSnapshots
@@ -912,12 +905,7 @@ struct SendspinConnectionTests {
         await output.setForcedStartThrow(StartError())
 
         await connection.start()
-        let now = MonotonicClock.nowMicroseconds()
-        try await transport.injectText(serverTimeJSON(
-            clientTransmitted: now,
-            serverReceived: now,
-            serverTransmitted: now
-        ))
+        await connection.establishTestClockSync()
         #expect(
             await waitForSentMessage(ofType: ClientStateMessage.typeString, on: transport),
             "first synchronization should send the initial client/state"
@@ -1057,8 +1045,7 @@ struct SendspinConnectionTests {
 
         await connection.start()
         // Sync the clock so chunks pass the gate and reach the engine.
-        let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        try await transport.injectText(serverTimeJSON(clientTransmitted: now, serverReceived: now + 100, serverTransmitted: now + 200))
+        await connection.establishTestClockSync()
         try await transport.injectText(streamStartJSON())
         try await Task.sleep(nanoseconds: 50_000_000)
 

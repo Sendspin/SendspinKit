@@ -135,11 +135,25 @@ func connectClient(
 ) async throws -> MockNoiseServer {
     let transport = MockTransport()
     let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
     async let accepted: Void = client.acceptConnection(transport)
     try await mock.establishSession(activities: activities, activeRoles: activeRoles)
     try await accepted
     try await waitForState(client, expected: .connected, timeout: .seconds(3))
     return mock
+}
+
+@MainActor
+func installTestClockSync(_ client: SendspinClient, via mock: MockNoiseServer) async {
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
 }
 
 /// Poll until the client reaches the expected connection state.
@@ -161,11 +175,8 @@ func waitForState(
 
 /// Drive a connected client to `isClockSynced == true`.
 ///
-/// Injects two well-formed `server/time` responses whose `clientTransmitted`
-/// is sampled from the client's own monotonic clock. The RTT gate sees
-/// `clientReceived - clientTransmitted` (a sub-millisecond test latency), so
-/// both samples are accepted; the filter reaches `isSynchronized` (count >= 2)
-/// on the second, at which point `handleServerTime` flips `isClockSynced`.
+/// Answers actual sequential clock requests with stamped encrypted replies and
+/// advances virtual time between bursts until the existing filter reports sync.
 ///
 /// Without this, `handleAudioChunk` drops every chunk before sync, so no
 /// `.chunk` command ever reaches the engine.
@@ -175,25 +186,40 @@ func establishClockSync(
     via mock: MockNoiseServer,
     timeout: Duration = .seconds(3)
 ) async throws {
-    // Inject fresh samples until sync establishes, not a fixed two-shot: each
-    // sample's RTT is measured from its injection-time stamp to processing, and
-    // under suite load that lag can exceed the synchronizer's 100ms RTT gate,
-    // silently rejecting the sample. Re-stamping until two land keeps the
-    // helper deterministic on a loaded machine.
     let deadline = ContinuousClock.now + timeout
+    let time = try #require(await mock.clockSyncTime)
+    var answered: Set<Int64> = []
+    var burstStart: Int64?
     while !client.isClockSynced {
+        let requests = await mock.sentTextMessages.compactMap { data -> Int64? in
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["type"] as? String == ClientTimeMessage.typeString,
+                  let payload = object["payload"] as? [String: Any] else { return nil }
+            return payload["client_transmitted"] as? Int64
+        }
+        for transmitted in requests where !answered.contains(transmitted) {
+            if answered.count.isMultiple(of: ClockSyncBurstStateMachine.requestCount) {
+                burstStart = transmitted
+            }
+            answered.insert(transmitted)
+            time.advance(to: max(time.now, transmitted + 2))
+            let json = try serverTimeJSON(clientTransmitted: transmitted, serverReceived: transmitted + 1, serverTransmitted: transmitted + 1)
+            var plaintext = Data([NoiseFrameType.json])
+            plaintext.append(Data(json.utf8))
+            try await mock.sendEncrypted(
+                plaintext,
+                receivedAt: [PresentationInstant(rawMicroseconds: time.now + MonotonicClock.epochAnchorMicroseconds)]
+            )
+        }
+        if !answered.isEmpty, answered.count.isMultiple(of: ClockSyncBurstStateMachine.requestCount), let burstStart,
+           time.now < burstStart + ClockSyncBurstStateMachine.startInterval {
+            time.advance(to: burstStart + ClockSyncBurstStateMachine.startInterval)
+        }
         guard ContinuousClock.now < deadline else {
-            Issue.record("Timed out waiting for isClockSynced; clock sync was not established")
+            Issue.record("Timed out waiting for matched clock bursts")
             return
         }
-        let now = client.getCurrentMicroseconds()
-        try await mock.injectText(serverTimeJSON(
-            clientTransmitted: now,
-            serverReceived: now,
-            serverTransmitted: now
-        ))
-        // Let the frame loop process this server/time before sampling the next.
-        try await Task.sleep(for: .milliseconds(20))
+        await Task.yield()
     }
 }
 
@@ -291,6 +317,11 @@ private func acceptCompeting(
     let activities = activities ?? (connectionReason == .discovery ? [] : [.playback])
     let transport = MockTransport()
     let mock = MockNoiseServer(transport: transport, staticKey: .init(), psk: psk)
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
     async let accepted: Void = client.acceptConnection(transport)
     try await mock.establishSession(activities: activities, activeRoles: activeRoles)
     try await accepted
@@ -1087,6 +1118,11 @@ struct ClientIntegrationTests {
 
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
+        let time = ManualClockSyncTime()
+        time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+        client.clockSyncNow = { time.now }
+        client.clockSyncSleep = { try await time.sleep(until: $0) }
+        await mockB.setClockSyncTime(time)
         async let accepted: Void = client.acceptConnection(transportB)
         try await mockB.beginAdmission(name: "Test Server")
 

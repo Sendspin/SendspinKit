@@ -88,6 +88,7 @@ struct NextFrameTests {
 
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
         try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted

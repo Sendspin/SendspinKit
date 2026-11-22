@@ -77,6 +77,11 @@ actor SendspinConnection {
     /// Clock-sync sender task. Starts when the message loop begins after handoff
     /// and is cancelled on teardown.
     var clockSyncTask: Task<Void, Never>?
+    var clockBurst = ClockSyncBurstStateMachine()
+    let clockSyncNow: @Sendable () -> Int64
+    let clockSyncSleep: @Sendable (Int64) async throws -> Void
+    let clockSyncWake = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    var clockSyncDeadlineTask: Task<Void, Never>?
 
     // Protocol-intent gates for inbound stream data. Internal so same-module
     // SendspinConnection extensions can split implementation across files; the
@@ -327,6 +332,8 @@ actor SendspinConnection {
         requiredLeadTimeMs: Int = defaultRequiredLeadTimeMs,
         minBufferMs: Int = defaultMinBufferMs,
         clock: any ClockSyncProtocol = ClockSynchronizer(),
+        clockSyncNow: @escaping @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() },
+        clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
         engine: AudioEngine
     ) {
         self.transport = transport
@@ -407,6 +414,8 @@ actor SendspinConnection {
         derivedMinBufferMs = minBufferMs
         lastPublishedMinBufferMs = minBufferMs
         self.clock = clock
+        self.clockSyncNow = clockSyncNow
+        self.clockSyncSleep = clockSyncSleep
         audioEngine = engine
     }
 

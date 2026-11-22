@@ -208,7 +208,7 @@ struct BinaryGateIntegrationTests {
         #expect(await values.count == 0)
 
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: now, serverReceived: now, serverTransmitted: now)),
             clientReceived: now
         )
@@ -255,7 +255,7 @@ struct BinaryGateIntegrationTests {
         )))
         try await fixture.connection.publishClientState()
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: now, serverReceived: now, serverTransmitted: now)),
             clientReceived: now
         )
@@ -297,7 +297,7 @@ struct BinaryGateIntegrationTests {
         )))
         try await fixture.connection.publishClientState()
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: now, serverReceived: now, serverTransmitted: now)),
             clientReceived: now
         )
@@ -336,7 +336,7 @@ struct BinaryGateIntegrationTests {
         )))
         try await fixture.connection.publishClientState()
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: now, serverReceived: now, serverTransmitted: now)),
             clientReceived: now
         )
@@ -368,7 +368,7 @@ struct BinaryGateIntegrationTests {
         )))
         try await fixture.connection.publishClientState()
         let now = Int64(Date().timeIntervalSince1970 * 1_000_000)
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: now, serverReceived: now, serverTransmitted: now)),
             clientReceived: now
         )

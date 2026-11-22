@@ -60,6 +60,7 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.beginAdmission()
         try await server.sendActivation()
@@ -258,6 +259,7 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -365,6 +367,7 @@ struct SendspinClientTests {
             return values
         }
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -542,6 +545,7 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -603,6 +607,7 @@ struct SendspinClientTests {
         let baselineSnapshots = await provider.snapshotCount
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.respondToHandshake()
         try await server.sendJSON(#"{"type":"server/hello","payload":{"name":"Output Capability Test"}}"#)
@@ -696,6 +701,7 @@ struct SendspinClientTests {
         let transport = MockTransport()
         let events = client.events()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -1103,6 +1109,7 @@ struct SendspinClientTests {
     private func connectOutputClient(_ client: SendspinClient) async throws -> MockTransport {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
