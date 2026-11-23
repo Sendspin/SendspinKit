@@ -122,9 +122,10 @@ channel. These preferences can be changed while connected and apply to the activ
 - `setVisualizerPreference(_:)` publishes visualizer preferences, and empty `types` disables requested visualizer data.
 - Controller calls throw `controllerStateUnavailable` before the first controller state or `controllerCommandUnsupported` when its latest `supported_commands` excludes the command.
 - Parameterless `PairingPresentation.speaker` and `.displayAndSpeaker` require host-provided speech, with `PairingCodeEmission.languages` supplying the language priority list.
-- `openPairingWindow(for:)` is the operator gesture that resets the device-wide emitted-round budget, including while a window is open.
-- `ClientEvent.pairingAttemptSuperseded` clears the superseded attempt's UI without reporting an operator abort.
-- `cancelPairing(attemptID:)` also accepts `pairingWindow.attemptID` to close authorization after its attempt ends.
+- `openPairingWindow()` asynchronously returns a `PairingWindowID` without requiring an attempt; `cancelPairingWindow(_:)` cancels that authorization window.
+- `ClientEvent.pairingAttemptSuperseded` identifies superseded attempt UI without reporting an operator abort.
+- `cancelPairing(attemptID:)` cancels only that attempt, not its device-owned authorization window.
+- Dynamic pairing requires acknowledgement of the current output hold only after the host clears all retained server-driven presentation and externally committed audio through its final submission barrier.
 
 ### Group membership and external sources
 
@@ -142,42 +143,63 @@ makes the client available again but does not automatically rejoin its previous 
 
 ## Pairing codes
 
-Pairing-code flows are app-facing setup hooks. Declare the code presentation your device supports
-with the client's `pairing: PairingPresentation` parameter, then
-listen to `SendspinClient.events()` for `ClientEvent.pairingCodeChanged(_:)`,
-`ClientEvent.pairingAttemptEnded(_:)`, and `ClientEvent.paired(_:)`. Each event carries a
-`PairingAttemptSnapshot`; keep its `id` with the UI state that displayed its code.
+Declare supported presentation with the client's `pairing: PairingPresentation` parameter.
+Subscribe independently to `device.pairingEvents` **before** opening a window; each access creates
+an ordered subscription with current-state replay. Device events are separate from the client's
+attempt events. `pairingWindow` and `pairingOutputHold` are snapshots, not observable UI bindings;
+update host UI from `.windowChanged` and `.outputHoldChanged`.
 
-- Dynamic pairing emits a `PairingCodeEmission` with `format == .digits` and a contiguous six-digit
-  `payload`, or with `format == .qrCode` and a complete version-one `SP:1` `payload`. Display or
-  speak the value from the app; presentation grouping and QR image generation remain app
-  responsibilities. A `nil` `code` clears any displayed code.
-- Call `try await client.openPairingWindow(for: snapshot.id)` from the app's physical-gesture or
-  equivalent operator-confirmation hook. It records operator consent, resets the emitted-round budget,
-  and returns without waiting for pairing to finish.
-- Cancel only the attempt represented by the ID captured with the rendered snapshot:
+The following adapter requires an application callback; it does not supply a clearing implementation:
 
-  ```swift
-  // `renderedPairing` is the immutable snapshot captured by the UI row/button.
-  let displayedAttemptID = renderedPairing?.id
-  if let displayedAttemptID {
-      do {
-          try await client.cancelPairing(attemptID: displayedAttemptID)
-      } catch SendspinClientError.stalePairingAttempt {
-          // The displayed attempt ended; do not retarget a newer attempt.
-      }
-  }
-  ```
+```swift
+@MainActor
+func observePairingHolds(
+    device: SendspinDevice,
+    clearHostOutput: @escaping @MainActor () async throws -> Void
+) -> Task<Void, Error> {
+    let events = device.pairingEvents // Subscribe before the operator opens a window.
+    return Task { @MainActor in
+        for await event in events {
+            if case let .outputHoldChanged(hold) = event, let hold {
+                try await clearHostOutput()
+                guard await device.pairingOutputHold?.id == hold.id else { continue }
+                try await device.acknowledgePairingOutputSuppressed(hold.id)
+            }
+        }
+    }
+}
 
-  `PairingAttemptID` is opaque. A retry retains its ID; a later activation receives a new one.
-  `client.currentPairing` retains the latest terminal snapshot until another attempt starts.
-  `client.pairingWindow` is the observable authorization window for that attempt and becomes `nil`
-  when it expires or closes; its `expiresAt` is UI state, not a trust assertion.
-  `snapshot.peer.id` is unverified while `snapshot.peer.trustLevel == .none`; only successful
-  pairing establishes `.user` trust. The authorization window is operator consent, not server trust.
-  Handle terminal `snapshot.phase` values such as
-  `.ended(.pairingCodeMismatch)`, `.ended(.userCancelled)`, `.ended(.attemptTimeout)`, and
-  `.ended(.methodNotSupported)` as outcomes rather than assuming cancellation succeeded.
+// In the operator's gesture handler, after installing the observer:
+// let windowID = try await device.openPairingWindow()
+// Later, to cancel that authorization: try await device.cancelPairingWindow(windowID)
+```
+
+The **required host callback** must block new server-driven submissions while held, clear every
+retained text, image, color, controller and visualization surface (not just the pairing code),
+and stop/reset externally committed audio, awaiting its callbacks through the host's final
+submission barrier before returning. Minimal UI-clearing pseudocode is: enter the renderer's
+submission barrier; mark server output held; empty scheduled frames, displayed text/images/colors
+and view-model caches; stop and drain external audio; commit the cleared UI; leave the barrier.
+On hold release, resume only current valid content, not a saved backlog. This is app-specific
+pseudocode, not a library method; an empty callback or automatic acknowledgement is unsafe.
+The adapter's task must remain owned by the host, and errors require handling rather than ignoring.
+See [device pairing windows](docs/api-migration-pairing-windows.md) and
+`Examples/VisualizerClient` for a host that clears its actual retained presentation.
+
+Dynamic emissions contain six contiguous digits or a complete version-one `SP:1` QR payload.
+Presentation grouping, QR rendering and speech belong to the host. Listen to `client.events()` for
+attempt/code/terminal events, retain the rendered `PairingAttemptID`, and check an emission's
+`isValid` immediately before presentation under the same submission barrier. Withdraw displayed or
+spoken codes when the attempt changes or ends. `cancelPairing(attemptID:)` targets only that attempt;
+never retarget a stale UI action to a newer attempt.
+
+Windows belong to the device across sequential client owners and disconnects. A standalone client
+provides the same APIs within its own lifetime. Attempt timeout or cancellation does not close a
+window; fifth static and twentieth dynamic failures exhaust it without closing it. A fresh operator
+opening replaces the window and counters; success closes its own window. Expiry prevents new init
+but preserves a committed attempt and any required hold. Static-only windows need no host hold
+acknowledgement. Unverified peer identity and operator consent are not server trust; successful
+pairing establishes `.user` trust.
 
 Static pairing uses `pairing: .staticCode` with an eight-digit code provisioned on the device via
 `SendspinDevice.open(storage:staticCode:)`. The host must provision and persist a device-unique
@@ -262,8 +284,9 @@ session ends; it never creates an unbounded producer queue.
 Use `PresentationClock` and `PresentationInstant` for scheduling. A frame is eligible only while
 `frame.eligibilityForScheduling(at: clock.now)` is true; after sleeping until its presentation
 instant, capture a fresh instant and call `frame.isValid` immediately before submitting it to the
-view model or display tick. `isValid` checks stream generation only, so a due frame can remain valid;
-its deadline is a scheduling decision, not a lifetime check. Do not convert presentation instants
+view model or display tick. `isValid` includes stream/session lifetime, selective-clear receipt
+validity and presentation suppression; a due frame can remain valid because its scheduling deadline
+is not itself a lifetime check. Do not convert presentation instants
 through wall clock time or draw a frame early. See `Examples/VisualizerClient` for a bounded SwiftUI
 consumer; a display-link submission is not a guarantee about screen-photon timing.
 
@@ -305,10 +328,10 @@ All codecs output normalized int32 PCM for consistent pipeline processing.
 
 SendspinKit uses a Kalman filter for clock synchronization and timestamp-based audio scheduling:
 
-- **Clock Sync** — Full 2D covariance Kalman filter with adaptive forgetting, drift SNR gating, and RTT floor
-- **AudioScheduler** — Priority queue of audio chunks sorted by playback time
-- **Playback Window** — Configurable tolerance for network jitter (default +/-50ms)
-- **Sync Correction** — Frame-level drop/insert to maintain alignment without audible glitches
+- **Clock Sync** — Sequential bursts select the measurement with the lowest strictly positive `max_error`, retaining its receive timestamp, then update the specified time filter.
+- **AudioScheduler** — Priority queue of audio chunks sorted by playback time.
+- **Playback Window** — Configurable tolerance for network jitter (default +/-50ms).
+- **Sync Correction** — Bounded frame-level drop/insert correction, verified in deterministic rendered-frame software tests; native timing and acoustic quality remain separate measurements.
 
 A successful command API call means that SendspinKit accepted and sent the encrypted command. It is
 not a server acknowledgement and is not evidence that application audio has started, completed, or
@@ -322,6 +345,17 @@ convergence: the new timing takes effect as the retimed pipeline reaches the dow
 Keep this distinction when measuring synchronization or presenting completion UI.
 
 ## Documentation
+
+Migration and integration guides:
+- [Transport receive timestamps and manual positive/negative compile fixture](Tests/CompileFixtures/README.md)
+- [Device pairing windows and host output acknowledgement](docs/api-migration-pairing-windows.md)
+- [Partial clears, mandatory visualizer timestamps and retained-value validity](docs/api-migration-partial-clears.md)
+- [Player sample-rate boundary (at least 1334 Hz)](docs/api-migration-player-sample-rates.md)
+- [Discovery, plain-text rendering and host reconnect policy](docs/discovery-and-host-policy.md)
+
+Kit has no built-in source role or custom client-to-server stream execution. An arbitrary
+`VersionedRole` advertises an identifier, not an executable handler; only supported built-in role
+handlers run. Do not advertise unsupported source capability or infer custom JSON/binary dispatch.
 
 API documentation is available via DocC. Build it locally with:
 

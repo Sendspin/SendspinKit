@@ -46,15 +46,9 @@ exhaustively over `ClientEvent` on purpose — add the missing case, not a `defa
   anything above them shifts, and the spec is moving fast. Reference by stable name instead: the
   symbol, the message type, or the spec's section heading (e.g. "the player role's `client/state`
   player object").
-- Comments explain the non-obvious *why*, not the bug's history. A fix's narrative belongs in the
-  commit message or CHANGELOG; the comment should be what a maintainer needs to avoid
-  reintroducing the problem. Two filters that catch most bad comments:
-  - **Past tense is a smell.** "They disagreed 3 vs 2", "this used to spin forever" describe code
-    that no longer exists. State the invariant in the present: "both must use the count
-    `prepare()` primes".
-  - **Would it go on every declaration of this kind?** If the comment explains why something is
-    *normal* (a test that needs no hardware, a function that returns what it says), it is noise.
-    Comment the exception, not the default.
+- Comments state enduring, non-obvious constraints in the present tense. Put fix history in
+  commits or CHANGELOG; omit narration of ordinary behavior. Markdown guidance follows the same
+  rule: concise contracts, explicit evidence limits, and no duplicated checkpoint history.
 
 ## Sendspin Spec
 - We aim to be a 100%-compliant Sendspin client, which means conforming to the spec at https://www.sendspin-audio.com/spec/

@@ -11,18 +11,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Player catalogs require FLAC or PCM and report `missingLosslessFormat` otherwise.
 - `requireCurrentOutput` reports `noMatchingLosslessFormat` when its output-filtered catalog contains neither FLAC nor PCM.
 - `PairingPresentation.speaker` and `.displayAndSpeaker` are parameterless and require host-provided speech.
+- Custom transports supply monotonic `receivedAt` metadata on every text/binary frame; untimed construction is unavailable.
+- Partial-clear events carry the server-clock cutoff; retained audio, artwork and visualizer values require final-submission validity checks. Visualizer data requires its wire timestamp.
+- Pairing windows use attempt-free async opening and `PairingWindowID` cancellation. Dynamic offering requires host acknowledgement of the current output hold after all host-retained presentation and external audio clear.
+- Player catalogs accept sample rates at or above 1334 Hz; lower rates cannot satisfy the supported correction contract.
 
 ### Added
 - `ServerErrorReason` and `SendspinClientError.connectionRefused(_:)` expose unauthenticated setup refusals for diagnostics.
 - `ClientEvent.pairingAttemptSuperseded(_:)` identifies an attempt replaced or abandoned by server activation.
-- `cancelPairing(attemptID:)` accepts `pairingWindow.attemptID` to close a surviving window and end its current attempt.
+- Independent `pairingEvents` subscriptions expose device window and output-hold transitions across sequential client owners.
 - `setVisualizerPreference(_:)` publishes dynamic visualizer preferences.
 - Controller command errors distinguish `controllerStateUnavailable` from `controllerCommandUnsupported`.
 
 ### Changed
 - Queue buffers are sized by duration so pipeline depth no longer depends on bit depth or sample rate.
 - `PairingCodeEmission.languages` supplies the server's language priority list for host-provided speech.
-- `openPairingWindow(for:)` resets the emitted-round budget with one operator gesture, including an already-open window.
+- `openPairingWindow()` replaces device authorization and counters with a fresh operator gesture; attempt cancellation and disconnect preserve the window.
+- Clock synchronization uses reply-driven sequential bursts, the best strictly positive error measurement and the normative time filter.
+- Initial active-player state waits for the first accepted clock sample; availability remains an independent host policy.
+- Authenticated wire validation enforces envelope, UTF-8, bounds, fragmentation and binary-header rules while ignoring inactive role objects before typed decoding.
 
 ### Removed
 - Server-supplied digit audio descriptors, packs, clips, binary handling, and `PairingCodeEmission.digitAudioPack` are absent.
@@ -44,9 +51,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - New-key application messages wait for `server/activate` during re-handshake.
 - Every activation uses the host's shared unpaired-access policy.
 - Pairing PSK init includes the pairing index and remains adjacent to finalize under one outbound acquisition.
-- CPace round numbers are attempt-local and the device-wide budget counts only emitted dynamic codes.
+- CPace round numbers are attempt-local; the authorizing device window counts failed dynamic confirmations and outstanding emitted rounds when attempts end.
 - Dynamic attempts send one `client/pair-init` and wait for the server's next round after `client/pair-retry`.
-- Static pairing windows survive attempt timeout and supersession and close on success, five failed confirmations, disconnect, operator cancellation, or expiry.
+- Device pairing windows survive attempt timeout, supersession and disconnect. Five static failures or twenty dynamic failures exhaust without closing; window cancellation revokes authorization, while expiry preserves committed attempts.
+- Every admissible activation arbitrates against both admitted sessions; primary disconnect preserves and promotes a surviving session without stale setup replay.
+- Server-initiated WebSocket upgrades reject any Origin header before admission. Discovery validates destinations and paths, preserves scoped IPv6 URLs and withdraws invalidated resolutions; manual TLS URLs remain supported.
+- Partial clears retain earlier receipts and stream format while invalidating discarded receipts and trimming replacement overlap at final audio submission.
+- Rendered correction uses bounded cadence and disturbance recovery across supported rates; deterministic software evidence does not establish native acoustic quality.
 - Superseding pairing activations replace attempt state without disconnecting or persisting an abandoned PSK.
 - Only client abort opens the silent-discard interval, which ends at the next activation; other pairing sequence violations close silently.
 - Active player configuration updates preserve buffered audio and identical announcements preserve the timeline.

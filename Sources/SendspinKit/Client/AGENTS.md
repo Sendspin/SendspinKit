@@ -62,8 +62,8 @@ for SwiftUI.
   without clearing a newer owner.
   Competing handshakes use one provisional slot; the first activation has an absolute deadline of
   the smaller of the configured timeout and thirty seconds. Unsupported-method retries after the
-  first activation use the ordinary phase timeout. The future device-wide pairing window is separate
-  from this client-owned admission lifetime.
+  first activation use the ordinary phase timeout. Device-owned pairing windows outlive disconnect
+  and sequential client leases; they are separate from client-owned admission lifetime.
 - **Activation admission:** long-term PSKs admit empty or playback activities; pairing PSKs and
   Sentinel also admit pairing and combined playback/pairing, with playback requiring unpaired access.
   Adding pairing does not quiesce playback; omitted roles persist subject to the session's rules.
