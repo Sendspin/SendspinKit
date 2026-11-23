@@ -36,6 +36,75 @@ Root and Client `AGENTS.md` instructions apply. Preserve facade → connection �
 * Pairing windows and their lifetime/failure state live on `SendspinConnection`, and teardown closes them. Dynamic pairing can start from its stored round budget without a window. No all-output hold is established by those paths. `selectPairingLongTermPsk` simply calls `Psk.generate()`.
 * Kit has built-in identifiers and implementations for player, metadata, controller, artwork, visualizer, and color, but no built-in source capture/encode/stream implementation or source support-object builder. Arbitrary `VersionedRole` strings are accepted by configuration: that is not source implementation. Catch-up must not silently introduce source or advertise it as supported.
 
+## Authoritative final disposition
+
+This section supersedes historical **gap**, **partial**, **incomplete**, **pending review** and
+**unstarted** status statements below; those checkpoints remain as implementation/review history.
+The parent accepts all eleven implementation chunks as software. The acceptance criteria retain
+their detailed evidence requirements under “Acceptance Criteria”; acceptance is not a claim of
+measured hardware timing, acoustic compliance or unsupported role execution.
+
+| Criterion | Final status | Accepted scope / remaining boundary |
+| --- | --- | --- |
+| AC-01 | Accepted — software | Mandatory transport receive stamps, final-fragment propagation and arrival placement. |
+| AC-02 | Accepted — software | Ignore irrelevant role JSON before decoding; enforce playback data gates. |
+| AC-03 | Accepted — software | Strict envelope, UTF-8, fixed bounds, binary and fragmentation validation. |
+| AC-04 | Accepted — software | Normative time filter and sequential best-positive-error bursts. |
+| AC-05 | Accepted — software | First accepted sample gates active-player initial state; availability remains independent. |
+| AC-06 | Accepted — software | Every admissible activation, two-session arbitration, survivor promotion and disconnect ownership. |
+| AC-07 | Accepted — software only | Timestamped selective clears, receipt validity and continuous timeline; native hardware timing remains unmeasured. |
+| AC-08 | Accepted — software | Device-lifetime windows, exhaustion, attempt/window cancellation and reserved-key safety. |
+| AC-09 | Accepted — software only | Internal suppression barriers plus current-hold host acknowledgement; native timing/acoustic suppression remains unmeasured. |
+| AC-10 | Accepted — software with bounded interop | Origin/discovery/host policy and the interop results below; older-OS Origin/scoped-URL runtime behavior remains unverified. |
+| AC-11 | Accepted — software only | Deterministic rendered correction and disturbance recovery at supported rates ≥1334 Hz; native timing/acoustics remain unmeasured. |
+| AC-12 | Accepted — software/public documentation | Breaking APIs and exhaustive example switches; only `TransportMetadata.swift` has the documented manual positive/negative compile fixture. |
+
+### Final requirement-matrix dispositions
+
+The original matrix below records the initial audit, not current open work. Every row has one of
+these final dispositions; server-only and unsupported scope are not client compliance waivers.
+
+| Matrix rows (by substantive delta) | Final disposition |
+| --- | --- |
+| Normative spec versus implementation guide | Retained: final spec is authoritative. |
+| Plain text; mDNS transport and safe destinations; browser upgrade protection; reconnect policy | Accepted software and documented host responsibilities (AC-10); no hidden reconnect loop. Older-OS Origin/scoped-URL runtime checks remain unverified. |
+| Multiple-server admission | Accepted software (AC-06), including every activation and survivor disconnect correction. |
+| Initial unavailable state, availability meaning | Accepted software (AC-05). |
+| Burst clock synchronization and normative filter; receive timestamp placement | Accepted software (AC-01, AC-04). |
+| Unknown fields/messages and fixed bounds; inactive JSON role objects; binary inactive-role and shared-ID rules; empty binary / ID0 JSON / short binaries; fragmentation and receiver limits; friendly names, device info, hello envelope; pair-pending text; group identity and metadata bounds; player ranges / command behavior; playback activity gate | Accepted software (AC-02, AC-03); arbitrary identifiers do not install handlers. |
+| Partial stream/clear; player format continuity and baseline codecs; player lead and buffer accounting | Accepted software/retained behavior (AC-07); server codec/catalog and scheduling obligations remain server-only. Native rendering timing is not measured. |
+| Playback correction quality | Accepted software (AC-11) within advertised sample-rate boundary; no acoustic claim. |
+| Pairing methods, token and reused keys; dynamic window and all-output security hold; window ownership, exhaustion, round limits | Accepted software (AC-08, AC-09); hosts must clear retained presentation and external audio before current-hold acknowledgement. |
+| Same server must pair on its existing connection; prioritize server control over unsent role data; pause, leave, stream lifecycle; server pairing UX and per-attempt limit | Server-only obligations; retained client ordering/lifecycle and existing-session behavior tested. |
+| Source and custom client-to-server streams | Explicit unsupported scope: no built-in source or custom stream execution; `VersionedRole` is an identifier, not a handler. |
+
+### Final evidence boundaries and open verification
+
+Interoperability evidence is pinned to Kit `c434c8f`, spec `2cfe197`, conformance `aea8bc4`
+and Python `756eb2d`: **15 pass, 0 fail, 1 unverifiable (framing)**. Legacy cases are outside the
+current spec. FLAC/Opus payloads are encoded, not decoded; PCM is received as raw chunks, not
+rendered. The C++ participant is a **client** only; a C++ server is not run. These results do not
+establish native audio quality. The conformance test-fixture flake is being fixed separately;
+its resolution is pending notification and is not claimed here.
+
+The historical 180-second hang has no confirmed code cause. User-reported memory pressure is a
+possible explanation, not a diagnosis; investigate again if it recurs rather than extending the
+historical chase. Release library build passes; release test compilation depends on DEBUG-only
+hooks and is a known compile limitation, not a CI gate. The documented manual negative compile
+fixture is **only** `Tests/CompileFixtures/TransportMetadata.swift`; its positive and missing-metadata
+modes have prior run evidence. Do not infer other negative fixture runs from proposed test names.
+Native timing/acoustic measurements for AC-07/09/11 and older-OS runtime checks remain separate.
+
+Documentation closure validation: all eight `scripts/build-examples.sh` packages build. The README
+pairing adapter typechecks under Swift 6 against the built module; its required application clearing
+callback is intentionally not a runnable UI/acoustic test. README local links and `git diff --check`
+pass. `swiftformat --lint .` and `swiftlint lint --strict` pass before each closure commit. The manual
+transport fixture is rerun using `Examples/VisualizerClient/.build` in place of the README's root
+`.build` prefix: default mode passes, and `TRANSPORT_METADATA_MISSING` fails specifically for both
+missing `receivedAt` arguments. The root-prefix attempt fails because its module/maps are absent,
+not because of a transport API failure. No full test suite or native measurement is rerun for this
+documentation-only closure; no additional negative compile fixtures are claimed.
+
 ## Requirement matrix
 
 Status: **gap** means implementation work; **handled/retain** means preserve and demonstrate with focused tests; **server-only** means no Kit client implementation; **deferred** requires an explicit scope reason, not a compliance waiver.
