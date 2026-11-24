@@ -84,8 +84,11 @@ Interoperability evidence is pinned to Kit `c434c8f`, spec `2cfe197`, conformanc
 and Python `756eb2d`: **15 pass, 0 fail, 1 unverifiable (framing)**. Legacy cases are outside the
 current spec. FLAC/Opus payloads are encoded, not decoded; PCM is received as raw chunks, not
 rendered. The C++ participant is a **client** only; a C++ server is not run. These results do not
-establish native audio quality. The conformance test-fixture flake is being fixed separately;
-its resolution is pending notification and is not claimed here.
+establish native audio quality. The conformance numeric-fixture collision is resolved separately in `10db3bd`: unrelated
+clock/seed/report-path values are deterministic in behavioral self-tests, while real pairing derivation,
+cryptographic randomness and broad leak assertions remain unchanged. All 561 Python tests pass;
+a separate direct installed-entrypoint smoke test preserves executable/shebang coverage. The matrix
+above predates this test-only change; its adapter and production behavior are unchanged.
 
 The historical 180-second hang has no confirmed code cause. User-reported memory pressure is a
 possible explanation, not a diagnosis; investigate again if it recurs rather than extending the
