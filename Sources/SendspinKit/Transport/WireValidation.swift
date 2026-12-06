@@ -3,6 +3,8 @@ import Foundation
 /// Fixed wire bounds are checked only after irrelevant role objects are removed.
 enum WireValidation {
     static let nameBytes = 64
+    static let maximumLanguages = 8
+    static let languageTagBytes = 35
     static let metadataBytes = 255
     static let artworkURLBytes = 2_048
     static let pendingMessageBytes = 200
@@ -22,6 +24,11 @@ enum WireValidation {
         switch messageType {
         case ServerHelloMessage.typeString:
             try text(payload, "name", maximum: nameBytes)
+            if let value = payload["languages"] {
+                guard let languages = value as? [String],
+                      (1 ... maximumLanguages).contains(languages.count),
+                      languages.allSatisfy({ $0.utf8.count <= languageTagBytes }) else { throw Failure.invalidField }
+            }
         case GroupUpdateMessage.typeString:
             try text(payload, "group_name", maximum: nameBytes)
             if let id = payload["group_id"] as? String {
@@ -85,7 +92,9 @@ enum WireValidation {
               let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = envelope["payload"] as? [String: Any],
               depth(envelope) <= helloDepth,
-              let name = payload["name"] as? String, name.utf8.count <= nameBytes else {
+              let name = payload["name"] as? String, name.utf8.count <= nameBytes,
+              let roles = payload["supported_roles"] as? [String],
+              roles.allSatisfy({ VersionedRole(identifier: $0) != nil }) else {
             throw ConfigurationError.invalidClientHello
         }
         if let info = payload["device_info"] as? [String: Any],

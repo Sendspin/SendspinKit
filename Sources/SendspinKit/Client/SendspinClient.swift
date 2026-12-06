@@ -325,6 +325,7 @@ public final class SendspinClient {
 
         self.identity = identity
         try WireValidation.localDisplay(name: name, deviceInfo: deviceInfo)
+        guard orderedRoles.allSatisfy(\.isValid) else { throw .invalidClientHello }
         self.name = name
         self.unpairedAccessEnabled = pairing?.unpairedAccessEnabled ?? unpairedAccessEnabled
         self.roles = orderedRoles

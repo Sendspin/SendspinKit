@@ -52,11 +52,6 @@ struct VersionedRoleTests {
         #expect(role.version == "v1@extra")
     }
 
-    // Note: malformed literals like "player@", "@v1", and "" now trap via
-    // precondition, matching the memberwise init's strictness. These cannot
-    // be tested in Swift Testing. The decode path covers the same edge cases
-    // with throwing validation.
-
     // MARK: - Memberwise init
 
     @Test
@@ -66,9 +61,6 @@ struct VersionedRoleTests {
         #expect(role.version == "v1")
         #expect(role.identifier == "artwork@v1")
     }
-
-    // Note: precondition failures (empty role, empty version, @ in role name)
-    // cannot be tested in Swift Testing — they abort the process.
 
     // MARK: - JSON encoding
 

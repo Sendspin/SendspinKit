@@ -32,7 +32,7 @@ public enum ConfigurationError: SendspinError, Hashable {
     case negativeMinBuffer(Int)
     /// Minimum buffer duration must not exceed ``maxMinBufferMs``.
     case minBufferOutOfRange(Int)
-    /// The encoded client hello exceeds a protocol limit or contains an oversized display string.
+    /// The client hello contains an invalid role identifier or exceeds a protocol limit.
     case invalidClientHello
     /// Pairing instructions must fit the protocol's UTF-8 byte limit.
     case pairingMessageTooLong
@@ -107,7 +107,7 @@ extension ConfigurationError: LocalizedError {
         case let .minBufferOutOfRange(v):
             "Minimum buffer must be 0–5000 ms, got \(v)"
         case .invalidClientHello:
-            "Client hello exceeds a protocol size, depth, or display-string limit"
+            "Client hello contains an invalid role identifier or exceeds a protocol size, depth, or display-string limit"
         case .pairingMessageTooLong:
             "Pairing instructions exceed the protocol UTF-8 byte limit"
         case .emptyArtworkChannels:

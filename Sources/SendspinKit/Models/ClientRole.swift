@@ -17,36 +17,39 @@ public struct VersionedRole: Codable, Sendable, Hashable, ExpressibleByStringLit
     /// Splits a `"role@version"` string on the first `@`.
     /// Returns `nil` if there is no `@` or if either component is empty.
     private static func parse(_ value: String) -> (role: String, version: String)? {
-        guard let atIndex = value.firstIndex(of: "@") else { return nil }
+        guard validIdentifierBytes(value), let atIndex = value.firstIndex(of: "@") else { return nil }
         let role = String(value[value.startIndex ..< atIndex])
         let version = String(value[value.index(after: atIndex)...])
         guard !role.isEmpty, !version.isEmpty else { return nil }
         return (role, version)
     }
 
+    static let maximumIdentifierBytes = 64
+
+    private static func validIdentifierBytes(_ value: String) -> Bool {
+        value.utf8.count <= maximumIdentifierBytes && value.utf8.allSatisfy {
+            (0x21 ... 0x7E).contains($0) && $0 != 0x22 && $0 != 0x5C
+        }
+    }
+
+    var isValid: Bool {
+        !role.isEmpty && !version.isEmpty && !role.contains("@") && Self.validIdentifierBytes(identifier)
+    }
+
     public init(role: String, version: String) {
-        precondition(!role.isEmpty, "Role name must not be empty")
-        precondition(!version.isEmpty, "Version must not be empty")
-        precondition(!role.contains("@"), "Role name must not contain '@'")
         self.role = role
         self.version = version
     }
 
     /// Creates a versioned role from a string literal.
     ///
-    /// If the string contains a valid `"role@version"` format, it's split
-    /// into role and version. If no `@` is present, the version defaults
-    /// to `"v1"` for convenience in Swift code. Malformed strings (empty,
-    /// leading/trailing `@`) are programmer errors and trap.
-    ///
-    /// Wire-format parsing uses `init(from:)` which throws instead of trapping.
+    /// Splits at the first `@`, or defaults an omitted version to `"v1"`.
+    /// Configuration and encoding reject invalid identifiers without trapping.
     public init(stringLiteral value: String) {
-        if let parsed = Self.parse(value) {
-            role = parsed.role
-            version = parsed.version
+        if let atIndex = value.firstIndex(of: "@") {
+            role = String(value[..<atIndex])
+            version = String(value[value.index(after: atIndex)...])
         } else {
-            precondition(!value.isEmpty, "Role string literal must not be empty")
-            precondition(!value.contains("@"), "Malformed role literal '\(value)' — use 'role@version' format")
             role = value
             version = "v1"
         }
@@ -54,8 +57,7 @@ public struct VersionedRole: Codable, Sendable, Hashable, ExpressibleByStringLit
 
     /// Parse a wire `"role@version"` string, returning nil when malformed.
     ///
-    /// Unlike `init(stringLiteral:)`, which traps, this is for untrusted wire data where a
-    /// malformed entry must be survivable.
+    /// Rejects identifiers outside the protocol's format, byte, and ASCII constraints.
     init?(identifier: String) {
         guard let parsed = Self.parse(identifier) else { return nil }
         role = parsed.role
@@ -82,6 +84,7 @@ public struct VersionedRole: Codable, Sendable, Hashable, ExpressibleByStringLit
     }
 
     public func encode(to encoder: Encoder) throws {
+        guard isValid else { throw ConfigurationError.invalidClientHello }
         var container = encoder.singleValueContainer()
         try container.encode(identifier)
     }

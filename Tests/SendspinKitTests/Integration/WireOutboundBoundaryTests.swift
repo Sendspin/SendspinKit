@@ -84,11 +84,18 @@ struct WireOutboundBoundaryTests {
     @Test(arguments: [false, true])
     func encodedHelloSizeCheckedBeforeSend(_ exceeds: Bool) async throws {
         let fixture = try await makeEstablishedConnection()
-        let empty = try EncodedWireFixture(["type": "client/hello", "payload": ["name": "", "extension": ""]])
+        let empty = try EncodedWireFixture([
+            "type": "client/hello",
+            "payload": ["name": "", "supported_roles": [VersionedRole.metadataV1.identifier], "extension": ""]
+        ])
         let overhead = try SendspinEncoding.makeEncoder().encode(empty).count
         let size = WireValidation.helloBytes + (exceeds ? 1 : 0)
         let message = try EncodedWireFixture([
-            "type": "client/hello", "payload": ["name": "", "extension": String(repeating: "a", count: size - overhead)]
+            "type": "client/hello", "payload": [
+                "name": "",
+                "supported_roles": [VersionedRole.metadataV1.identifier],
+                "extension": String(repeating: "a", count: size - overhead)
+            ]
         ])
         let server = fixture.server
         let before = await server.clientJSONMessages(ofType: ClientHelloMessage.typeString).count
@@ -131,7 +138,10 @@ struct WireOutboundBoundaryTests {
         for _ in 2 ..< levels {
             nested = [nested]
         }
-        let message = try EncodedWireFixture(["type": "client/hello", "payload": ["name": "", "extension": nested]])
+        let message = try EncodedWireFixture([
+            "type": "client/hello",
+            "payload": ["name": "", "supported_roles": [VersionedRole.metadataV1.identifier], "extension": nested]
+        ])
         do {
             try await fixture.connection.sendWrapped(message)
             #expect(!exceeds)

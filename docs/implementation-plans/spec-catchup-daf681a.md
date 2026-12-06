@@ -13,6 +13,14 @@ Baseline: SendspinKit `029fc3048c2ce936ec97e58b8e74437cbffedd43`; local spec `da
 
 Implement serially in coherent chunks. Each commit requires full format/strict lint, timeout-protected build and two test runs, strict-pool tests, and release build. Public API changes also require all example builds. Mutation checks must demonstrate that behavior tests reject the previous implementation. Review concurrency, state publication, sequencing, and malformed-input handling independently; report incomplete scope explicitly.
 
+## AC04 status: implemented, pending independent review
+
+Role identifiers are bounded to 64 printable ASCII bytes excluding quote and backslash. Raw public constructors remain nonthrowing and do not trap; configuration, encoding, wire decoding and activation reject invalid values. Valid future identifiers remain representable without adding custom dispatch. The strict ASCII constraint is treated as part of the role identifier type, including recognized activation fields.
+
+Optional server languages require a present string array of 1–8 entries, each at most 35 UTF-8 bytes; omission is accepted and explicit null is not an array. No locale parser, supported-language restriction, or extra empty-tag rule is imposed. Initial encrypted handshake tests cover hello admission and unsupported tag delivery; established hello still follows existing sequence rejection. Existing inactive-role JSON filtering is unchanged.
+
+Mutation checks reject omitted role length, language count and language byte guards. Review includes all raw constructors, first-`@` compatibility, encoded hello and activation boundaries. Clock send-completion generation invalidation and the engine-start publication test race are separate follow-ups, not part of AC04.
+
 ## Storage and exclusions
 
 The host application owns durable storage, including optional name and multichannel preferences. This work adds no library durable storage and implements no optional name or multichannel capability. Future typed getters, setters, and change events are design-only. Preserve existing helper scripts; do not modify sibling repositories, launch playback servers, or mutate remotes.
