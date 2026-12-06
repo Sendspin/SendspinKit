@@ -910,6 +910,11 @@ struct SendspinConnectionTests {
             await waitForSentMessage(ofType: ClientStateMessage.typeString, on: transport),
             "first synchronization should send the initial client/state"
         )
+        try #require(await waitUntil {
+            let stateSent = await connection.playerStateSent
+            let outboundInFlight = await connection.outboundInFlight
+            return stateSent && !outboundInFlight
+        })
         let baselineState = await sentJSONMessages(on: transport)
             .count(where: { SendspinEncoding.messageType(of: $0) == ClientStateMessage.typeString })
         try await transport.injectText(streamStartJSON(codec: "pcm"))
@@ -938,6 +943,10 @@ struct SendspinConnectionTests {
 
         #expect(sawAudioStartFailed, "engine .startFailed must surface as streamError(.audioStartFailed)")
         #expect(sawErrorState, "engine .startFailed must surface operationalState(.error)")
+        try #require(await waitUntil {
+            await sentJSONMessages(on: transport)
+                .count(where: { SendspinEncoding.messageType(of: $0) == ClientStateMessage.typeString }) > baselineState
+        })
 
         let stateMessages = await sentJSONMessages(on: transport)
             .filter { SendspinEncoding.messageType(of: $0) == ClientStateMessage.typeString }

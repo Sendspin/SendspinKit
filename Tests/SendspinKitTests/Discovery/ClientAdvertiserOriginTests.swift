@@ -3,6 +3,7 @@ import Network
 @testable import SendspinKit
 import Testing
 
+@Suite(.serialized)
 struct ClientAdvertiserOriginTests {
     @Test("Origin headers reject the HTTP upgrade without yielding a transport", arguments: [
         "Origin: https://example.invalid", "Origin:", "oRiGiN: null"
@@ -49,12 +50,12 @@ struct ClientAdvertiserOriginTests {
         let url = try #require(URL(string: "ws://127.0.0.1:\(port)\(SendspinDefaults.webSocketPath)"))
         let firstMessage = "{\"type\":\"client/init\",\"payload\":{}}"
         let consumer = Task {
-            var count = 0
+            var admitted: [any SendspinTransport] = []
             for await transport in advertiser.connections {
-                count += 1
+                admitted.append(transport)
                 try? await transport.sendRawText(firstMessage)
             }
-            return count
+            return admitted
         }
         do {
             try await withThrowingTaskGroup(of: Void.self) { group in
@@ -97,10 +98,16 @@ struct ClientAdvertiserOriginTests {
                 try await group.waitForAll()
             }
             await advertiser.stop()
-            #expect(await consumer.value == 1)
+            let admitted = await consumer.value
+            for transport in admitted {
+                await transport.disconnect()
+            }
+            #expect(admitted.count == 1, "Only the Origin-free peer may be handed off; admitted \(admitted.count)")
         } catch {
             await advertiser.stop()
-            _ = await consumer.value
+            for transport in await consumer.value {
+                await transport.disconnect()
+            }
             throw error
         }
     }
