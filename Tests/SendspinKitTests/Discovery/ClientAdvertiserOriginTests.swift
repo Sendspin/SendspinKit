@@ -3,7 +3,6 @@ import Network
 @testable import SendspinKit
 import Testing
 
-@Suite(.serialized)
 struct ClientAdvertiserOriginTests {
     @Test("Origin headers reject the HTTP upgrade without yielding a transport", arguments: [
         "Origin: https://example.invalid", "Origin:", "oRiGiN: null"
@@ -112,7 +111,7 @@ struct ClientAdvertiserOriginTests {
         }
     }
 
-    private static func upgrade(_ connection: NWConnection, port: UInt16, header: String) async throws -> String {
+    static func upgrade(_ connection: NWConnection, port: UInt16, header: String) async throws -> String {
         connection.start(queue: .global(qos: .userInitiated))
         let request = [
             "GET \(SendspinDefaults.webSocketPath) HTTP/1.1", "Host: 127.0.0.1:\(port)",

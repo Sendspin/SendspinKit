@@ -5,6 +5,13 @@ import os
 let clientAdvertiserUpgradeHeader = "X-Sendspin-Upgrade"
 let clientAdvertiserUpgradeAcceptedValue = "accepted"
 
+func clientAdvertiserHasAcceptedUpgrade(_ headers: [(String, String)]?) -> Bool {
+    let markers = headers?.filter {
+        $0.0.caseInsensitiveCompare(clientAdvertiserUpgradeHeader) == .orderedSame
+    } ?? []
+    return markers.count == 1 && markers[0].1 == clientAdvertiserUpgradeAcceptedValue
+}
+
 /// Advertises this client via mDNS and accepts incoming WebSocket connections.
 /// Single-use: `stop()` finishes the stream; create a new instance to advertise again.
 public actor ClientAdvertiser {
@@ -14,6 +21,8 @@ public actor ClientAdvertiser {
     private let maximumPendingConnections: Int
     private let pendingConnectionTimeout: Duration
     private let listenerFactory: @Sendable (NWParameters, NWEndpoint.Port) throws -> any ClientListenerHandle
+    private let diagnostic: (@Sendable (String) -> Void)?
+    private let diagnosticID = UUID()
 
     private var listener: (any ClientListenerHandle)?
     private var listenerToken: UUID?
@@ -62,6 +71,7 @@ public actor ClientAdvertiser {
         path: String,
         maximumPendingConnections: Int = clientAdvertiserPendingLimit,
         pendingConnectionTimeout: Duration = clientAdvertiserPendingConnectionTimeout,
+        diagnostic: (@Sendable (String) -> Void)? = nil,
         listenerFactory: @escaping @Sendable (NWParameters, NWEndpoint.Port) throws -> any ClientListenerHandle
     ) {
         precondition(maximumPendingConnections > 0)
@@ -71,6 +81,7 @@ public actor ClientAdvertiser {
         self.maximumPendingConnections = maximumPendingConnections
         self.pendingConnectionTimeout = pendingConnectionTimeout
         self.listenerFactory = listenerFactory
+        self.diagnostic = diagnostic
 
         var continuation: AsyncStream<any SendspinTransport>.Continuation?
         connections = AsyncStream(
@@ -95,8 +106,17 @@ public actor ClientAdvertiser {
 
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
+        let diagnostic = diagnostic
+        let diagnosticID = diagnosticID
         wsOptions.setClientRequestHandler(.global(qos: .userInitiated)) { _, headers in
             let hasOrigin = headers.contains { $0.name.lowercased() == "origin" }
+            let synthetic = headers.filter {
+                ($0.name.caseInsensitiveCompare("X-Sendspin-Probe") == .orderedSame && UUID(uuidString: $0.value) != nil)
+                    || ($0.name.lowercased() == "origin" && ["https://example.invalid", "", "null"].contains($0.value))
+            }
+            diagnostic?(
+                "listener=\(diagnosticID) t=\(DispatchTime.now().uptimeNanoseconds) request=\(synthetic) decision=\(hasOrigin ? "reject" : "accept")"
+            )
             return NWProtocolWebSocket.Response(
                 status: hasOrigin ? .reject : .accept,
                 subprotocol: nil,
@@ -198,6 +218,7 @@ public actor ClientAdvertiser {
         case .ready:
             listenerReady = true
             let actualPort = listener?.port ?? port
+            diagnostic?("listener=\(diagnosticID) t=\(DispatchTime.now().uptimeNanoseconds) listening port=\(actualPort)")
             Log.discovery.info("Listening on port \(actualPort), advertising \(SendspinDefaults.clientServiceType)")
             let waiters = readinessWaiters
             readinessWaiters.removeAll()
@@ -244,15 +265,25 @@ public actor ClientAdvertiser {
 
     private func handleConnectionState(_ state: NWConnection.State, id: UUID) async {
         guard let connection = pendingConnections[id] else { return }
+        if let networkConnection = connection as? NWConnection {
+            diagnostic?(
+                "listener=\(diagnosticID) connection=\(id) t=\(DispatchTime.now().uptimeNanoseconds) state=\(state)"
+                    + " local=\(String(describing: networkConnection.currentPath?.localEndpoint)) remote=\(networkConnection.endpoint)"
+            )
+        }
         switch state {
         case .ready:
             if let networkConnection = connection as? NWConnection {
                 let metadata = networkConnection.metadata(definition: NWProtocolWebSocket.definition)
                     as? NWProtocolWebSocket.Metadata
-                let accepted = metadata?.additionalServerHeaders?.contains {
+                let markers = metadata?.additionalServerHeaders?.filter {
                     $0.0.caseInsensitiveCompare(clientAdvertiserUpgradeHeader) == .orderedSame
-                        && $0.1 == clientAdvertiserUpgradeAcceptedValue
-                } ?? false
+                }
+                diagnostic?(
+                    "listener=\(diagnosticID) connection=\(id) t=\(DispatchTime.now().uptimeNanoseconds) ready"
+                        + " metadata=\(String(reflecting: type(of: metadata))) markers=\(String(describing: markers))"
+                )
+                let accepted = clientAdvertiserHasAcceptedUpgrade(metadata?.additionalServerHeaders)
                 guard accepted else {
                     removePendingConnection(id, cancel: true)
                     return
@@ -265,6 +296,7 @@ public actor ClientAdvertiser {
                 connection.cancel()
                 return
             }
+            diagnostic?("listener=\(diagnosticID) connection=\(id) t=\(DispatchTime.now().uptimeNanoseconds) classification=yield")
             let transport = await connection.makeTransport()
             guard connectionsContinuation != nil, listenerReady else {
                 await transport.disconnect()
@@ -295,6 +327,9 @@ public actor ClientAdvertiser {
         pendingConnectionTimeouts.removeValue(forKey: id)?.cancel()
         guard let connection = pendingConnections.removeValue(forKey: id) else { return }
         connection.stateUpdateHandler = nil
+        diagnostic?(
+            "listener=\(diagnosticID) connection=\(id) t=\(DispatchTime.now().uptimeNanoseconds) classification=\(cancel ? "cancel" : "remove")"
+        )
         if cancel {
             connection.cancel()
         }

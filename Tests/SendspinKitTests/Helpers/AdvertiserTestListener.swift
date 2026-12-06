@@ -11,6 +11,7 @@ final class AdvertiserTestListenerFactory: @unchecked Sendable {
     }
 
     func makeListener(parameters: NWParameters, port: NWEndpoint.Port) throws -> AdvertiserTestListener {
+        parameters.requiredInterfaceType = .loopback
         let listener = try AdvertiserTestListener(parameters: parameters, port: port)
         lock.withLock { storage = listener }
         return listener
