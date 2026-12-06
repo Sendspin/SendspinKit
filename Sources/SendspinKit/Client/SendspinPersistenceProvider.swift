@@ -330,6 +330,7 @@ actor InMemoryPairingRecordStore: PairingRecordStore {
 struct PairingConfiguration: Sendable {
     let pairingPsk: Psk
     let store: any PairingRecordStore
+    let trust: PairingTrustRuntime
     let enabled: Bool
     let dynamicPairingCodeEnabled: Bool
     let staticPairingCodeEnabled: Bool
@@ -347,7 +348,10 @@ struct PairingConfiguration: Sendable {
         precondition(presentation != .staticCode || staticPairingCode != nil)
         precondition(staticPairingCode.map(PairingManagementConfiguration.isValidStaticPairingCode) ?? true)
         self.pairingPsk = pairingPsk
-        self.store = store
+        let wrapped = store as? TrustAwarePairingRecordStore
+        let trust = wrapped?.trust ?? (store as? DevicePairingRecordStore)?.device.pairingTrust ?? PairingTrustRuntime()
+        self.trust = trust
+        self.store = wrapped ?? TrustAwarePairingRecordStore(base: store, trust: trust)
         enabled = true
         dynamicPairingCodeEnabled = presentation.usesDynamicCode
         staticPairingCodeEnabled = presentation == .staticCode
@@ -377,7 +381,10 @@ struct PairingConfiguration: Sendable {
         let resolved = pairingPsk ?? .generate()
         let resolvedStore = store ?? InMemoryPairingRecordStore(pairingPsk: resolved)
         self.pairingPsk = resolved
-        self.store = resolvedStore
+        let wrapped = resolvedStore as? TrustAwarePairingRecordStore
+        let trust = wrapped?.trust ?? (resolvedStore as? DevicePairingRecordStore)?.device.pairingTrust ?? PairingTrustRuntime()
+        self.trust = trust
+        self.store = wrapped ?? TrustAwarePairingRecordStore(base: resolvedStore, trust: trust)
         self.enabled = enabled
         self.dynamicPairingCodeEnabled = dynamicPairingCodeEnabled
         self.staticPairingCodeEnabled = staticPairingCodeEnabled

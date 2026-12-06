@@ -34,10 +34,10 @@ extension SendspinConnection {
         Log.client.debug("RX \(msgType)")
 
         let decoder = inboundDecoder
-        let context = RoleDecodeContext(activeRoles: activeRoles, activities: activities, supportedCommands: advertisedCommands)
+        let context = RoleDecodeContext(activeRoles: activeRoles, activities: activities, supportedCommands: effectivePlayerCommands)
         do {
             let data = try context.filtering(data, messageType: msgType)
-            try WireValidation.validate(data, messageType: msgType, commands: advertisedCommands)
+            try WireValidation.validate(data, messageType: msgType, commands: effectivePlayerCommands)
             switch msgType {
             case "server/activate":
                 try await handleServerActivate(decoder.decode(ServerActivateMessage.self, from: data))
@@ -209,8 +209,12 @@ extension SendspinConnection {
             }
             pairingProtectionLease = candidateLease
             candidateLease = nil
+            let previousCommands = effectivePlayerCommands
             pskCategory = candidate.category
             matchedPskId = candidate.psk.pskId
+            if previousCommands != effectivePlayerCommands {
+                clientStateDirty = true
+            }
             if candidate.category == .longTerm, let pairingStore {
                 do {
                     try await pairingStore.markUsed(pskId: candidate.psk.pskId)
@@ -1624,7 +1628,7 @@ extension SendspinConnection {
         guard let playerCmd = message.payload.player else { return }
 
         // Apply commands only when advertised and when their argument shape is exact.
-        guard advertisedCommands.contains(playerCmd.command) else {
+        guard effectivePlayerCommands.contains(playerCmd.command) else {
             Log.client.debug("Ignoring server/command: not in advertised supported_commands")
             return
         }
@@ -1659,9 +1663,17 @@ extension SendspinConnection {
                 Log.client.debug("Ignoring malformed server/command set_output_delay")
                 return
             }
-            currentOutputDelayMs = delayMs
-            audioEngine.commands.enqueue(.setOutputDelay(delayMs))
-            controlSink.enqueue(.outputDelayChanged(milliseconds: delayMs))
+            await beforeOutputDelayApplication?()
+            let apply = {
+                self.currentOutputDelayMs = delayMs
+                self.audioEngine.commands.enqueue(.setOutputDelay(delayMs))
+                self.controlSink.enqueue(.outputDelayChanged(milliseconds: delayMs))
+            }
+            if let pairingTrust {
+                guard pairingTrust.applyIfAllowed(category: pskCategory, pskId: matchedPskId, serverId: currentServerId ?? "", apply) else { return }
+            } else {
+                apply()
+            }
             try? await publishClientState()
         }
     }

@@ -939,8 +939,7 @@ public final class SendspinClient {
             return
         }
 
-        // A player always advertises set_output_delay; volume/mute depend on
-        // the resolved VolumeMode capabilities. Non-player roles advertise nothing.
+        // Volume/mute depend on VolumeMode; non-player roles advertise no player commands.
         let advertisedCommands: Set<PlayerCommand> = roleSet.contains(.playerV1)
             ? Set(volumeCapabilities.playerCommands).union([.setOutputDelay])
             : []

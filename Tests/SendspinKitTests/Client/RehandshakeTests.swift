@@ -202,6 +202,12 @@ struct RehandshakeTests {
         let accepted = Psk.generate()
         let candidates = OSAllocatedUnfairLock(initialState: [Psk.sentinel, session.pairingPsk, accepted])
         let connection = try #require(await session.client.connection)
+        let sharedStore = try #require(await session.client.pairingConfiguration?.store)
+        let other = try await makeEstablishedConnection(pairingStore: sharedStore)
+        try await other.connection.sendClientState()
+        try #require(await waitUntil {
+            await other.connection.effectivePlayerCommands.contains(.setOutputDelay)
+        })
         await connection.setPairingPskCandidateGenerator {
             candidates.withLock { $0.isEmpty ? accepted : $0.removeFirst() }
         }
@@ -238,6 +244,12 @@ struct RehandshakeTests {
         #expect(await waitUntil { await pairingRecords(session.store).contains { $0.serverId == serverId } })
         let record = try #require(await pairingRecords(session.store).first { $0.serverId == serverId })
         #expect(record.psk == longTermPsk)
+        try #require(await waitUntil {
+            let data = await other.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last
+            return data.flatMap { try? JSONDecoder().decode(ClientStateMessage.self, from: $0) }?
+                .payload.player?.supportedCommands.contains(.setOutputDelay) == false
+        })
+        await other.connection.shutdown()
 
         // Promotion to the delivered long-term PSK marks the record as used.
         try await rehandshake(server, to: longTermPsk, pskCategory: .longTerm)
@@ -496,7 +508,24 @@ struct RehandshakeTests {
         await session.client.disconnect()
     }
 
-    @Test("Omitted roles persist across promotion without forced state publication")
+    @Test("Host record mutations refresh live output-delay capabilities")
+    func hostRecordMutationRefreshesCapabilities() async throws {
+        let session = try await makePairableSession()
+        let connection = try #require(await session.client.connection)
+        let record = PairingRecord(psk: .generate(), serverId: nil)
+        try await session.store.insertOrReplace(record)
+        try await session.client.refreshPairingState()
+        #expect(await connection.effectivePlayerCommands.contains(.setOutputDelay) == false)
+        let revokedData = try #require(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last)
+        let revoked = try JSONDecoder().decode(ClientStateMessage.self, from: revokedData)
+        #expect(revoked.payload.player?.supportedCommands.contains(.setOutputDelay) == false)
+        try await session.store.remove(pskId: record.pskId)
+        try await session.client.refreshPairingState()
+        #expect(await connection.effectivePlayerCommands.contains(.setOutputDelay))
+        await session.client.disconnect()
+    }
+
+    @Test("Omitted roles persist across promotion while trust capabilities republish")
     func postSwapActivationPreservesRoles() async throws {
         let longTermPsk = Psk.generate()
         let session = try await makePairableSession(seededLongTermPsk: longTermPsk)
@@ -513,7 +542,12 @@ struct RehandshakeTests {
         #expect(await waitUntil { await connection.isRehandshakeInProgress == false })
         #expect(await connection.activeRoles == [.playerV1])
         #expect(await connection.sessionContext.category == .longTerm)
-        #expect(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).count == statesBefore)
+        try #require(await waitUntil {
+            await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).count > statesBefore
+        })
+        let stateData = try #require(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last)
+        let state = try JSONDecoder().decode(ClientStateMessage.self, from: stateData)
+        #expect(state.payload.player?.supportedCommands.contains(.setOutputDelay) == true)
         await session.client.disconnect()
     }
 

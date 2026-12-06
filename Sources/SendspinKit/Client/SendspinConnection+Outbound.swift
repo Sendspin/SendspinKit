@@ -155,7 +155,18 @@ extension SendspinConnection {
             }
         }
         do {
-            for frame in try channel.encryptMessage(plaintext) {
+            let frames: [Data] = if message is ClientStateMessage, let pairingTrust {
+                try pairingTrust.synchronized {
+                    let current = ClientStateMessage(payload: currentClientStatePayload())
+                    let data = try SendspinEncoding.makeEncoder().encode(current)
+                    var currentPlaintext = Data([NoiseFrameType.json])
+                    currentPlaintext.append(data)
+                    return try channel.encryptMessage(currentPlaintext)
+                }
+            } else {
+                try channel.encryptMessage(plaintext)
+            }
+            for frame in frames {
                 try await transport.sendBinary(frame)
             }
             if startsPairing {
@@ -273,7 +284,7 @@ extension SendspinConnection {
     }
 
     func currentClientStatePayload() -> ClientStatePayload {
-        let commands = advertisedCommands
+        let commands = effectivePlayerCommands
             .intersection(PlayerStateObject.validStateCommands)
             .sorted { $0.rawValue < $1.rawValue }
         var player: PlayerStateObject?

@@ -281,6 +281,10 @@ extension SendspinConnection {
         pairingAttemptTask?.cancel()
         pairingWindowObserver?.cancel()
         pairingWindowObserver = nil
+        if let pairingTrustObserver {
+            pairingTrust?.removeObserver(pairingTrustObserver)
+            self.pairingTrustObserver = nil
+        }
         await pairingWindowRuntime.disconnect(admissionID)
         pairingAttemptActive = false
         pendingPairingPsk = nil

@@ -1,6 +1,17 @@
 import Foundation
 
 extension SendspinClient {
+    /// Reloads host-mutated pairing records and republishes current session capabilities.
+    public func refreshPairingState() async throws {
+        try requireOpen()
+        if let store = pairingConfiguration?.store as? TrustAwarePairingRecordStore {
+            try await store.refresh()
+        }
+        for session in [connection, pairingConnection].compactMap(\.self) {
+            await session.pairingTrustChanged()
+        }
+    }
+
     /// Applies local policy and closes sessions whose normal access depends on being unpaired.
     public func setAccessPolicy(_ policy: AccessPolicy) async throws {
         try requireOpen()

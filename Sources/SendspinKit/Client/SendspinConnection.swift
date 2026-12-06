@@ -289,6 +289,21 @@ actor SendspinConnection {
 
     /// Advertised player commands (gate in handleServerCommand)
     var advertisedCommands: Set<PlayerCommand>
+    let pairingTrust: PairingTrustRuntime?
+    var pairingTrustObserver: UUID?
+    var beforeOutputDelayApplication: (@Sendable () async -> Void)?
+
+    func setBeforeOutputDelayApplication(_ hook: (@Sendable () async -> Void)?) {
+        beforeOutputDelayApplication = hook
+    }
+
+    var effectivePlayerCommands: Set<PlayerCommand> {
+        guard let pairingTrust else { return advertisedCommands }
+        guard pairingTrust.allows(category: pskCategory, pskId: matchedPskId, serverId: currentServerId ?? "") else {
+            return advertisedCommands.subtracting([.setOutputDelay])
+        }
+        return advertisedCommands
+    }
 
     /// Create a connection with the given transport and engine.
     ///
@@ -315,6 +330,7 @@ actor SendspinConnection {
         pskCategory: PskCategory,
         matchedPskId: String = "",
         pairingStore: (any PairingRecordStore)? = nil,
+        pairingTrust: PairingTrustRuntime? = nil,
         pairingProtectionLease: PairingRecordProtectionLease? = nil,
         pairingConfigurationRuntime: PairingConfigurationRuntime? = nil,
         pairingAttemptTimeout: Duration = .seconds(120),
@@ -388,6 +404,7 @@ actor SendspinConnection {
         self.pskCategory = pskCategory
         self.matchedPskId = matchedPskId
         self.pairingStore = pairingStore
+        self.pairingTrust = pairingTrust ?? (pairingStore as? TrustAwarePairingRecordStore)?.trust
         self.pairingProtectionLease = pairingProtectionLease
         self.pairingConfigurationRuntime = pairingConfigurationRuntime
         self.pairingAttemptTimeout = pairingAttemptTimeout
@@ -568,7 +585,20 @@ actor SendspinConnection {
         initialPairingActivation = pairing
     }
 
+    func pairingTrustChanged() async {
+        guard lifecycle == .running else { return }
+        try? await publishClientState()
+    }
+
     func start() {
+        if pairingTrustObserver == nil, let pairingTrust {
+            pairingTrustObserver = pairingTrust.observe { [weak self] in
+                Task { await self?.pairingTrustChanged() }
+            }
+            if let store = pairingStore as? TrustAwarePairingRecordStore {
+                Task { try? await store.refresh() }
+            }
+        }
         guard supervisorTask == nil, lifecycle == .idle || lifecycle == .running else { return }
         lifecycle = .running
         let windowEvents = pairingWindowRuntime.events

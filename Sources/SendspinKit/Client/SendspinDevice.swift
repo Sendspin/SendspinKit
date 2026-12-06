@@ -68,6 +68,7 @@ public final class SendspinDevice: @unchecked Sendable {
     public static let minimumCapacity = 5
 
     let pairingWindowRuntime = PairingWindowRuntime()
+    let pairingTrust = PairingTrustRuntime()
 
     public var pairingEvents: AsyncStream<PairingDeviceEvent> {
         pairingWindowRuntime.events
@@ -540,11 +541,18 @@ public final class SendspinDevice: @unchecked Sendable {
 
     private func commit(_ next: DeviceState) async throws {
         let data = try encodedSnapshot(for: next)
-        if let storage {
-            try await storage.save(data)
-        }
-        stateLock.withLock {
-            state = next
+        let trustTicket = pairingTrust.beginMutation()
+        do {
+            if let storage {
+                try await storage.save(data)
+            }
+            stateLock.withLock {
+                state = next
+            }
+            pairingTrust.complete(trustTicket, records: next.records)
+        } catch {
+            pairingTrust.complete(trustTicket, records: stateLock.withLock { state.records })
+            throw error
         }
     }
 
