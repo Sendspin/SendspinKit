@@ -114,6 +114,42 @@ struct ClockSyncBurstTests {
     }
 
     @Test
+    func discardedBurstIgnoresHeldSendCompletion() async throws {
+        let time = ManualClockSyncTime()
+        let transport = MockTransport()
+        let clock = ClockSynchronizer()
+        let fixture = try await makeEstablishedConnection(
+            transport: transport, clock: clock,
+            clockSyncNow: { time.now }, clockSyncSleep: { try await time.sleep(until: $0) },
+            startConnection: false
+        )
+        await transport.holdNextOutboundCompletion()
+        await fixture.connection.start()
+        let first = try #require(await waitForRequests(1, server: fixture.server).first)
+        try #require(await waitUntil { await transport.isOutboundCompletionHeld })
+        try await sendReply(first, received: first + ClockSyncBurstStateMachine.replyTimeout, server: fixture.server)
+        try #require(await waitUntil { await fixture.connection.clockBurst.pendingT1 == nil })
+        await transport.releaseOutboundCompletion()
+        try #require(await waitUntil { await fixture.connection.outboundInFlight == false })
+        #expect(await fixture.connection.clockBurst.sentCount == 0)
+        #expect(await fixture.connection.clockBurst.nextStart == first + ClockSyncBurstStateMachine.startInterval)
+        #expect(await clock.totalSamplesAccepted == 0)
+        time.advance(to: first + ClockSyncBurstStateMachine.startInterval)
+        for index in 0 ..< ClockSyncBurstStateMachine.requestCount {
+            let transmitted = try #require(await waitForRequests(index + 2, server: fixture.server).last)
+            #expect(await clock.totalSamplesAccepted == 0)
+            time.advance(to: transmitted + 2)
+            try await sendReply(transmitted, received: time.now, server: fixture.server)
+            try #require(await waitUntil { await fixture.connection.clockBurst.pendingT1 != transmitted })
+        }
+        try #require(await waitUntil { await clock.totalSamplesAccepted == 1 })
+        #expect(await requests(fixture.server).count == ClockSyncBurstStateMachine.requestCount + 1)
+        await fixture.connection.shutdown()
+        #expect(time.waiterCount == 0)
+        #expect(await fixture.connection.outboundWaiters.isEmpty)
+    }
+
+    @Test
     func invalidRepliesAndFullWidthEchoMatching() {
         var burst = ClockSyncBurstStateMachine()
         for index in 0 ..< ClockSyncBurstStateMachine.requestCount {

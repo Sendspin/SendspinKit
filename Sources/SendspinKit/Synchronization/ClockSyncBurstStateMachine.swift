@@ -84,6 +84,7 @@ struct ClockSyncBurstStateMachine {
     }
 
     private mutating func discardBurst() {
+        generation &+= 1
         pendingT1 = nil
         deadline = nil
         best = nil
