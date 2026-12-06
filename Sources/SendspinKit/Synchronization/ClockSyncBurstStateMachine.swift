@@ -60,8 +60,7 @@ struct ClockSyncBurstStateMachine {
     private mutating func receive(message: ServerTimeMessage, sample: ClockSyncMeasurement, clientReceived: Int64) -> Bool {
         guard message.payload.clientTransmitted == pendingT1 else { return false }
         if let transmitted = pendingT1, clientReceived >= transmitted + Self.replyTimeout {
-            pendingT1 = nil
-            deadline = nil
+            discardBurst()
             return true
         }
         if sample.maxError > 0, best.map({ sample.maxError < $0.error }) ?? true {
@@ -81,8 +80,15 @@ struct ClockSyncBurstStateMachine {
 
     mutating func expire(now: Int64) {
         guard let deadline, now >= deadline else { return }
+        discardBurst()
+    }
+
+    private mutating func discardBurst() {
         pendingT1 = nil
-        self.deadline = nil
+        deadline = nil
+        best = nil
+        started = nil
+        sentCount = 0
     }
 
     var isComplete: Bool {

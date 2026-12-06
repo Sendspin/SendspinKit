@@ -178,37 +178,53 @@ struct ClockSyncBurstTests {
         #expect(time.waiterCount == 0)
     }
 
-    @Test
-    func burstTimeoutAdvancesWithoutOverlappingLiveRequest() async throws {
+    @Test(arguments: [false, true])
+    func timeoutDiscardsBestSampleAndNextBurstRecovers(lateReply: Bool) async throws {
         let time = ManualClockSyncTime()
         let clock = ClockSynchronizer()
         let fixture = try await makeEstablishedConnection(
             clock: clock, clockSyncNow: { time.now }, clockSyncSleep: { try await time.sleep(until: $0) }
         )
         let first = try #require(await waitForRequests(1, server: fixture.server).first)
-        for index in 0 ..< ClockSyncBurstStateMachine.requestCount {
-            let values = await waitForRequests(index + 1, server: fixture.server)
-            let transmitted = try #require(values.last)
-            time.advance(to: transmitted + ClockSyncBurstStateMachine.replyTimeout - 1)
-            for _ in 0 ..< 20 {
-                await Task.yield()
-            }
-            #expect(await requests(fixture.server).count == index + 1)
-            time.advance(to: transmitted + ClockSyncBurstStateMachine.replyTimeout)
+        time.advance(to: first + 2)
+        try await sendReply(first, received: time.now, server: fixture.server, serverOffset: 100)
+        let second = try #require(await waitForRequests(2, server: fixture.server).last)
+        let expired = second + ClockSyncBurstStateMachine.replyTimeout
+        if lateReply {
+            try await sendReply(second, received: expired, server: fixture.server)
+        } else {
+            time.advance(to: expired)
         }
-        for _ in 0 ..< 100 {
-            await Task.yield()
-        }
+        try #require(await waitUntil { await fixture.connection.clockBurst.started == nil })
+        #expect(await fixture.connection.clockBurst.pendingT1 == nil)
+        #expect(await fixture.connection.clockBurst.sentCount == 0)
         #expect(await clock.totalSamplesAccepted == 0)
+        #expect(await requests(fixture.server).count == 2)
         time.advance(to: first + ClockSyncBurstStateMachine.startInterval)
-        let values = await waitForRequests(ClockSyncBurstStateMachine.requestCount + 1, server: fixture.server)
-        #expect(values.last == first + ClockSyncBurstStateMachine.startInterval)
-        await fixture.connection.handleServerTime(
-            ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: first, serverReceived: first + 1, serverTransmitted: first + 1)),
-            clientReceived: first + 2
-        )
-        #expect(await fixture.connection.clockBurst.pendingT1 == values.last)
+        let next = try #require(await waitForRequests(3, server: fixture.server).last)
+        #expect(next == first + ClockSyncBurstStateMachine.startInterval)
+        try await sendReply(second, received: time.now, server: fixture.server)
+        for index in 0 ..< ClockSyncBurstStateMachine.requestCount {
+            let transmitted = try #require(await waitForRequests(index + 3, server: fixture.server).last)
+            time.advance(to: transmitted + 2)
+            try await sendReply(transmitted, received: time.now, server: fixture.server)
+        }
+        try #require(await waitUntil { await clock.totalSamplesAccepted == 1 })
+        let snapshot = try #require(await clock.diagnosticSnapshot())
+        #expect(snapshot.offset == 0)
+        #expect(await requests(fixture.server).count == 2 + ClockSyncBurstStateMachine.requestCount)
         await fixture.connection.shutdown()
         #expect(time.waiterCount == 0)
+    }
+
+    private func sendReply(_ transmitted: Int64, received: Int64, server: MockNoiseServer, serverOffset: Int64 = 1) async throws {
+        let reply = ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: transmitted, serverReceived: transmitted + serverOffset, serverTransmitted: transmitted + serverOffset
+        ))
+        var plaintext = Data([NoiseFrameType.json])
+        try plaintext.append(JSONEncoder().encode(reply))
+        try await server.sendEncrypted(plaintext, receivedAt: [PresentationInstant(
+            rawMicroseconds: received + MonotonicClock.epochAnchorMicroseconds
+        )])
     }
 }

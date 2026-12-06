@@ -230,7 +230,8 @@ struct ServerControllerState: Equatable {
 extension ServerControllerState: Decodable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        supportedCommands = try container.decodeIfPresent([ControllerCommandType].self, forKey: .supportedCommands)
+        supportedCommands = try container.decodeIfPresent([String].self, forKey: .supportedCommands)?
+            .compactMap(ControllerCommandType.init(rawValue:))
         volume = try container.decodeIfPresent(Int.self, forKey: .volume)
         muted = try container.decodeIfPresent(Bool.self, forKey: .muted)
         `repeat` = try container.decodeIfPresent(RepeatMode.self, forKey: .repeat)
