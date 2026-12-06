@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Player catalogs accept sample rates at or above 1334 Hz; lower rates cannot satisfy the supported correction contract.
 
 ### Added
+- `refreshPairingState()` reloads host-mutated pairing records and republishes live capabilities without adding library-owned durable storage.
 - `ServerErrorReason` and `SendspinClientError.connectionRefused(_:)` expose unauthenticated setup refusals for diagnostics.
 - `ClientEvent.pairingAttemptSuperseded(_:)` identifies an attempt replaced or abandoned by server activation.
 - Independent `pairingEvents` subscriptions expose device window and output-hold transitions across sequential client owners.

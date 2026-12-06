@@ -114,6 +114,22 @@ to select a supported audio format, and `setArtworkChannelPreference(channel:pre
 `ArtworkChannelPreference.set(source:format:width:height:)` or `.disable` to update an artwork
 channel. These preferences can be changed while connected and apply to the active or next stream.
 
+### Spec compatibility
+
+Clock request timeouts discard the entire measurement burst, including late replies; only a
+complete timeout-free burst contributes a sample. Unknown controller command strings are ignored
+without dropping known commands. Role identifiers are limited to 64 printable ASCII bytes excluding
+quote and backslash; optional server language lists contain 1–8 tags of at most 35 UTF-8 bytes each.
+
+The output-delay setter remains available while the device has no pairing records. Once any record
+exists, only a long-term session matching a current record and its server binding may advertise or
+execute it. Library record mutations and trust promotion refresh live session capabilities. After
+changing records outside the library's mutation interfaces, call `try await client.refreshPairingState()`;
+a failed reload throws and leaves delay authorization restricted until a successful refresh.
+Already encrypted outbound state frames cannot be withdrawn. Durable storage remains owned by the
+host app; this behavior adds neither polling nor library disk storage. Optional remote naming and
+multichannel-group capabilities are not implemented.
+
 ### API behavior
 
 - `SendspinClientError.connectionRefused(ServerErrorReason)` reports an unauthenticated setup refusal for diagnostics, not proof of server identity.
