@@ -41,10 +41,8 @@ public struct VersionedRole: Codable, Sendable, Hashable, ExpressibleByStringLit
         self.version = version
     }
 
-    /// Creates a versioned role from a string literal.
-    ///
-    /// Splits at the first `@`, or defaults an omitted version to `"v1"`.
-    /// Configuration and encoding reject invalid identifiers without trapping.
+    /// Creates a role literal, splitting at the first `@` or defaulting to `v1`.
+    /// Construction does not validate; configuration and encoding reject invalid identifiers.
     public init(stringLiteral value: String) {
         if let atIndex = value.firstIndex(of: "@") {
             role = String(value[..<atIndex])

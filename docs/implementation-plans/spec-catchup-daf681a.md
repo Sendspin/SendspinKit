@@ -21,6 +21,12 @@ Optional server languages require a present string array of 1–8 entries, each 
 
 Mutation checks reject omitted role length, language count and language byte guards. Review includes all raw constructors, first-`@` compatibility, encoded hello and activation boundaries. Clock send-completion generation invalidation and the engine-start publication test race are separate follow-ups, not part of AC04.
 
+## Follow-up verification
+
+Discarding a clock burst advances its generation so a suspended send completion cannot count toward the next burst. An encrypted virtual-time held-completion test verifies zero discarded count and no filter feed before eight fresh replies; removing generation invalidation fails the test. The engine-start failure test settles initial publication before its baseline, then waits boundedly for a newer wire snapshot; removing failure publication fails that wait.
+
+The retained AC04 strict-pool log records a concurrent mixed Origin-upgrade admission-count failure but omits the actual count. Twelve targeted strict-pool repetitions pass; full-pool follow-ups also expose an HTTP-400 Origin rejection handed off as a transport, and a peer reset. The fixture retains and explicitly closes admitted transports, reports actual counts, and serializes independent listener instances while preserving concurrent upgrades within each case. Two subsequent full strict-pool runs pass. This mitigates overlapping fixture resources; the underlying Network.framework/admission cause is not established. HTTP 400, no rejected handoff, and client-first delivery assertions remain required.
+
 ## Storage and exclusions
 
 The host application owns durable storage, including optional name and multichannel preferences. This work adds no library durable storage and implements no optional name or multichannel capability. Future typed getters, setters, and change events are design-only. Preserve existing helper scripts; do not modify sibling repositories, launch playback servers, or mutate remotes.
