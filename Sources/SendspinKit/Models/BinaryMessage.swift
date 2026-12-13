@@ -92,6 +92,8 @@ struct ScheduledArtwork: Sendable {
 struct ScheduledMetadata: Sendable {
     let metadata: TrackMetadata
     let localDisplayTime: Int64
+    /// The update's server timestamp, kept so the due time can be recomputed once the clock syncs.
+    var serverTimestamp: Int64?
 }
 
 struct ScheduledColor: Sendable {
