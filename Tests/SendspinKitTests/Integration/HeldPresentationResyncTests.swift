@@ -12,7 +12,7 @@ struct HeldPresentationResyncTests {
         let now: Int64 = 1_000
         let fixture = try await makeEstablishedConnection(
             clock: clock, activeRoles: [.metadataV1], roles: [.metadataV1],
-            scheduleNow: { now }, scheduleSleep: { _ in try await Task.sleep(for: .seconds(3600)) }
+            scheduleNow: { now }, scheduleSleep: { _ in try await Task.sleep(for: .seconds(3_600)) }
         )
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
             metadata: ServerMetadataState(timestamp: 500, title: .value("mid-track"))
@@ -33,7 +33,7 @@ struct HeldPresentationResyncTests {
         let now: Int64 = 1_000
         let fixture = try await makeEstablishedConnection(
             clock: clock, activeRoles: [.metadataV1], roles: [.metadataV1],
-            scheduleNow: { now }, scheduleSleep: { _ in try await Task.sleep(for: .seconds(3600)) }
+            scheduleNow: { now }, scheduleSleep: { _ in try await Task.sleep(for: .seconds(3_600)) }
         )
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
             metadata: ServerMetadataState(timestamp: 1_500, title: .value("next"))
