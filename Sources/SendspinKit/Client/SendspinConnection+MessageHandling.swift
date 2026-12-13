@@ -1248,6 +1248,7 @@ extension SendspinConnection {
         if !isClockSynced, await clock.hasSynced {
             isClockSynced = true
             controlSink.enqueue(.clockSyncEstablished)
+            await rescheduleHeldPresentation()
             try? await publishClientState()
         }
 
@@ -1295,14 +1296,9 @@ extension SendspinConnection {
             let timestamp = metadata.timestamp ?? 0
             let localTime = await clock.serverTimeToLocal(timestamp)
             if localTime > scheduleNow() {
-                metadataPending = ScheduledMetadata(metadata: trackMetadata, localDisplayTime: localTime)
-                metadataScheduleTask?.cancel()
-                let sleep = scheduleSleep
-                let now = scheduleNow
-                metadataScheduleTask = Task { [weak self] in
-                    try? await sleep(.microseconds(max(0, localTime - now())))
-                    await self?.applyPendingMetadata()
-                }
+                scheduleMetadata(ScheduledMetadata(
+                    metadata: trackMetadata, localDisplayTime: localTime, serverTimestamp: timestamp
+                ))
             } else {
                 metadataPending = nil
                 metadataScheduleTask?.cancel()
@@ -1358,14 +1354,7 @@ extension SendspinConnection {
                 onLight: color.onLight.merge(previous: nil)
             )
             if localDisplayTime > scheduleNow() {
-                colorPending = ScheduledColor(color: colorState, localDisplayTime: localDisplayTime)
-                colorScheduleTask?.cancel()
-                let sleep = scheduleSleep
-                let now = scheduleNow
-                colorScheduleTask = Task { [weak self] in
-                    try? await sleep(.microseconds(max(0, localDisplayTime - now())))
-                    await self?.applyPendingColor()
-                }
+                scheduleColor(ScheduledColor(color: colorState, localDisplayTime: localDisplayTime))
             } else {
                 colorPending = nil
                 colorScheduleTask?.cancel()
@@ -1849,6 +1838,73 @@ extension SendspinConnection {
         derivedMinBufferMs = target
         lastPublishedMinBufferMs = target
         try? await publishClientState()
+    }
+
+    private func scheduleMetadata(_ pending: ScheduledMetadata) {
+        metadataPending = pending
+        metadataScheduleTask?.cancel()
+        let sleep = scheduleSleep
+        let now = scheduleNow
+        let due = pending.localDisplayTime
+        metadataScheduleTask = Task { [weak self] in
+            try? await sleep(.microseconds(max(0, due - now())))
+            await self?.applyPendingMetadata()
+        }
+    }
+
+    private func scheduleColor(_ pending: ScheduledColor) {
+        colorPending = pending
+        colorScheduleTask?.cancel()
+        let sleep = scheduleSleep
+        let now = scheduleNow
+        let due = pending.localDisplayTime
+        colorScheduleTask = Task { [weak self] in
+            try? await sleep(.microseconds(max(0, due - now())))
+            await self?.applyPendingColor()
+        }
+    }
+
+    /// Recompute the due time of metadata and color held before the clock synced.
+    ///
+    /// Before the first sync, `serverTimeToLocal` assumes a zero offset, which puts a
+    /// server timestamp as far in the future as the server's clock is ahead of the
+    /// client's process clock: often days. The `server/state` snapshot a client gets on
+    /// connecting, or on joining a group mid-track, arrives before sync, so without this
+    /// it would be held until long after the track ended.
+    func rescheduleHeldPresentation() async {
+        if let pending = metadataPending, let timestamp = pending.serverTimestamp {
+            let due = await clock.serverTimeToLocal(timestamp)
+            // A newer update may have replaced the pending one while converting, and a
+            // due time that hasn't moved keeps its timer.
+            if metadataPending?.serverTimestamp == timestamp, due != pending.localDisplayTime {
+                let updated = ScheduledMetadata(
+                    metadata: pending.metadata, localDisplayTime: due, serverTimestamp: timestamp
+                )
+                if due > scheduleNow() {
+                    scheduleMetadata(updated)
+                } else {
+                    metadataPending = updated
+                    metadataScheduleTask?.cancel()
+                    metadataScheduleTask = nil
+                    applyPendingMetadata()
+                }
+            }
+        }
+        if let pending = colorPending {
+            let timestamp = pending.color.serverTimestamp
+            let due = await clock.serverTimeToLocal(timestamp)
+            if colorPending?.color.serverTimestamp == timestamp, due != pending.localDisplayTime {
+                let updated = ScheduledColor(color: pending.color, localDisplayTime: due)
+                if due > scheduleNow() {
+                    scheduleColor(updated)
+                } else {
+                    colorPending = updated
+                    colorScheduleTask?.cancel()
+                    colorScheduleTask = nil
+                    applyPendingColor()
+                }
+            }
+        }
     }
 
     private func applyPendingMetadata() {
