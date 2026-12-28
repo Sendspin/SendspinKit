@@ -132,7 +132,7 @@ struct PskCandidateTests {
     }
 
     @Test("Pairing token rejects unknown versions and short payloads")
-    func pairingTokenRejectsInvalidPayloads() throws {
+    func pairingTokenRejectsInvalidPayloads() {
         #expect(throws: PairingTokenError.invalidVersion) {
             try PairingToken(string: "SP:1AAAA")
         }
@@ -210,7 +210,7 @@ struct PskCandidateTests {
     }
 
     @Test("Dynamic pairing budget storage failures are thrown")
-    func dynamicPairingBudgetFailureIsNotSilenced() async throws {
+    func dynamicPairingBudgetFailureIsNotSilenced() async {
         let store = FailingDynamicBudgetStore()
         await #expect(throws: PairingRecordStoreError.storageExhausted) {
             try await store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)

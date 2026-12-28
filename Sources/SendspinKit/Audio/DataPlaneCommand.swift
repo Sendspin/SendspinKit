@@ -108,7 +108,7 @@ enum DataPlaneCommand: Sendable {
     case chunkAtGenerationWithSendAhead(Data, ts: Int64, sendAhead: UInt32, generation: UInt64)
 
     /// Clear buffered audio for the given roles (nil = all roles).
-    case streamClear(roles: [String]?)
+    case streamClear(roles: [String]?, fromTimestamp: Int64? = nil)
 
     /// End the audio stream, truncating unplayed audio for the given roles (nil = all roles).
     case streamEnd(roles: [String]?)
@@ -124,6 +124,7 @@ enum DataPlaneCommand: Sendable {
 
     /// Set output delay in milliseconds (subtracted from local scheduled play times).
     case setOutputDelay(Int)
+    case outputRoute(AudioOutputSnapshot, sequence: UInt64)
 }
 
 /// Payload-free tag for a DataPlaneCommand, used to record apply order without retaining audio Data.
@@ -135,6 +136,7 @@ enum DataPlaneCommandKind {
     case formatChange
     case routeInvalidatedFormatChange
     case setOutputDelay
+    case outputRoute
 }
 
 extension DataPlaneCommand {
@@ -159,12 +161,15 @@ extension DataPlaneCommand {
             .routeInvalidatedFormatChange
         case .setOutputDelay:
             .setOutputDelay
+        case .outputRoute:
+            .outputRoute
         }
     }
 }
 
 /// Report emitted by the AudioEngine upward to the client for lifecycle and state transitions.
 enum EngineReport {
+    case backendLeadTime(Int)
     /// Audio stream started successfully with the applied format.
     case started(AudioFormatSpec, startGeneration: UInt64 = 0)
 

@@ -55,15 +55,9 @@ struct ServerActivatePayload: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         activities = try container.decode([Activity].self, forKey: .activities)
-        // Skip unparseable role entries rather than failing the whole activate —
-        // same forward-compat rationale as server/hello's old role handling: one
-        // future-shaped role string must not cost every role we do understand.
-        if let rawRoles = try container.decodeIfPresent([String].self, forKey: .activeRoles) {
-            activeRoles = rawRoles.compactMap(VersionedRole.init(identifier:))
-        } else {
-            activeRoles = nil
-        }
-        pairing = try container.decodeIfPresent(PairingDirective.self, forKey: .pairing)
+        activeRoles = try container.decodeOptional([VersionedRole].self, forKey: .activeRoles)
+        pairing = activities.contains(.pairing)
+            ? try container.decodeOptional(PairingDirective.self, forKey: .pairing) : nil
     }
 }
 

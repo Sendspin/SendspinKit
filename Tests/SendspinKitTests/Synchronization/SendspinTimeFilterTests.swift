@@ -93,17 +93,16 @@ struct SendspinTimeFilterTests {
         #expect(abs(filter.drift - trueDrift) < 0.0001)
     }
 
-    // MARK: - RTT floor
+    // MARK: - Nonpositive error admission
 
     @Test
     func handlesZeroMaxErrorLocalhost() {
         var filter = SendspinTimeFilter()
-        // maxError of 0 should be floored to 1.0μs internally
         filter.update(timeAdded: 1_000, measurement: 500.0, maxError: 0.0)
 
-        #expect(filter.isInitialized)
-        // (floor · maxErrorScale)² = (1.0 · 0.5)² = 0.25
-        #expect(filter.offsetCovariance == 0.25)
+        #expect(!filter.isInitialized)
+        #expect(filter.lastUpdate == 0)
+        #expect(filter.offsetCovariance == .infinity)
         #expect(!filter.offset.isNaN)
         #expect(!filter.offsetCovariance.isNaN)
     }

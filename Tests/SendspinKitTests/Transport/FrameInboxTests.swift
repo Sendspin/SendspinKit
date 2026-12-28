@@ -3,13 +3,30 @@ import Foundation
 import Testing
 
 struct FrameInboxTests {
+    @Test("Delivery metadata survives buffered consumption")
+    func receiveStampSurvivesInboxDelay() async {
+        let inbox = FrameInbox()
+        let delivered = PresentationInstant.now.adding(.seconds(-1))
+        inbox.yield(.text("control", receivedAt: delivered))
+        inbox.yield(.binary(Data([NoiseFrameType.json]), receivedAt: delivered))
+        inbox.finish()
+        guard case let .text(_, textStamp) = await inbox.next(),
+              case let .binary(_, binaryStamp) = await inbox.next()
+        else {
+            Issue.record("Expected buffered text and binary frames")
+            return
+        }
+        #expect(textStamp == delivered)
+        #expect(binaryStamp == delivered)
+    }
+
     // MARK: - FIFO delivery
 
     @Test("Buffered frames are delivered FIFO")
     func bufferedFramesFIFO() async {
         let inbox = FrameInbox()
-        inbox.yield(.text("a"))
-        inbox.yield(.binary(Data([0x01])))
+        inbox.yield(.text("a", receivedAt: .now))
+        inbox.yield(.binary(Data([0x01]), receivedAt: .now))
 
         #expect(await isText(inbox.next(), "a"))
         #expect(await isBinary(inbox.next(), Data([0x01])))
@@ -18,9 +35,9 @@ struct FrameInboxTests {
     @Test("Text and binary frames preserve interleaved wire order")
     func interleavedKindsPreserveOrder() async {
         let inbox = FrameInbox()
-        inbox.yield(.text("1"))
-        inbox.yield(.binary(Data([0x02])))
-        inbox.yield(.text("3"))
+        inbox.yield(.text("1", receivedAt: .now))
+        inbox.yield(.binary(Data([0x02]), receivedAt: .now))
+        inbox.yield(.text("3", receivedAt: .now))
         inbox.finish()
 
         #expect(await isText(inbox.next(), "1"))
@@ -34,13 +51,13 @@ struct FrameInboxTests {
         let inbox = FrameInbox()
         let count = 1_000
         for i in 0 ..< count {
-            inbox.yield(.binary(Data([UInt8(i & 0xFF)])))
+            inbox.yield(.binary(Data([UInt8(i & 0xFF)]), receivedAt: .now))
         }
         inbox.finish()
 
         var received: [UInt8] = []
         while let frame = await inbox.next() {
-            if case let .binary(data) = frame, let byte = data.first {
+            if case let .binary(data, _) = frame, let byte = data.first {
                 received.append(byte)
             }
         }
@@ -58,7 +75,7 @@ struct FrameInboxTests {
         // Let the consumer actually park (exercises the parked path; the assertion
         // holds even if the yield wins the race and the frame buffers first).
         try? await Task.sleep(for: .milliseconds(20))
-        inbox.yield(.text("late"))
+        inbox.yield(.text("late", receivedAt: .now))
 
         #expect(await isText(pulled, "late"))
     }
@@ -138,7 +155,7 @@ struct FrameInboxTests {
     @Test("nil is terminal: buffered frames drain first, then next() stays nil")
     func terminalNilAfterDrain() async {
         let inbox = FrameInbox()
-        inbox.yield(.text("a"))
+        inbox.yield(.text("a", receivedAt: .now))
         inbox.finish()
 
         #expect(await isText(inbox.next(), "a")) // buffered frame drains
@@ -150,7 +167,7 @@ struct FrameInboxTests {
     func yieldAfterFinishDropped() async {
         let inbox = FrameInbox()
         inbox.finish()
-        inbox.yield(.text("ignored"))
+        inbox.yield(.text("ignored", receivedAt: .now))
         #expect(await inbox.next() == nil)
     }
 
@@ -167,14 +184,14 @@ struct FrameInboxTests {
 // MARK: - Frame matchers
 
 private func isText(_ frame: TransportFrame?, _ expected: String) -> Bool {
-    if case let .text(value) = frame {
+    if case let .text(value, _) = frame {
         return value == expected
     }
     return false
 }
 
 private func isBinary(_ frame: TransportFrame?, _ expected: Data) -> Bool {
-    if case let .binary(value) = frame {
+    if case let .binary(value, _) = frame {
         return value == expected
     }
     return false

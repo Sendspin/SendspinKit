@@ -17,12 +17,8 @@ struct StreamStartPayload: Codable, Equatable {
     let visualizer: StreamStartVisualizer?
 }
 
-/// Player stream configuration within stream/start.
-///
-/// `codec` is `String` rather than `AudioCodec` because this is a server-provided
-/// type — the server may support codecs the client doesn't know about yet. The client
-/// validates the codec when building `AudioFormatSpec` and surfaces a structured
-/// `.unsupportedCodec` error if it's unrecognized.
+/// Player stream configuration within stream/start. `codec` is a `String` so any value
+/// decodes; the connection closes unless the format is one the session advertised.
 struct StreamStartPlayer: Codable, Equatable {
     let codec: String
     let sampleRate: Int
@@ -133,12 +129,29 @@ struct StreamClearMessage: SendspinMessage, Equatable {
 }
 
 struct StreamClearPayload: Codable, Equatable {
-    /// Which roles to clear. If nil, clears all roles.
-    /// Typed as `[String]?` because the spec allows application-specific roles
-    /// (prefixed with `_`), making this an open set.
     let roles: [String]?
+    let serverTransmitted: Int64
+    let fromTimestamp: Int64?
 
-    init(roles: [String]? = nil) {
+    private enum CodingKeys: String, CodingKey {
+        case roles
+        case serverTransmitted = "server_transmitted"
+        case fromTimestamp = "from_timestamp"
+    }
+
+    init(roles: [String]? = nil, serverTransmitted: Int64 = 0, fromTimestamp: Int64? = nil) {
         self.roles = roles
+        self.serverTransmitted = serverTransmitted
+        self.fromTimestamp = fromTimestamp
+    }
+
+    init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        serverTransmitted = try values.decode(Int64.self, forKey: .serverTransmitted)
+        fromTimestamp = values.contains(.fromTimestamp) ? try values.decode(Int64.self, forKey: .fromTimestamp) : nil
+        roles = values.contains(.roles) ? try values.decode([String].self, forKey: .roles) : nil
+        if let roles, roles.isEmpty || !roles.allSatisfy({ $0 == "player" || $0 == "visualizer" || $0.hasPrefix("_") }) {
+            throw DecodingError.dataCorruptedError(forKey: .roles, in: values, debugDescription: "Roles must be nonempty")
+        }
     }
 }

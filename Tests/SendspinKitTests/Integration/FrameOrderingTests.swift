@@ -120,7 +120,8 @@ struct FrameOrderingTests {
             playerConfig: PlayerConfiguration(
                 bufferCapacity: 65_536,
                 supportedFormats: [
-                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16)
+                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16),
+                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 16_000, bitDepth: 16)
                 ],
                 volumeMode: .none,
                 emitRawAudioEvents: true
@@ -149,7 +150,7 @@ struct FrameOrderingTests {
             audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider()
         )
         client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
-        let mock = try await connectClient(client)
+        let mock = try await connectClient(client, activeRoles: [.playerV1])
         let chunks = CollectedValues<AudioChunk>()
         let collectTask = Task {
             for await chunk in client.audioChunks {
@@ -283,7 +284,7 @@ struct FrameOrderingTests {
         // audio data stream. This therefore asserts the gate via event *counts* and
         // *eventual* lifecycle delivery — not the cross-class interleaving.
         let client = try makePlayerClient()
-        let mock = try await connectClient(client)
+        let mock = try await connectClient(client, activeRoles: [.playerV1])
 
         let stream = client.events()
         var events: [ClientEvent] = []
@@ -413,7 +414,7 @@ struct FrameOrderingTests {
         // clock sync can translate their server timestamps to local display times.
         let visualizerConfig = try VisualizerConfiguration(types: [.loudness], rateMax: 30)
         let client = try makePlayerClient(roles: [.playerV1, .visualizerV1], visualizerConfig: visualizerConfig)
-        let mock = try await connectClient(client, activeRoles: [.playerV1, .visualizerV1])
+        let mock = try await connectClient(client, activeRoles: [.playerV1, .visualizerV1], synchronizeClock: false)
 
         let visualizerData = CollectedValues<VisualizerFrame>()
         let visualizerSubscription = try client.acquireVisualizerFrames()
@@ -465,8 +466,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -517,8 +519,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -572,8 +575,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
 
@@ -634,8 +638,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.
@@ -692,8 +697,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.
@@ -749,8 +755,9 @@ struct FrameOrderingTests {
         let client = try makePlayerClient()
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
         // Chunks are dropped before clock sync; establish it so `.chunk` commands reach the engine.

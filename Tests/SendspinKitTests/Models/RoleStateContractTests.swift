@@ -29,7 +29,7 @@ struct RoleStateContractTests {
     }
 
     @Test("active artwork channels require format and positive dimensions")
-    func activeArtworkChannelRequiresCompletePositiveParameters() throws {
+    func activeArtworkChannelRequiresCompletePositiveParameters() {
         #expect(throws: ConfigurationError.invalidArtworkStateChannel) {
             try ArtworkStateChannel(source: .album)
         }
@@ -43,6 +43,24 @@ struct RoleStateContractTests {
             try ArtworkStateChannel(source: .none, format: .jpeg, width: 1, height: 1)
         }
         // Mutation claim: removing any nil/positive/source validation must fail a named case above.
+    }
+
+    @Test("player and visualizer buffer capacities must be greater than zero", arguments: [0, -1])
+    func nonPositiveBufferCapacityIsRejected(_ capacity: Int) throws {
+        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
+        #expect(throws: ConfigurationError.nonPositiveBufferCapacity) {
+            try PlayerConfiguration(bufferCapacity: capacity, supportedFormats: [format])
+        }
+        #expect(throws: ConfigurationError.nonPositiveBufferCapacity) {
+            try VisualizerConfiguration(types: [.loudness], rateMax: 30, bufferCapacity: capacity)
+        }
+    }
+
+    @Test("a buffer capacity of one byte is accepted")
+    func lowestPositiveBufferCapacityIsAccepted() throws {
+        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
+        #expect(try PlayerConfiguration(bufferCapacity: 1, supportedFormats: [format]).bufferCapacity == 1)
+        #expect(try VisualizerConfiguration(types: [.loudness], rateMax: 30, bufferCapacity: 1).bufferCapacity == 1)
     }
 
     @Test("visualizer spectrum request requires spectrum configuration")

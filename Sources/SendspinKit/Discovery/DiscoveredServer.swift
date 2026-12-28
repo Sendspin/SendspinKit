@@ -44,7 +44,7 @@ public struct DiscoveredServer: Sendable, Identifiable, Equatable, Hashable {
         metadata: [String: String] = [:]
     ) {
         self.serviceName = serviceName ?? name
-        self.name = name
+        self.name = PlainText.received(name)
         self.url = url
         self.hostname = hostname
         self.port = port

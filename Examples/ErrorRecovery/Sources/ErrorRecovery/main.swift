@@ -3,21 +3,6 @@ import Dispatch
 import Foundation
 import SendspinKit
 
-// MARK: - URL resolution helper
-
-private func resolveServerURL(server: String?, discover: Bool, timeout: Double) async throws -> URL {
-    if discover {
-        print("Discovering Sendspin servers (\(timeout)s timeout)...")
-    }
-    let url = try await SendspinClient.resolveServerURL(
-        server: server,
-        discover: discover,
-        timeout: .milliseconds(Int(timeout * 1000))
-    )
-    if discover { print("Discovered: \(url)") }
-    return url
-}
-
 // MARK: - Error classification
 
 /// Classify errors as retryable (transient) or fatal (permanent).
@@ -36,9 +21,6 @@ private func isRetryableError(_ error: any Error) -> Bool {
 
     if let streaming = error as? StreamingError {
         switch streaming {
-        case .unsupportedCodec, .invalidFormat:
-            // The server can't serve a format we support — retrying won't help.
-            return false
         case .audioStartFailed:
             // Audio device may be temporarily unavailable (e.g. device switch).
             return true
@@ -144,13 +126,7 @@ struct ErrorRecovery: AsyncParsableCommand {
     )
 
     @Option(name: .long, help: "Server WebSocket URL (e.g. ws://192.168.1.5:8927).")
-    var server: String?
-
-    @Flag(name: .long, help: "Auto-discover a server via mDNS instead of --server.")
-    var discover: Bool = false
-
-    @Option(name: .long, help: "mDNS discovery timeout in seconds.")
-    var timeout: Double = 5.0
+    var server: String
 
     @Option(name: .long, help: "Maximum number of connection attempts (0 = unlimited).")
     var maxRetries: Int = 0
@@ -177,7 +153,7 @@ struct ErrorRecovery: AsyncParsableCommand {
 
     @MainActor
     func run() async throws {
-        let url = try await resolveServerURL(server: server, discover: discover, timeout: timeout)
+        let url = try await SendspinClient.resolveServerURL(server: server, discover: false)
 
         // Shared quit flag: SIGINT handler and the event loop both set this;
         // the retry loop reads it. All accesses happen on MainActor.
@@ -265,8 +241,7 @@ struct ErrorRecovery: AsyncParsableCommand {
                             state.shouldQuit = true
                         case .explicit(let goodbye):
                             print("[\(timestamp())] Disconnected: \(goodbye.rawValue)")
-                            // An explicit disconnect from SIGINT — we're done.
-                            state.shouldQuit = true
+                            state.shouldQuit = state.shouldQuit || goodbye != .shutdown
                         }
                         break eventLoop
 
@@ -275,7 +250,6 @@ struct ErrorRecovery: AsyncParsableCommand {
                          .pairingCodeChanged,
                          .pairingAttemptEnded,
                          .pairingAttemptSuperseded,
-                         .pairingWindowChanged,
                          .audioOutputChanged,
                          .outputFormatStatusChanged,
                          .streamingFailed,

@@ -1,6 +1,17 @@
 import Foundation
 
 extension SendspinClient {
+    /// Reloads host-mutated pairing records and republishes current session capabilities.
+    public func refreshPairingState() async throws {
+        try requireOpen()
+        if let store = pairingConfiguration?.store as? TrustAwarePairingRecordStore {
+            try await store.refresh()
+        }
+        for session in [connection, pairingConnection].compactMap(\.self) {
+            await session.pairingTrustChanged()
+        }
+    }
+
     /// Applies local policy and closes sessions whose normal access depends on being unpaired.
     public func setAccessPolicy(_ policy: AccessPolicy) async throws {
         try requireOpen()
@@ -14,7 +25,7 @@ extension SendspinClient {
             sessionEpoch += 1
             if let runtime = pairingConfiguration?.runtime {
                 let configuration = await runtime.snapshot()
-                await runtime.update(PairingManagementConfiguration(
+                try await runtime.update(PairingManagementConfiguration(
                     pairingPsk: configuration.pairingPsk,
                     pairingPskEnabled: configuration.pairingPskEnabled,
                     unpairedAccessEnabled: policy == .allowUnpaired,
@@ -78,7 +89,9 @@ extension SendspinClient {
                 )
             )
             ownedDevice = device
+            pairingWindowRuntime = device.pairingWindowRuntime
             deviceLease = lease
+            try device.configureOwner(lease, pairing: pairingConfiguration?.runtime)
         } catch {
             try? device.release(lease)
             throw error

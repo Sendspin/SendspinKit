@@ -40,6 +40,31 @@ actor MockTransport: ClientDialingTransport {
     private(set) var disconnectCallCount = 0
 
     /// When enabled, the next outbound frame suspends until ``releaseOutboundFrame()``.
+    private var outboundCompletionGateArmed = false
+    private var outboundCompletionGate: CheckedContinuation<Void, Error>?
+    var isOutboundCompletionHeld: Bool {
+        outboundCompletionGate != nil
+    }
+
+    func holdNextOutboundCompletion() {
+        outboundCompletionGateArmed = true
+    }
+
+    func releaseOutboundCompletion() {
+        outboundCompletionGate?.resume()
+        outboundCompletionGate = nil
+    }
+
+    func failOutboundCompletion() {
+        outboundCompletionGate?.resume(throwing: CancellationError())
+        outboundCompletionGate = nil
+    }
+
+    private func cancelOutboundCompletion() {
+        outboundCompletionGate?.resume(throwing: CancellationError())
+        outboundCompletionGate = nil
+    }
+
     private var outboundFrameGateArmed = false
     private var outboundFrameGateContinuation: CheckedContinuation<Void, Never>?
     private(set) var parkedOutboundBinaryFrame: Data?
@@ -76,7 +101,7 @@ actor MockTransport: ClientDialingTransport {
         }
         await suspendOutboundFrameIfArmed()
         sentTextMessages.append(Data(text.utf8))
-        outbox.yield(.text(text))
+        outbox.yield(.text(text, receivedAt: .now))
     }
 
     func sendBinary(_ data: Data) async throws {
@@ -91,7 +116,16 @@ actor MockTransport: ClientDialingTransport {
         }
         await suspendOutboundFrameIfArmed()
         sentBinaryMessages.append(data)
-        outbox.yield(.binary(data))
+        outbox.yield(.binary(data, receivedAt: .now))
+        if outboundCompletionGateArmed {
+            outboundCompletionGateArmed = false
+            try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                try await withCheckedThrowingContinuation { outboundCompletionGate = $0 }
+            } onCancel: {
+                Task { await self.cancelOutboundCompletion() }
+            }
+        }
     }
 
     private func suspendOutboundFrameIfArmed() async {
@@ -134,13 +168,17 @@ actor MockTransport: ClientDialingTransport {
         if let sender = encryptedTextSender {
             try? await sender(json)
         } else {
-            inbox.yield(.text(json))
+            inbox.yield(.text(json, receivedAt: .now))
         }
     }
 
     /// Inject raw binary data as if the server sent it.
     func injectBinary(_ data: Data) {
-        inbox.yield(.binary(data))
+        injectBinary(data, receivedAt: .now)
+    }
+
+    func injectBinary(_ data: Data, receivedAt: PresentationInstant) {
+        inbox.yield(.binary(data, receivedAt: receivedAt))
     }
 
     func installEncryptedBinarySender(_ sender: @escaping @Sendable (Data) async throws -> Void) {

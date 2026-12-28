@@ -67,29 +67,26 @@ enum ActivationAdmissibility {
         }
     }
 
-    /// Evaluate one `server/activate` against the session context. `activeRoles`
-    /// are the resolved roles — payload roles, or the persisted set when the
-    /// payload omits them — already filtered to roles this client listed.
+    /// Evaluate resolved payload or persisted roles against the advertised role set.
     static func evaluate(
         activities: Set<Activity>,
         activeRoles: Set<VersionedRole>,
         pairing: PairingDirective?,
+        supportedRoles: Set<VersionedRole>,
         session: SessionContext
     ) -> ActivationVerdict {
         let category = session.category
         let unpairedAccessEnabled = session.unpairedAccessEnabled
         let offeredPairMethods = session.offeredPairMethods
         let offeredDynamicFormats = session.offeredDynamicFormats
+        let rolesSupported = activeRoles.isSubset(of: supportedRoles)
         func admissible(unpairedAccess: Bool) -> Bool {
-            guard isAllowedSet(activities, category: category, unpairedAccessEnabled: unpairedAccess)
+            guard rolesSupported, isAllowedSet(activities, category: category, unpairedAccessEnabled: unpairedAccess)
             else { return false }
             if !activeRoles.isEmpty,
                !isPlaybackCapable(activities, category: category, unpairedAccessEnabled: unpairedAccess) {
                 return false
             }
-            // source@v1 is forbidden at trust level 'none'; this client never
-            // advertises source, and roles are filtered to advertised ones upstream,
-            // so no explicit check is needed here.
             if activities.contains(.pairing) {
                 guard let pairing, pairingMethodAcceptable(pairing) else { return false }
             }
@@ -98,7 +95,7 @@ enum ActivationAdmissibility {
 
         func pairingMethodAcceptable(_ pairing: PairingDirective) -> Bool {
             // Pairing PSK is restricted to its dedicated PSK; code methods use
-            // sentinel or long-term sessions.
+            // Sentinel sessions only.
             let methodAllowedForCategory: Bool = if pairing.method == PairMethod.pairingPsk {
                 category == .pairing
             } else if pairing.method == PairMethod.dynamicPairingCode || pairing.method == PairMethod.staticPairingCode {
@@ -127,16 +124,16 @@ enum ActivationAdmissibility {
         if category != .longTerm, !unpairedAccessEnabled, admissible(unpairedAccess: true) {
             return .close(.pairingRequired)
         }
-        // 2. Disallowed activity set, or roles on a non-playback-capable connection.
-        if !isAllowedSet(activities, category: category, unpairedAccessEnabled: unpairedAccessEnabled) {
+        // Disallowed activities or roles take precedence over method rejection.
+        if !rolesSupported || !isAllowedSet(activities, category: category, unpairedAccessEnabled: unpairedAccessEnabled) {
             return .close(.unauthorized)
         }
         if !activeRoles.isEmpty,
            !isPlaybackCapable(activities, category: category, unpairedAccessEnabled: unpairedAccessEnabled) {
             return .close(.unauthorized)
         }
-        // 3. Only the pairing directive can be at fault now: disallowed or
-        //    unoffered method/format → abort, connection stays open.
+        // Only the pairing directive can be at fault now: disallowed or
+        // unoffered method/format → abort, connection stays open.
         return .abortPairing
     }
 }
@@ -155,9 +152,56 @@ enum MultiServerAdmission {
     struct Candidate: Sendable {
         let serverId: String
         let activities: Set<Activity>
-        /// An in-progress pairing attempt is never displaced by an incoming
-        /// playback or pairing connection.
+        /// An in-progress pairing attempt is not displaced by another server's incoming playback
+        /// or pairing connection; a provisional connection from its own server still replaces it.
         var isPairingAttempt = false
+    }
+
+    static let sessionCapacity = 2
+
+    struct Session: Sendable {
+        /// Connection identity, not server identity: separate sessions may name the same server.
+        let id: UUID
+        let candidate: Candidate
+    }
+
+    enum ActivationDecision: Equatable, Sendable {
+        case admit(displacing: Set<UUID>)
+        case reject
+    }
+
+    /// Call only after activation admissibility succeeds. Inadmissible activations use
+    /// their own response precedence and must never reach conflict arbitration.
+    /// The incoming candidate contains the new declaration; admitted candidates contain
+    /// current activities and actual in-progress-attempt protection, not pending pairing.
+    /// The caller must keep this snapshot authoritative until applying the whole result.
+    static func evaluate(
+        incoming: Session,
+        admitted: [Session],
+        isProvisional: Bool,
+        lastPlaybackServerId: String?
+    ) -> ActivationDecision {
+        let others = admitted.filter { $0.id != incoming.id }
+        // A provisional connection replaces every admitted session of its own server, protected
+        // or not; that conflict is decided before the capacity fallback.
+        let sameServer = Set(others.filter {
+            isProvisional && $0.candidate.serverId == incoming.candidate.serverId
+        }.map(\.id))
+        var conflicts = others.filter {
+            sameServer.contains($0.id) || !incoming.candidate.activities.isDisjoint(with: $0.candidate.activities)
+        }
+        if isProvisional, others.count >= sessionCapacity, conflicts.isEmpty {
+            conflicts = others.filter(\.candidate.activities.isEmpty)
+            guard !conflicts.isEmpty else { return .reject }
+        }
+        guard conflicts.allSatisfy({
+            sameServer.contains($0.id) || arbitrate(
+                incoming: incoming.candidate,
+                existing: $0.candidate,
+                lastPlaybackServerId: lastPlaybackServerId
+            ) == .acceptIncoming
+        }) else { return .reject }
+        return .admit(displacing: Set(conflicts.map(\.id)))
     }
 
     static func arbitrate(

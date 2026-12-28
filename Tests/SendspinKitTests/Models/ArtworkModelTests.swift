@@ -111,7 +111,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsNegativeWidthForActiveChannelViaDecode() {
         let json = Data("""
-        {"source": "album", "format": "jpeg", "media_width": -1, "media_height": 300}
+        {"source": "album", "format": "jpeg", "width": -1, "height": 300}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -122,7 +122,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsZeroWidthForActiveChannelViaDecode() {
         let json = Data("""
-        {"source": "album", "format": "jpeg", "media_width": 0, "media_height": 300}
+        {"source": "album", "format": "jpeg", "width": 0, "height": 300}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -133,7 +133,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsZeroHeightForActiveChannelViaDecode() {
         let json = Data("""
-        {"source": "album", "format": "jpeg", "media_width": 300, "media_height": 0}
+        {"source": "album", "format": "jpeg", "width": 300, "height": 0}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -144,7 +144,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsNegativeHeightForActiveChannelViaDecode() {
         let json = Data("""
-        {"source": "album", "format": "jpeg", "media_width": 300, "media_height": -1}
+        {"source": "album", "format": "jpeg", "width": 300, "height": -1}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -155,7 +155,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsNegativeWidthForNoneChannelViaDecode() {
         let json = Data("""
-        {"source": "none", "format": "jpeg", "media_width": -1, "media_height": 0}
+        {"source": "none", "format": "jpeg", "width": -1, "height": 0}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -166,7 +166,7 @@ struct ArtworkModelTests {
     @Test
     func artworkChannel_rejectsNegativeHeightForNoneChannelViaDecode() {
         let json = Data("""
-        {"source": "none", "format": "jpeg", "media_width": 0, "media_height": -1}
+        {"source": "none", "format": "jpeg", "width": 0, "height": -1}
         """.utf8)
 
         #expect(throws: DecodingError.self) {
@@ -178,7 +178,7 @@ struct ArtworkModelTests {
     func artworkChannel_rejectsBothDimensionsBadForActiveChannelViaDecode() {
         // Documents first-failure-wins: width is checked before height
         let json = Data("""
-        {"source": "album", "format": "jpeg", "media_width": -1, "media_height": -1}
+        {"source": "album", "format": "jpeg", "width": -1, "height": -1}
         """.utf8)
 
         #expect(throws: DecodingError.self) {

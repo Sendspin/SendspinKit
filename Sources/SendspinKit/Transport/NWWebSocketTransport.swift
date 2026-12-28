@@ -292,6 +292,7 @@ actor NWWebSocketTransport: ClientDialingTransport {
     /// between `cancel()` aborting pending receives and frames still in the buffer.
     private nonisolated func receiveNext(on connection: NWConnection) {
         connection.receiveMessage { [weak self] content, context, _, error in
+            let receivedAt = PresentationInstant.now
             guard let self else { return }
 
             if let error {
@@ -316,11 +317,11 @@ actor NWWebSocketTransport: ClientDialingTransport {
                 switch metadata.opcode {
                 case .text:
                     if let data = content, let text = String(data: data, encoding: .utf8) {
-                        inbox.yield(.text(text))
+                        inbox.yield(.text(text, receivedAt: receivedAt))
                     }
                 case .binary:
                     if let data = content {
-                        inbox.yield(.binary(data))
+                        inbox.yield(.binary(data, receivedAt: receivedAt))
                     }
                 case .close:
                     // Note the close but keep receiving — data frames may be queued behind

@@ -1,14 +1,13 @@
 import Foundation
 
-/// A single incoming WebSocket frame, tagged by payload kind.
-///
-/// Transports deliver text and binary frames through one ordered pull interface so the
-/// exact wire order is preserved end-to-end.
+/// One incoming WebSocket frame, delivered in wire order through a single pull interface.
+/// Stamp `receivedAt` with `PresentationInstant.now` at WebSocket delivery, before any
+/// queueing or actor hop; consumers must not restamp it.
 public enum TransportFrame: Sendable {
     /// Text frame (a JSON control message).
-    case text(String)
+    case text(String, receivedAt: PresentationInstant)
     /// Binary frame (audio, artwork, or visualization data).
-    case binary(Data)
+    case binary(Data, receivedAt: PresentationInstant)
 }
 
 /// Why a transport's frame stream ended.

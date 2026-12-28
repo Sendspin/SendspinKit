@@ -4,15 +4,15 @@ import Foundation
 ///
 /// Wraps `SendspinTimeFilter` with:
 /// - NTP four-timestamp processing (client_tx, server_rx, server_tx, client_rx)
-/// - RTT gating (rejects samples with negative or excessive round-trip times)
+/// - Strictly positive integer error and increasing receive-time admission
 /// - Absolute time conversion (process-relative → Unix epoch for Date construction)
 actor ClockSynchronizer: ClockSyncProtocol {
     /// Point-in-time snapshot of clock sync diagnostics, returned by ``diagnosticSnapshot()``.
     ///
     /// `rtt` is the most recent accepted RTT. `rawRtt` is the most recent RTT including
-    /// samples rejected by the RTT gate — useful for spotting connectivity spikes in
+    /// samples rejected by the filter admission check — useful for spotting connectivity spikes in
     /// telemetry where the gate would otherwise hide them. `rawRttWasRejected` is
-    /// `true` when the most recent sample failed the RTT gate, so consumers don't
+    /// `true` when the most recent sample failed the filter admission check, so consumers don't
     /// have to infer rejection from `rawRtt != rtt` (which misses coincidental
     /// equality and is wrong while the latched values are both 0 at startup).
     ///
@@ -28,22 +28,12 @@ actor ClockSynchronizer: ClockSyncProtocol {
         let sampleCount: Int64
     }
 
-    // MARK: - Constants
-
-    /// Maximum acceptable round-trip time (100ms). Samples with RTT above this
-    /// are rejected as too noisy to improve the filter estimate.
-    private static let maxAcceptableRttMicroseconds: Int64 = 100_000
-
-    /// Minimum RTT used for measurement error calculation. Prevents zero-variance
-    /// on localhost where RTT can be near-zero. From the Rust reference port.
-    private static let rttFloorMicroseconds: Int64 = 1
-
     // MARK: - State
 
     private var filter = SendspinTimeFilter()
 
     /// Most recent accepted round-trip time in microseconds.
-    /// Only updated when a sample passes the RTT gate.
+    /// Only updated when a sample passes the filter admission check.
     private(set) var latestAcceptedRtt: Int64 = 0
 
     /// Most recent raw round-trip time in microseconds, including rejected samples.
@@ -58,7 +48,7 @@ actor ClockSynchronizer: ClockSyncProtocol {
     private(set) var totalSamplesAccepted: Int64 = 0
 
     /// `true` when the most recent `processServerTime` call rejected its sample
-    /// via the RTT gate. Lets consumers distinguish a coincidentally-equal
+    /// via the filter admission check. Lets consumers distinguish a coincidentally-equal
     /// `rawRtt == latestAcceptedRtt` from an actually-accepted sample.
     private(set) var lastSampleWasRejected: Bool = false
 
@@ -99,53 +89,21 @@ actor ClockSynchronizer: ClockSyncProtocol {
         serverTransmitted: Int64,
         clientReceived: Int64
     ) {
-        // NTP offset and RTT. These run BEFORE the RTT gate, on unvalidated wire
-        // timestamps, so overflow has to be reported rather than trapped.
-        let clientSpan = clientReceived.subtractingReportingOverflow(clientTransmitted)
-        let serverSpan = serverTransmitted.subtractingReportingOverflow(serverReceived)
-        guard !clientSpan.overflow, !serverSpan.overflow else {
-            lastSampleWasRejected = true
-            return
-        }
-        let rttResult = clientSpan.partialValue.subtractingReportingOverflow(serverSpan.partialValue)
-        guard !rttResult.overflow else {
-            lastSampleWasRejected = true
-            return
-        }
-        let rtt = rttResult.partialValue
-
-        let receivedDelta = serverReceived.subtractingReportingOverflow(clientTransmitted)
-        let transmittedDelta = serverTransmitted.subtractingReportingOverflow(clientReceived)
-        guard !receivedDelta.overflow, !transmittedDelta.overflow else {
-            lastSampleWasRejected = true
-            return
-        }
-        let offsetSum = receivedDelta.partialValue.addingReportingOverflow(transmittedDelta.partialValue)
-        guard !offsetSum.overflow else {
-            lastSampleWasRejected = true
-            return
-        }
-        let measuredOffset = offsetSum.partialValue / 2
-
-        // Always record raw RTT for spike diagnostics
-        latestRawRtt = rtt
-
-        // Gate: reject samples with negative or excessive RTT
-        guard rtt >= 0, rtt <= Self.maxAcceptableRttMicroseconds else {
-            lastSampleWasRejected = true
-            return
-        }
-
-        lastSampleWasRejected = false
-        latestAcceptedRtt = rtt
-
-        // Feed into the Kalman filter
-        let maxError = Double(max(rtt, Self.rttFloorMicroseconds)) / 2.0
-        filter.update(
-            timeAdded: clientReceived,
-            measurement: Double(measuredOffset),
-            maxError: maxError
+        let sample = ClockSyncMeasurement(
+            clientTransmitted: clientTransmitted,
+            serverReceived: serverReceived,
+            serverTransmitted: serverTransmitted,
+            clientReceived: clientReceived
         )
+        latestRawRtt = sample.roundTripTime
+        guard sample.timeAdded > filter.lastUpdate, sample.maxError > 0 else {
+            lastSampleWasRejected = true
+            return
+        }
+
+        filter.update(timeAdded: sample.timeAdded, measurement: sample.offset, maxError: sample.maxError)
+        lastSampleWasRejected = false
+        latestAcceptedRtt = sample.roundTripTime
         totalSamplesAccepted &+= 1
     }
 

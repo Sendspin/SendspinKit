@@ -20,7 +20,7 @@ struct DeviceOpenRaceTests {
     }
 
     @Test("a lost create with no durable winner fails without installing a loser")
-    func missingWinnerFails() async throws {
+    func missingWinnerFails() async {
         let storage = WinnerDeviceStorage(snapshot: nil)
 
         await #expect(throws: SendspinDeviceError.invalidSnapshot) {
@@ -32,7 +32,7 @@ struct DeviceOpenRaceTests {
     }
 
     @Test("a lost create with an invalid durable winner fails without saving")
-    func invalidWinnerFails() async throws {
+    func invalidWinnerFails() async {
         let storage = WinnerDeviceStorage(snapshot: Data())
 
         await #expect(throws: SendspinDeviceError.invalidSnapshot) {

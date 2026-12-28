@@ -11,22 +11,22 @@ private extension SendspinConnection {
 struct PlayerStreamConfigurationTests {
     @Test("Successful outcomes emit one start across configuration updates", arguments: [true, false])
     func successfulOutcomesStartOnce(staleFirstReport: Bool) async throws {
-        let fixture = try await makeEstablishedConnection(startConnection: false)
+        let format = try stereoFLACFixtureFormat()
+        let fixture = try await makeEstablishedConnection(playerFormats: [format], startConnection: false)
         let connection = fixture.connection
-        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         let first = await connection.playerStartGeneration
         if !staleFirstReport {
             await connection.applyEngineReport(.started(format, startGeneration: first))
         }
-        await connection.handleStreamStart(announcement(format, header: Data("second".utf8)))
+        try await connection.handleStreamStart(announcement(format, signatureByte: 2))
         let second = await connection.playerStartGeneration
         if staleFirstReport {
             await connection.applyEngineReport(.started(format, startGeneration: first))
         }
         await connection.applyEngineReport(.formatApplied(format, startGeneration: second))
         if staleFirstReport {
-            await connection.handleStreamStart(announcement(format, header: Data("third".utf8)))
+            try await connection.handleStreamStart(announcement(format, signatureByte: 3))
             let third = await connection.playerStartGeneration
             await connection.applyEngineReport(.formatApplied(format, startGeneration: third))
         }
@@ -46,18 +46,18 @@ struct PlayerStreamConfigurationTests {
 
     @Test("An active stream rebuild changes format and an ended stream starts again")
     func rebuildAndStreamBoundaryChooseEvents() async throws {
-        let fixture = try await makeEstablishedConnection(startConnection: false)
-        let connection = fixture.connection
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
-        await connection.handleStreamStart(announcement(format))
+        let fixture = try await makeEstablishedConnection(playerFormats: [format], startConnection: false)
+        let connection = fixture.connection
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.started(format, startGeneration: connection.playerStartGeneration))
         let beforeRebuild = await connection.playerStartGeneration
         await connection.invalidateTestRoute()
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         #expect(await connection.playerStartGeneration > beforeRebuild)
         await connection.applyEngineReport(.started(format, startGeneration: connection.playerStartGeneration))
         await connection.handleStreamEnd(StreamEndMessage(payload: .init(roles: [StreamRole.player.rawValue])))
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.formatApplied(format, startGeneration: connection.playerStartGeneration))
         connection.controlSink.finish()
         var outcomes: [ConnectionEvent] = []
@@ -75,17 +75,17 @@ struct PlayerStreamConfigurationTests {
 
     @Test("Player role removal resets the first-success event")
     func playerRoleRemovalResetsStart() async throws {
-        let fixture = try await makeEstablishedConnection(startConnection: false)
-        let connection = fixture.connection
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
-        await connection.handleStreamStart(announcement(format))
+        let fixture = try await makeEstablishedConnection(playerFormats: [format], startConnection: false)
+        let connection = fixture.connection
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.started(format, startGeneration: connection.playerStartGeneration))
         await connection.handleServerActivate(ServerActivateMessage(payload: .init(activities: [], activeRoles: [])))
         #expect(await connection.activeRoles.isEmpty)
         #expect(await connection.playerStartedEventEmitted == false)
         await connection.handleServerActivate(ServerActivateMessage(payload: .init(activities: [.playback], activeRoles: [.playerV1])))
         #expect(await connection.activeRoles == [.playerV1])
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.formatApplied(format, startGeneration: connection.playerStartGeneration))
         #expect(await lifecycleOutcomes(connection) == [.streamStarted(format), .streamStarted(format)])
         await connection.shutdown()
@@ -93,13 +93,13 @@ struct PlayerStreamConfigurationTests {
 
     @Test("Stream clear preserves the first-success event")
     func streamClearPreservesStart() async throws {
-        let fixture = try await makeEstablishedConnection(startConnection: false)
+        let format = try stereoFLACFixtureFormat()
+        let fixture = try await makeEstablishedConnection(playerFormats: [format], startConnection: false)
         let connection = fixture.connection
-        let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.started(format, startGeneration: connection.playerStartGeneration))
         await connection.handleStreamClear(StreamClearMessage(payload: .init(roles: [StreamRole.player.rawValue])))
-        await connection.handleStreamStart(announcement(format, header: Data("updated".utf8)))
+        try await connection.handleStreamStart(announcement(format, signatureByte: 2))
         await connection.applyEngineReport(.formatApplied(format, startGeneration: connection.playerStartGeneration))
         #expect(await lifecycleOutcomes(connection) == [.streamStarted(format), .streamFormatChanged(format)])
         await connection.shutdown()
@@ -107,12 +107,12 @@ struct PlayerStreamConfigurationTests {
 
     @Test("A failed start does not consume the first-success event")
     func failedStartRetryEmitsStart() async throws {
-        let fixture = try await makeEstablishedConnection(startConnection: false)
-        let connection = fixture.connection
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
-        await connection.handleStreamStart(announcement(format))
+        let fixture = try await makeEstablishedConnection(playerFormats: [format], startConnection: false)
+        let connection = fixture.connection
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.startFailed(reason: "test output failure", startGeneration: connection.playerStartGeneration))
-        await connection.handleStreamStart(announcement(format))
+        try await connection.handleStreamStart(announcement(format))
         await connection.applyEngineReport(.started(format, startGeneration: connection.playerStartGeneration))
         #expect(await lifecycleOutcomes(connection) == [.streamStarted(format)])
         await connection.shutdown()
@@ -151,14 +151,16 @@ struct PlayerStreamConfigurationTests {
         #expect(connected == [info])
     }
 
-    private func announcement(_ format: AudioFormatSpec, header: Data? = nil) -> StreamStartMessage {
-        StreamStartMessage(payload: StreamStartPayload(
+    /// Announces `format`; a FLAC announcement carries a valid header that `signatureByte` makes distinct.
+    private func announcement(_ format: AudioFormatSpec, signatureByte: UInt8 = 1) -> StreamStartMessage {
+        let flacHeader = FLACHeaderFixture.header(announcing: format, signatureByte: signatureByte)
+        return StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(
                 codec: format.codec.rawValue,
                 sampleRate: format.sampleRate,
                 channels: format.channels,
                 bitDepth: format.bitDepth,
-                codecHeader: header?.base64EncodedString()
+                codecHeader: format.codec == .flac ? flacHeader.base64EncodedString() : nil
             ),
             artwork: nil, visualizer: nil
         ))

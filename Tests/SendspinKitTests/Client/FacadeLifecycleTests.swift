@@ -52,14 +52,14 @@ struct FacadeLifecycleTests {
         await client.disconnect()
     }
 
-    @Test("a disconnect during promotion teardown prevents the install")
+    @Test("a replacement installs while displaced teardown is suspended and disconnect closes the winner")
     func disconnectDuringPromotionTeardownPreventsInstall() async throws {
         let client = try makeTestClient(handshakeTimeout: parkedHandshakeBudget)
 
         let incumbent = MockTransport()
         let incumbentServer = MockNoiseServer(transport: incumbent, psk: .sentinel)
         async let incumbentAccepted: Void = client.acceptConnection(incumbent)
-        try await incumbentServer.establishSession(activities: [], activeRoles: [])
+        try await incumbentServer.establishSession(activities: [.playback], activeRoles: [])
         try await incumbentAccepted
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
 
@@ -76,7 +76,7 @@ struct FacadeLifecycleTests {
         await incumbent.parkNextOutboundFrame()
         try await candidateServer.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try #require(await waitUntil { await incumbent.isOutboundFrameParked })
-        #expect(client.connection == nil)
+        try #require(await waitUntil { await MainActor.run { client.connection != nil && client.connection !== connection } })
 
         await client.disconnect(reason: .userRequest)
         await incumbent.releaseOutboundFrame()
@@ -85,6 +85,90 @@ struct FacadeLifecycleTests {
         #expect(client.connection == nil)
         #expect(await candidate.disconnectCalled)
         #expect(client.connectionState == .disconnected)
+    }
+
+    @Test("disconnect reconciles abandoned setup without retiring a replacement", arguments: [false, true])
+    func disconnectDuringInstalledSetup(_ replace: Bool) async throws {
+        let client = try makeTestClient(handshakeTimeout: parkedHandshakeBudget)
+        let incumbent = MockTransport()
+        let incumbentServer = MockNoiseServer(transport: incumbent, psk: .sentinel)
+        let incumbentAccept = Task { try await client.acceptConnection(incumbent) }
+        try await incumbentServer.establishSession(activities: [.playback], activeRoles: [])
+        try await incumbentAccept.value
+        try #require(await waitUntil { await MainActor.run { client.connectionState == .connected } })
+        let suspension = AdmissionSuspensionGate()
+        client.initialStateWillPublish = { await suspension.wait() }
+        var disconnects: [DisconnectReason] = []
+        let events = client.events()
+        let observer = Task { @MainActor in
+            for await event in events {
+                if case let .disconnected(reason) = event {
+                    disconnects.append(reason)
+                }
+            }
+        }
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let accepting = Task { try await client.acceptConnection(transport) }
+        try await server.establishSession(activities: [.playback], activeRoles: [.metadataV1])
+        try #require(await waitUntil { await suspension.entered })
+        let candidate = try #require(client.connection)
+        let validity = try #require(client.sessionValidity)
+        #expect(client.drainConnectionEventsTask == nil)
+        #expect(client.connectionState == .connected)
+        await candidate.clockSyncTask?.cancel()
+        await candidate.clockSyncTask?.value
+        try #require(await waitUntil { await !candidate.outboundInFlight })
+        await transport.parkNextOutboundFrame()
+        let disconnecting = Task { await client.disconnect(reason: .userRequest) }
+        try #require(await waitUntil { await transport.isOutboundFrameParked })
+        await transport.finishStreams()
+        try #require(await waitUntil { !validity.isValid })
+        client.initialStateWillPublish = nil
+        await suspension.release()
+        try #require(await waitUntil { await MainActor.run { client.connection == nil } })
+        #expect(!validity.isValid)
+        var replacement: SendspinConnection?
+        var replacementValidity: SessionValidityToken?
+        var replacementDrain: Task<Void, Never>?
+        var replacementServer: MockNoiseServer?
+        if replace {
+            let nextTransport = MockTransport()
+            let nextServer = MockNoiseServer(transport: nextTransport, psk: .sentinel)
+            let nextAccept = Task { try await client.acceptConnection(nextTransport) }
+            try await nextServer.establishSession(activities: [.playback], activeRoles: [.metadataV1])
+            try await nextAccept.value
+            replacement = client.connection
+            replacementValidity = client.sessionValidity
+            replacementDrain = client.drainConnectionEventsTask
+            #expect(replacement != nil)
+            #expect(replacementValidity?.isValid == true)
+            #expect(replacementDrain != nil)
+            replacementServer = nextServer
+        }
+        await transport.releaseOutboundFrame()
+        await disconnecting.value
+        try await accepting.value
+        #expect(await transport.disconnectCallCount == 1)
+        #expect(await candidate.lifecycle == .stopped)
+        #expect(!client.admissionCoordinator.contains(id: candidate.admissionID))
+        if replace {
+            #expect(client.connection === replacement)
+            #expect(client.sessionValidity === replacementValidity)
+            #expect(client.drainConnectionEventsTask == replacementDrain)
+            #expect(client.connectionState == .connected)
+            #expect(await replacementServer?.transport.disconnectCalled == false)
+        } else {
+            #expect(client.connection == nil)
+            #expect(client.sessionValidity?.isValid != true)
+            #expect(client.drainConnectionEventsTask == nil)
+            #expect(client.connectionState == .disconnected)
+            try #require(await waitUntil { await MainActor.run { !disconnects.isEmpty } })
+            #expect(disconnects == [.explicit(.userRequest)])
+        }
+        await client.close()
+        await observer.value
+        #expect(disconnects.count == (replace ? 0 : 1))
     }
 
     @Test("a failing parked accept cannot clobber a replacement session")

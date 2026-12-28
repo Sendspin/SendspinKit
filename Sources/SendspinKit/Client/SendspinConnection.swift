@@ -27,6 +27,19 @@ actor SendspinConnection {
     let visualizerDelivery: VisualizerFrameMailbox?
     let dataDelivery: ConnectionDataDelivery?
     let activationGate: ConnectionActivationGate?
+    nonisolated let admissionID: UUID
+    let admissionCoordinator: SessionAdmissionCoordinator?
+    var pairingInitSent = false
+    var activationGeneration: UInt64 = 0
+    var transportCloseStarted = false
+    var teardownStarted = false
+
+    func closeTransport() async {
+        guard !transportCloseStarted else { return }
+        transportCloseStarted = true
+        await transport.disconnect()
+    }
+
     let emitRawAudio: Bool
     let artworkObserver: (@Sendable (ArtworkData) -> Void)?
     let validity: SessionValidityToken
@@ -39,7 +52,7 @@ actor SendspinConnection {
 
     /// Outbound control-plane sink. Depth-tracked: the facade drain calls
     /// `decrementDepth()` per consumed event (immutable Sendable, cross-actor safe).
-    nonisolated let controlSink = ControlEventSink()
+    nonisolated let controlSink: ControlEventSink
 
     // Lifecycle state
     var lifecycle: ConnectionLifecycle = .idle
@@ -77,6 +90,11 @@ actor SendspinConnection {
     /// Clock-sync sender task. Starts when the message loop begins after handoff
     /// and is cancelled on teardown.
     var clockSyncTask: Task<Void, Never>?
+    var clockBurst = ClockSyncBurstStateMachine()
+    let clockSyncNow: @Sendable () -> Int64
+    let clockSyncSleep: @Sendable (Int64) async throws -> Void
+    let clockSyncWake = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+    var clockSyncDeadlineTask: Task<Void, Never>?
 
     // Protocol-intent gates for inbound stream data. Internal so same-module
     // SendspinConnection extensions can split implementation across files; the
@@ -88,11 +106,16 @@ actor SendspinConnection {
     var visualizerStreamConfiguration: VisualizerStreamConfiguration?
     /// Invalidates queued public frames when the visualizer stream boundary advances.
     var visualizerFrameValidity = VisualizerFrameValidity()
+    let audioReceipts = MediaReceiptSegments()
+    let visualizerReceipts = MediaReceiptSegments()
     /// Local display timestamps must not rewind during an in-place stream/start.
     var visualizerTimestampFloor: Int64?
     var artworkStateSent = false
     var artworkStreamChannels: [StreamArtworkChannelConfig] = []
-    var artworkDeliveryValidity = SessionValidityToken()
+    /// One token per artwork channel; replacing a channel's token discards only that channel's undelivered image.
+    var artworkPendingValidity = (0 ..< WireValidation.maximumArtworkChannels).map { _ in SessionValidityToken() }
+    /// Travels with every delivered image and clear; replaced only when the artwork stream ends or the role is removed.
+    var artworkStreamValidity = SessionValidityToken()
     var artworkTransfer: ArtworkTransfer?
     var artworkPending: [Int: ScheduledArtwork] = [:]
     var artworkScheduleTasks: [Int: Task<Void, Never>] = [:]
@@ -124,6 +147,7 @@ actor SendspinConnection {
     /// State publication is serialized by the actor; every publication is a full snapshot.
     var clientStateSendInFlight = false
     var clientStateDirty = false
+    var clientStateClockReady = false
     // Availability opens only after a successful client/state publication.
     var publishedAvailability = false
 
@@ -149,6 +173,23 @@ actor SendspinConnection {
     var pairingProtectionLease: PairingRecordProtectionLease?
     let pairingConfigurationRuntime: PairingConfigurationRuntime?
     let pairingAttemptTimeout: Duration
+    let pairingWindowRuntime: PairingWindowRuntime
+    var pairingWindowReservation: PairingInitAuthorization.Reservation?
+    var pairingInitRetryClaim: UUID?
+    var pairingInitMissedReconcile: PairingAttemptID?
+    #if DEBUG
+        var pairingInitRetryGate: (@Sendable () async -> Void)?
+        func setPairingInitRetryGate(_ gate: (@Sendable () async -> Void)?) {
+            pairingInitRetryGate = gate
+        }
+    #endif
+    var pairingWindowObserver: Task<Void, Never>?
+    var pairingPskCandidateGenerator: @Sendable () -> Psk = { Psk.generate() }
+
+    func setPairingPskCandidateGenerator(_ generator: @escaping @Sendable () -> Psk) {
+        pairingPskCandidateGenerator = generator
+    }
+
     #if DEBUG
         let nonceBOverride: Data?
         let pairingHandshakeHashOverride: Data?
@@ -170,8 +211,12 @@ actor SendspinConnection {
     /// Set synchronously when an admitted pairing activation starts setup. It
     /// covers the suspension before a concrete PSK/code attempt is installed.
     var pairingAttemptActive = false
-    /// Identity is created at pairing admission, before any awaited setup work.
+    /// Identity exists before any awaited setup work: created at pairing admission, or
+    /// preallocated at construction for a session that can begin pairing.
     var pairingAttemptID: PairingAttemptID?
+    /// The admitting activation's pairing index, non-nil for every admitted attempt. Its client
+    /// messages carry this value; `pairingActivateCounter` may already count a later activation.
+    var pairingAttemptIndex: UInt32?
     var pairingAttemptPeer: PairingPeer?
     var initialPairingActivation: PairingDirective?
     var pendingPairingPsk: Psk?
@@ -186,8 +231,8 @@ actor SendspinConnection {
         var prs: Data?
         var emission: PairingCodeEmission?
         /// The attempt-local round fed into the CPace sid: 1 on the first validated
-        /// server/pair-init, incremented once per round. The device store owns the
-        /// 20-round budget and charges each valid round immediately before emission.
+        /// server/pair-init, incremented once per round. The authorizing pairing
+        /// window owns the round limit and counts each round when it begins.
         var round: UInt32
         var sid: Data?
         var pairInitSent: Bool
@@ -210,21 +255,17 @@ actor SendspinConnection {
     var dynamicPairingAttempt: DynamicPairingAttempt?
     var staticPairingAttempt: StaticPairingAttempt?
     var pairingActivateCounter: UInt32 = 0
-    var pairingWindowOpen = false
-    var pairingWindowFailedConfirmations = 0
     var discardingPairingMessages = false
-    var pairingWindowAttemptID: PairingAttemptID?
-    var pairingWindowExpiresAt: PresentationInstant?
-    var pairingWindowTask: Task<Void, Never>?
-    let pairingWindowLifetime: Duration
 
     /// Last metadata state applied from the current complete server/state role object.
+    /// `nil` until the first object since the role became active, which applies whatever its timestamp.
     var currentMetadata: TrackMetadata?
 
     /// Last controller state applied from the current complete server/state role object.
     var currentControllerState: ControllerState?
 
     /// Last color state applied from the current complete server/state role object.
+    /// `nil` until the first object since the role became active, which applies whatever its timestamp.
     var currentColorState: ColorState?
 
     /// Last group state, retained so partial group/update messages merge rather
@@ -241,6 +282,7 @@ actor SendspinConnection {
     var playerStateSent = false
     var visualizerStateSent = false
     let requiredLeadTimeMs: Int
+    var backendLeadTimeMs = 0
     let minBufferMs: Int
     var derivedMinBufferMs: Int
     var arrivalDelaySamples: [Int64] = []
@@ -256,6 +298,35 @@ actor SendspinConnection {
 
     /// Advertised player commands (gate in handleServerCommand)
     var advertisedCommands: Set<PlayerCommand>
+    let pairingTrust: PairingTrustRuntime?
+    let settingsRuntime: ClientSettingsRuntime
+    var settingsObserver: Task<Void, Never>?
+    var initialClientStateSent = false
+    var pairingTrustObserver: UUID?
+    var beforeOutputDelayApplication: (@Sendable () async -> Void)?
+
+    func setBeforeOutputDelayApplication(_ hook: (@Sendable () async -> Void)?) {
+        beforeOutputDelayApplication = hook
+    }
+
+    var settingsTrustAllowed: Bool {
+        pairingTrust?.allows(category: pskCategory, pskId: matchedPskId, serverId: currentServerId ?? "") ?? true
+    }
+
+    var remoteNamingAllowed: Bool {
+        initialClientStateSent && !activeRoles.isEmpty && settingsRuntime.snapshot.remoteNamingEnabled && settingsTrustAllowed
+    }
+
+    var effectivePlayerCommands: Set<PlayerCommand> {
+        var commands = advertisedCommands.subtracting([.setMultichannelGroup])
+        if settingsRuntime.snapshot.remoteMultichannelGroupEnabled {
+            commands.insert(.setMultichannelGroup)
+        }
+        if !settingsTrustAllowed {
+            commands.subtract([.setOutputDelay, .setMultichannelGroup])
+        }
+        return commands
+    }
 
     /// Create a connection with the given transport and engine.
     ///
@@ -272,19 +343,23 @@ actor SendspinConnection {
     ///   - engine: Audio engine (injected for testing; default creates a production engine)
     init(
         transport: any SendspinTransport,
+        presentationGate: PairingPresentationGate = PairingPresentationGate(),
         channel: consuming NoiseChannel,
         serverId: String,
         serverName: String,
         serverLanguages: [String] = [],
         activities: Set<Activity>,
         activeRoles: Set<VersionedRole>,
+        pairingActivationCount: UInt32,
         pskCategory: PskCategory,
         matchedPskId: String = "",
         pairingStore: (any PairingRecordStore)? = nil,
+        pairingTrust: PairingTrustRuntime? = nil,
+        settingsRuntime: ClientSettingsRuntime? = nil,
         pairingProtectionLease: PairingRecordProtectionLease? = nil,
         pairingConfigurationRuntime: PairingConfigurationRuntime? = nil,
         pairingAttemptTimeout: Duration = .seconds(120),
-        pairingWindowLifetime: Duration = .seconds(300),
+        pairingWindowRuntime: PairingWindowRuntime = PairingWindowRuntime(),
         nonceBOverride: Data? = nil,
         pairingHandshakeHashOverride: Data? = nil,
         pairingScalarBOverride: Data? = nil,
@@ -313,6 +388,8 @@ actor SendspinConnection {
         visualizerDelivery: VisualizerFrameMailbox? = nil,
         dataDelivery: ConnectionDataDelivery? = nil,
         activationGate: ConnectionActivationGate? = nil,
+        admissionID: UUID = UUID(),
+        admissionCoordinator: SessionAdmissionCoordinator? = nil,
         emitRawAudio: Bool = true,
         artworkObserver: (@Sendable (ArtworkData) -> Void)? = nil,
         validity: SessionValidityToken,
@@ -327,8 +404,11 @@ actor SendspinConnection {
         requiredLeadTimeMs: Int = defaultRequiredLeadTimeMs,
         minBufferMs: Int = defaultMinBufferMs,
         clock: any ClockSyncProtocol = ClockSynchronizer(),
+        clockSyncNow: @escaping @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() },
+        clockSyncSleep: @escaping @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) },
         engine: AudioEngine
     ) {
+        controlSink = ControlEventSink(presentationGate: presentationGate)
         self.transport = transport
         self.channel = channel
         currentServerId = serverId
@@ -338,7 +418,10 @@ actor SendspinConnection {
         self.activeRoles = activeRoles
         let preallocatedPairing = pairingConfigurationRuntime != nil
             && (activities.isEmpty || activities.contains(.pairing))
+        precondition(pairingActivationCount > 0 || !activities.contains(.pairing), "An admitted pairing activation is counted")
         pairingAttemptActive = activities.contains(.pairing)
+        pairingActivateCounter = pairingActivationCount
+        pairingAttemptIndex = activities.contains(.pairing) ? pairingActivationCount : nil
         pairingAttemptID = preallocatedPairing ? PairingAttemptID() : nil
         pairingAttemptPeer = preallocatedPairing
             ? PairingPeer(id: serverId, name: serverName)
@@ -349,10 +432,12 @@ actor SendspinConnection {
         self.pskCategory = pskCategory
         self.matchedPskId = matchedPskId
         self.pairingStore = pairingStore
+        self.settingsRuntime = settingsRuntime ?? ClientSettingsRuntime(name: clientHelloPayload.name)
+        self.pairingTrust = pairingTrust ?? (pairingStore as? TrustAwarePairingRecordStore)?.trust
         self.pairingProtectionLease = pairingProtectionLease
         self.pairingConfigurationRuntime = pairingConfigurationRuntime
         self.pairingAttemptTimeout = pairingAttemptTimeout
-        self.pairingWindowLifetime = pairingWindowLifetime
+        self.pairingWindowRuntime = pairingWindowRuntime
         #if DEBUG
             self.nonceBOverride = nonceBOverride
             self.pairingHandshakeHashOverride = pairingHandshakeHashOverride
@@ -360,10 +445,6 @@ actor SendspinConnection {
         #endif
         dynamicPairingAttempt = nil
         staticPairingAttempt = nil
-        pairingWindowOpen = false
-        pairingWindowAttemptID = nil
-        pairingWindowExpiresAt = nil
-        pairingWindowTask = nil
         self.identityPrivateKey = identityPrivateKey
         self.serverStaticPublicKey = serverStaticPublicKey
         self.suite = suite
@@ -390,6 +471,8 @@ actor SendspinConnection {
         self.visualizerDelivery = visualizerDelivery
         self.dataDelivery = dataDelivery
         self.activationGate = activationGate
+        self.admissionID = admissionID
+        self.admissionCoordinator = admissionCoordinator
         self.emitRawAudio = emitRawAudio
         self.artworkObserver = artworkObserver
         self.validity = validity
@@ -407,13 +490,15 @@ actor SendspinConnection {
         derivedMinBufferMs = minBufferMs
         lastPublishedMinBufferMs = minBufferMs
         self.clock = clock
+        self.clockSyncNow = clockSyncNow
+        self.clockSyncSleep = clockSyncSleep
         audioEngine = engine
     }
 
     // MARK: - Public interface
 
     /// Control-plane event stream (terminates with `.disconnected`).
-    nonisolated var events: AsyncStream<ConnectionEvent> {
+    nonisolated var events: AsyncMapSequence<AsyncStream<ControlEventReceipt>, ConnectionEvent> {
         controlSink.elements
     }
 
@@ -436,6 +521,9 @@ actor SendspinConnection {
 
     /// Update the preferred player format and publish it in client/state.
     func setPreferredPlayerFormat(_ format: AudioFormatSpec?) async throws {
+        if let format {
+            try PlayerConfiguration.validateSampleRate(format.sampleRate)
+        }
         if let format, effectivePlayerFormats?.contains(format) != true {
             throw OutputFormatError.noMatchingFormat
         }
@@ -526,9 +614,44 @@ actor SendspinConnection {
         initialPairingActivation = pairing
     }
 
+    func settingsChanged() async {
+        clientStateDirty = true
+        guard lifecycle == .running, !activeRoles.isEmpty else { return }
+        try? await publishClientState()
+    }
+
+    func pairingTrustChanged() async {
+        guard lifecycle == .running else { return }
+        try? await publishClientState()
+    }
+
     func start() {
+        if pairingTrustObserver == nil, let pairingTrust {
+            pairingTrustObserver = pairingTrust.observe { [weak self] in
+                Task { await self?.pairingTrustChanged() }
+            }
+            if let store = pairingStore as? TrustAwarePairingRecordStore {
+                Task { try? await store.refresh() }
+            }
+        }
         guard supervisorTask == nil, lifecycle == .idle || lifecycle == .running else { return }
         lifecycle = .running
+        let settingsVersion = settingsRuntime.snapshot.version
+        let settingsEvents = settingsRuntime.changes()
+        settingsObserver = Task { [weak self] in
+            for await snapshot in settingsEvents {
+                guard !Task.isCancelled else { return }
+                guard snapshot.version > settingsVersion else { continue }
+                await self?.settingsChanged()
+            }
+        }
+        let windowEvents = pairingWindowRuntime.events
+        pairingWindowObserver = Task { [weak self] in
+            for await _ in windowEvents {
+                guard !Task.isCancelled, let self else { return }
+                await reconcilePairingWindowAuthorization()
+            }
+        }
         if case .longTerm = pskCategory, let pairingStore {
             let pskId = matchedPskId
             Task {
@@ -542,6 +665,26 @@ actor SendspinConnection {
         supervisorSpawnCount += 1
 
         supervisorTask = Task {
+            if let admissionCoordinator {
+                let decision = admissionCoordinator.register(
+                    self, serverId: currentServerId ?? "", activities: activities
+                )
+                guard case let .admit(displacing) = decision else {
+                    await rejectAdmission(declaresPairing: activities.contains(.pairing))
+                    await finishTeardown(disconnectReason ?? .explicit(.concurrentAttempt))
+                    return
+                }
+                await admissionCoordinator.disconnectRetired(displacing)
+                guard admissionCoordinator.contains(id: admissionID), !shuttingDown else {
+                    await finishTeardown(disconnectReason ?? .explicit(.anotherServer))
+                    return
+                }
+            }
+            await audioEngine.setPlaybackActivityEnabled(activities.contains(.playback))
+            guard !shuttingDown, admissionCoordinator?.contains(id: admissionID) != false else {
+                await finishTeardown(disconnectReason ?? .explicit(.anotherServer))
+                return
+            }
             if let initialPairingActivation {
                 self.initialPairingActivation = nil
                 await applyInitialPairingActivation(initialPairingActivation)
@@ -596,7 +739,7 @@ actor SendspinConnection {
         // Send exactly one goodbye (best-effort; ignore send failures)
         let goodbyeStartedAt = MonotonicClock.absoluteMicroseconds()
         do {
-            try await sendWrapped(ClientGoodbyeMessage(payload: GoodbyePayload(reason: reason)))
+            try await sendWrapped(ClientGoodbyeMessage(payload: GoodbyePayload(reason: reason)), bypassRehandshakeGate: true)
         } catch {
             Log.client.warning("Failed to send goodbye: \(error)")
         }
@@ -607,7 +750,7 @@ actor SendspinConnection {
         // not additional durations to add to close+teardown.
         let closeStartedAt = MonotonicClock.absoluteMicroseconds()
         // Close transport to trigger runLoop() return
-        await transport.disconnect()
+        await closeTransport()
 
         // Await the supervisor
         if let supervisor = supervisorTask {
@@ -637,7 +780,7 @@ actor SendspinConnection {
         if !alreadyShuttingDown {
             // First to call shutdown: invalidate and close
             validity.invalidate()
-            await transport.disconnect()
+            await closeTransport()
         }
 
         // Wait for supervisor (same or new caller)

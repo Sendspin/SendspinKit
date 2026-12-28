@@ -29,6 +29,12 @@ actor MockNoiseServer {
     /// The decrypted inner payload of Noise message 2 (spec: the literal `{}`).
     private(set) var message2Payload: Data?
     private(set) var decryptedMessages: [Data] = []
+    var clockSyncTime: ManualClockSyncTime?
+
+    func setClockSyncTime(_ time: ManualClockSyncTime) {
+        clockSyncTime = time
+    }
+
     private var nextClientMessageIndex = 0
     private var readbackTask: Task<Void, Never>?
 
@@ -148,10 +154,11 @@ actor MockNoiseServer {
     func respondToHandshake(
         serverInitVersion: Int = sendspinCoreVersion,
         pskIdOverride: String? = nil,
-        pskCategoryOverride: PskCategory? = nil
+        pskCategoryOverride: PskCategory? = nil,
+        innerPayloadOverride: Data? = nil
     ) async throws {
         // client/init — learn the client's static key (KK pre-known via client_id).
-        guard case let .text(clientInitText) = await transport.nextSentFrame() else {
+        guard case let .text(clientInitText, _) = await transport.nextSentFrame() else {
             throw Failure.unexpectedFrame
         }
         let clientInitBytes = Data(clientInitText.utf8)
@@ -195,7 +202,7 @@ actor MockNoiseServer {
         )
 
         // Noise message 1 declares both the referenced PSK and its category.
-        let message1Payload = try JSONEncoder().encode(
+        let message1Payload = try innerPayloadOverride ?? JSONEncoder().encode(
             NoiseMessage1Payload(
                 pskId: pskIdOverride ?? psk.pskId,
                 pskCategory: pskCategoryOverride ?? defaultCategory(for: psk)
@@ -211,7 +218,7 @@ actor MockNoiseServer {
         await transport.injectText(message1Text)
 
         // Noise message 2 from the client.
-        guard case let .text(message2Text) = await transport.nextSentFrame() else {
+        guard case let .text(message2Text, _) = await transport.nextSentFrame() else {
             throw Failure.unexpectedFrame
         }
         guard let message2 = try? JSONDecoder().decode(
@@ -241,7 +248,8 @@ actor MockNoiseServer {
         to newPsk: Psk,
         pskIdOverride: String? = nil,
         pskCategoryOverride: PskCategory? = nil,
-        mintStaleFrame: Bool = false
+        mintStaleFrame: Bool = false,
+        innerPayloadOverride: Data? = nil
     ) async throws {
         guard let clientStaticKey, let priorHash = channel?.handshakeHash else {
             throw Failure.unexpectedFrame
@@ -253,7 +261,7 @@ actor MockNoiseServer {
             remoteStaticPublicKey: clientStaticKey,
             prologue: priorHash
         )
-        let payload = try JSONEncoder().encode(
+        let payload = try innerPayloadOverride ?? JSONEncoder().encode(
             NoiseMessage1Payload(
                 pskId: pskIdOverride ?? newPsk.pskId,
                 pskCategory: pskCategoryOverride ?? defaultRehandshakeCategory(for: newPsk)
@@ -282,10 +290,10 @@ actor MockNoiseServer {
         pendingRehandshake = nil
         rehandshakeTarget = nil
         guard let reply = try? JSONDecoder().decode(
-            NoiseHandshakeMessage.self, from: Data(message.dropFirst())
-        ), let noiseBytes = Base64URL.decode(reply.payload.data),
-        let inner = try? handshake.readMessage2(noiseBytes, psk: target),
-        inner == noiseMessage2Payload
+                  NoiseHandshakeMessage.self, from: Data(message.dropFirst())
+              ), let noiseBytes = Base64URL.decode(reply.payload.data),
+              let inner = try? handshake.readMessage2(noiseBytes, psk: target),
+              inner == noiseMessage2Payload
         else { return }
         if mintStaleFrameBeforeSwap {
             var probe = Data([NoiseFrameType.json])
@@ -303,7 +311,8 @@ actor MockNoiseServer {
     /// for the caller so tests can queue encrypted frames behind the handshake.
     func beginAdmission(name: String = "Test Server", pskCategory: PskCategory? = nil) async throws {
         try await respondToHandshake(pskCategoryOverride: pskCategory)
-        try await sendJSON(#"{"type":"server/hello","payload":{"name":"\#(name)"}}"#)
+        let helloBytes = try JSONEncoder().encode(ServerHelloMessage(payload: ServerHelloPayload(name: name)))
+        try await sendJSON(#require(String(data: helloBytes, encoding: .utf8)))
         let hello = try await nextClientJSON()
         let object = try #require(JSONSerialization.jsonObject(with: hello) as? [String: Any])
         let payload = try #require(object["payload"] as? [String: Any])
@@ -346,14 +355,14 @@ actor MockNoiseServer {
     func startReadback() {
         readbackTask = Task { [self] in
             while !Task.isCancelled {
-                guard case let .binary(frame) = await transport.nextSentFrame() else { return }
+                guard case let .binary(frame, _) = await transport.nextSentFrame() else { return }
                 observeClientFrame(frame)
             }
         }
     }
 
     func observeClientFrame(_ frame: Data) {
-        if let message = try? channel?.decryptFrame(frame) {
+        if let message = try? channel?.decryptFrame(frame, receivedAt: .now)?.payload {
             decryptedMessages.append(message)
             completeRehandshakeIfReply(message)
         }
@@ -387,6 +396,14 @@ actor MockNoiseServer {
         }
     }
 
+    func sendEncrypted(_ message: Data, receivedAt stamps: [PresentationInstant]) async throws {
+        let frames = try channel!.encryptMessage(message)
+        precondition(frames.count == stamps.count)
+        for (frame, stamp) in zip(frames, stamps) {
+            await transport.injectBinary(frame, receivedAt: stamp)
+        }
+    }
+
     /// Pull client-sent binary frames until one complete JSON message reassembles.
     func nextClientJSON() async throws -> Data {
         let message = try await nextDecryptedMessage()
@@ -403,10 +420,10 @@ actor MockNoiseServer {
         }
 
         while true {
-            guard case let .binary(frame) = await transport.nextSentFrame() else {
+            guard case let .binary(frame, _) = await transport.nextSentFrame() else {
                 throw Failure.unexpectedFrame
             }
-            if let message = try channel!.decryptFrame(frame) {
+            if let message = try channel!.decryptFrame(frame, receivedAt: .now)?.payload {
                 decryptedMessages.append(message)
                 nextClientMessageIndex += 1
                 completeRehandshakeIfReply(message)

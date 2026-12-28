@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @testable import SendspinKit
 import Testing
 
@@ -63,9 +64,39 @@ private func pairingRecords(_ store: any PairingRecordStore) async -> [PairingRe
     }
 }
 
+private actor PairingRetryGate {
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    private var released = false
+    private(set) var entries = 0
+    var isReleased: Bool {
+        released
+    }
+
+    func wait() async {
+        entries += 1
+        await withTaskCancellationHandler {
+            if !released {
+                await withCheckedContinuation { waiters.append($0) }
+            }
+        } onCancel: {
+            Task { await self.release() }
+        }
+    }
+
+    func release() {
+        released = true
+        let pending = waiters
+        waiters.removeAll()
+        for waiter in pending {
+            waiter.resume()
+        }
+    }
+}
+
 private struct StaticTestSession {
     let client: SendspinClient
     let server: MockNoiseServer
+    let transport: MockTransport
     let store: any PairingRecordStore
     let events: AsyncStream<ClientEvent>
 }
@@ -122,12 +153,15 @@ private func makeStaticTestSession(
         try await side.beginAdmission(name: "Static Pairing Side")
         try await activateStatic(side)
         try await sideAccepted
-        return StaticTestSession(client: client, server: side, store: resolvedStore, events: events)
+        return StaticTestSession(client: client, server: side, transport: sideTransport, store: resolvedStore, events: events)
     }
-    return StaticTestSession(client: client, server: server, store: resolvedStore, events: events)
+    return StaticTestSession(client: client, server: server, transport: transport, store: resolvedStore, events: events)
 }
 
-private func activateStatic(_ server: MockNoiseServer) async throws {
+private func activateStatic(_ server: MockNoiseServer, waitForResponse: Bool = true) async throws {
+    let previousMessages = await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
+        + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
+        + server.clientJSONMessages(ofType: PairAbortMessage.typeString).count
     let activation = ServerActivateMessage(payload: ServerActivatePayload(
         activities: [.pairing],
         activeRoles: [],
@@ -136,6 +170,12 @@ private func activateStatic(_ server: MockNoiseServer) async throws {
     let data = try JSONEncoder().encode(activation)
     let text = try #require(String(data: data, encoding: .utf8))
     try await server.sendJSON(text)
+    guard waitForResponse else { return }
+    try #require(await waitUntil {
+        await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).count
+            + server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count
+            + server.clientJSONMessages(ofType: PairAbortMessage.typeString).count > previousMessages
+    })
 }
 
 private func waitForStaticClientMessage(
@@ -154,7 +194,7 @@ private func waitForStaticClientMessage(
 
 @MainActor
 private func pairingWireBarrier(_ session: StaticTestSession) async throws {
-    let marker = UUID().uuidString
+    let marker = Base64URL.encode(Psk.generate().bytes)
     try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(GroupUpdateMessage(
         payload: GroupUpdatePayload(playbackState: .stopped, groupId: marker, groupName: marker)
     )), encoding: .utf8)))
@@ -168,12 +208,18 @@ private func pairingTypes(_ server: MockNoiseServer) async -> [String] {
     }
 }
 
+private func pairingWireTypes(_ server: MockNoiseServer) async -> [String] {
+    await pairingTypes(server).filter {
+        [ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString].contains($0)
+    }
+}
+
 private func staticServerTranscript(_ session: StaticTestSession, operatorOpen: Bool = false) async throws -> (Data, Data) {
     let fixture = try staticFixture()
     let initData: Data
     if operatorOpen {
         let attemptID = try #require(await MainActor.run { session.client.currentPairing?.id })
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         initData = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
     } else {
         initData = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
@@ -217,6 +263,28 @@ private func staticServerTranscript(_ session: StaticTestSession, operatorOpen: 
 @MainActor
 @Suite("Static pairing windows", .timeLimit(.minutes(1)))
 struct StaticPairingWindowTests {
+    @Test("static authentication counts once even when the attempt is cancelled")
+    func staticAuthCountsBeforeCancellation() async throws {
+        let session = try await makeStaticTestSession()
+        try await session.client.openAuthorizedPairingWindowForTesting()
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        let fixture = try staticFixture()
+        let auth = ServerPairAuthMessage(payload: ServerPairAuthPayload(pakeMsg1: Base64URL.encode(dataFromHex(fixture.pakeMsg1))))
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(auth), encoding: .utf8)))
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairAuthMessage.typeString)
+        #expect(await session.client.pairingWindow?.staticAttempts == 1)
+        let attemptID = try #require(session.client.currentPairing?.id)
+        try await session.client.cancelPairing(attemptID: attemptID)
+        let abortData = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        let abort = try JSONDecoder().decode(PairAbortMessage.self, from: abortData)
+        #expect(abort.payload.pairingIndex == fixture.counter)
+        #expect(abort.payload.reason == .userCancelled)
+        #expect(await session.client.pairingWindow?.staticAttempts == 1)
+        #expect(await session.transport.disconnectCalled == false)
+        await session.client.disconnect()
+    }
+
     @Test("malformed pairing payload is ignored during client abort discard")
     func malformedPairingFrameDuringDiscardIsIgnored() async throws {
         let session = try await makeStaticTestSession()
@@ -225,7 +293,7 @@ struct StaticPairingWindowTests {
         let id = try #require(session.client.currentPairing?.id)
         try await session.client.cancelPairing(attemptID: id)
         _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
-        try await session.server.sendJSON("{\"type\":\"\(ServerPairAuthMessage.typeString)\",\"payload\":\"garbage\"}")
+        try await session.server.sendJSON("{\"type\":\"\(ServerPairAuthMessage.typeString)\",\"payload\":{\"pake_msg1\":false}}")
         try await pairingWireBarrier(session)
         #expect(session.client.connectionState == .connected)
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == 1)
@@ -259,8 +327,8 @@ struct StaticPairingWindowTests {
         let connection = try #require(session.client.connection)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
-        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(PairAbortMessage(
-            payload: PairAbortPayload(reason: .userCancelled)
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairAbortMessage(
+            payload: ServerPairAbortPayload(reason: PairAbortReason.userCancelled.rawValue)
         )), encoding: .utf8)))
         #expect(await waitUntil { await connection.pairingAttemptID == nil })
         let responseTypes: Set<String> = [
@@ -312,8 +380,8 @@ struct StaticPairingWindowTests {
         let id = try #require(await connection.pairingAttemptID)
         try await session.client.cancelPairing(attemptID: id)
         _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
-        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(PairAbortMessage(
-            payload: PairAbortPayload(reason: .userCancelled)
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairAbortMessage(
+            payload: ServerPairAbortPayload(reason: PairAbortReason.userCancelled.rawValue)
         )), encoding: .utf8)))
         try await pairingWireBarrier(session)
         #expect(await connection.pairingAttemptID == nil)
@@ -324,37 +392,254 @@ struct StaticPairingWindowTests {
         await session.client.disconnect()
     }
 
+    @Test("device window cancellation aborts its active encrypted attempt")
+    func cancelWindowAbortsActiveAttempt() async throws {
+        let session = try await makeStaticTestSession()
+        let window = try await session.client.openPairingWindow()
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        try await session.client.cancelPairingWindow(window)
+        let data = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        let abort = try JSONDecoder().decode(PairAbortMessage.self, from: data)
+        #expect(abort.payload.reason == .userCancelled)
+        #expect(await session.client.pairingWindow == nil)
+        #expect(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(PairAbortReason.userCancelled.rawValue) } })
+        #expect(session.client.currentPairing?.code == nil)
+        await session.client.disconnect()
+    }
+
+    @Test("window revocation aborts committed init before transport completion", arguments: [false, true])
+    func committedInitRevocation(replace: Bool) async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        await session.transport.holdNextOutboundCompletion()
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        #expect(await connection.pairingAttemptTask != nil)
+        let runtime = await connection.pairingWindowRuntime
+        #expect(runtime.initAuthorization.hasCommittedAttempts)
+        if replace {
+            _ = try await session.client.openPairingWindow()
+        } else {
+            try await session.client.cancelPairingWindow(window)
+        }
+        await session.transport.releaseOutboundCompletion()
+        try #require(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(PairAbortReason.userCancelled.rawValue) }
+        })
+        #expect(await connection.pairingAttemptID == nil)
+        let data = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(try JSONDecoder().decode(PairAbortMessage.self, from: data).payload.reason == .userCancelled)
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await connection.pairingAttemptTask == nil)
+        if let current = await session.client.pairingWindow {
+            try await session.client.cancelPairingWindow(current.id)
+        }
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        await session.client.disconnect()
+    }
+
+    @Test("window opening during pending completion is replayed once")
+    func pendingCompletionReplaysAuthorization() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let attempt = try #require(await connection.pairingAttemptID)
+        #expect(await connection.pairingInitRetryClaim != nil)
+        #expect(await connection.pairingAttemptTask == nil)
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingInitMissedReconcile == attempt })
+        #expect(await connection.pairingWindowReservation == nil)
+        await session.transport.releaseOutboundCompletion()
+        let initialized = await waitUntil {
+            await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 1
+        }
+        #expect(initialized)
+        if initialized {
+            try await pairingWireBarrier(session)
+            #expect(await connection.pairingAttemptTask != nil)
+            #expect(await session.client.pairingWindow?.staticAttempts == 0)
+            #expect(await session.client.pairingWindow?.dynamicRounds == 0)
+            #expect(await pairingWireTypes(session.server) == [
+                ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString
+            ])
+        }
+        try await session.client.cancelPairingWindow(window)
+        await session.client.disconnect()
+    }
+
+    @Test("clearing held pending attempt discards its missed authorization wake")
+    func clearedPendingCompletionDiscardsWake() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let attempt = try #require(await connection.pairingAttemptID)
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingInitMissedReconcile == attempt })
+        let cancelling = Task { try await session.client.cancelPairing(attemptID: attempt) }
+        try #require(await waitUntil { await connection.pairingAttemptID == nil })
+        #expect(await connection.pairingInitMissedReconcile == nil)
+        await session.transport.releaseOutboundCompletion()
+        try await cancelling.value
+        _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        try await pairingWireBarrier(session)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        try await session.client.cancelPairingWindow(window)
+        await session.client.disconnect()
+    }
+
+    @Test("unauthorized pending completion does not retry without a window transition")
+    func pendingCompletionWithoutAuthorizationDoesNotStorm() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await pairingWireBarrier(session)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        try await activateStatic(session.server, waitForResponse: false)
+        try #require(await waitUntil { await gate.entries == 1 })
+        await session.transport.holdNextOutboundCompletion()
+        await connection.setPairingInitRetryGate(nil)
+        await gate.release()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        await session.transport.releaseOutboundCompletion()
+        try #require(await waitUntil { await connection.pairingInitRetryClaim == nil })
+        try await pairingWireBarrier(session)
+        try await pairingWireBarrier(session)
+        #expect(await pairingWireTypes(session.server) == [ClientPairPendingMessage.typeString])
+        #expect(await connection.pairingAttemptTask == nil)
+        #expect(await connection.pairingWindowReservation == nil)
+        #expect(await session.client.pairingWindow == nil)
+        await session.client.disconnect()
+    }
+
+    @Test("queued init loses cancelled window and uses replacement at FIFO commitment")
+    func queuedInitCancelReopen() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        await session.transport.holdNextOutboundCompletion()
+        let blocking = Task { try await connection.sendWrapped(ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: -1))) }
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let oldWindow = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await connection.pairingWindowReservation != nil })
+        let oldReservation = try #require(await connection.pairingWindowReservation)
+        let runtime = await connection.pairingWindowRuntime
+        #expect(!runtime.initAuthorization.isCommitted(oldReservation))
+        #expect(await connection.pairingAttemptTask == nil)
+        try await session.client.cancelPairingWindow(oldWindow)
+        let newWindow = try await session.client.openPairingWindow()
+        await session.transport.releaseOutboundCompletion()
+        try await blocking.value
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
+        let replacement = try #require(await connection.pairingWindowReservation)
+        #expect(replacement.window == newWindow)
+        #expect(replacement != oldReservation)
+        #expect(!runtime.initAuthorization.isCommitted(oldReservation))
+        #expect(await connection.pairingAttemptTask != nil)
+        #expect(await session.client.pairingWindow?.staticAttempts == 0)
+        try await session.client.cancelPairingWindow(newWindow)
+        let data = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(try JSONDecoder().decode(PairAbortMessage.self, from: data).payload.reason == .userCancelled)
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        #expect(await connection.pairingAttemptTask == nil)
+        await session.client.disconnect()
+    }
+
+    @Test("competing retries cannot replace a committed reservation")
+    func competingRetriesRetainReservation() async throws {
+        let session = try await makeStaticTestSession()
+        let connection = try #require(session.client.connection)
+        try await activateStatic(session.server)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
+        let gate = PairingRetryGate()
+        await connection.setPairingInitRetryGate { await gate.wait() }
+        await session.transport.holdNextOutboundCompletion()
+        let window = try await session.client.openPairingWindow()
+        try #require(await waitUntil { await gate.entries == 1 })
+        let claim = try #require(await connection.pairingInitRetryClaim)
+        await connection.setPairingInitRetryGate(nil)
+        let completed = PairingRetryGate()
+        let competitor = Task {
+            await connection.retryWindowPairingInit()
+            await completed.release()
+        }
+        #expect(await waitUntil { await completed.isReleased })
+        #expect(await connection.pairingInitRetryClaim == claim)
+        #expect(await connection.pairingWindowReservation == nil)
+        await gate.release()
+        try #require(await waitUntil { await session.transport.isOutboundCompletionHeld })
+        let reservation = try #require(await connection.pairingWindowReservation)
+        let runtime = await connection.pairingWindowRuntime
+        await connection.retryWindowPairingInit()
+        #expect(await connection.pairingWindowReservation == reservation)
+        await session.transport.releaseOutboundCompletion()
+        await competitor.value
+        try await session.client.cancelPairingWindow(window)
+        _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
+        #expect(await waitUntil { !runtime.initAuthorization.hasCommittedAttempts })
+        #expect(await waitUntil { await session.client.pairingOutputHold == nil })
+        #expect(await pairingWireTypes(session.server) == [
+            ClientPairPendingMessage.typeString, ClientPairInitMessage.typeString, PairAbortMessage.typeString
+        ])
+        await session.client.disconnect()
+    }
+
     @Test("operator can close a surviving window by its published identity")
     func cancelSurvivingWindowAfterTimeout() async throws {
         let session = try await makeStaticTestSession()
         let connection = try #require(session.client.connection)
         let id = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: id)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: id)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         await connection.pairingAttemptTimedOut(attemptID: connection.pairingAttemptID)
-        #expect(await connection.pairingWindowOpen)
-        let windowID = try #require(session.client.pairingWindow?.attemptID)
-        try await session.client.cancelPairing(attemptID: windowID)
-        #expect(await !(connection.pairingWindowOpen))
-        #expect(await waitUntil { await MainActor.run { session.client.pairingWindow == nil } })
+        #expect(await session.client.pairingWindow?.state == .open)
+        let windowID = try #require(await session.client.pairingWindow?.id)
+        try await session.client.cancelPairingWindow(windowID)
+        #expect(await session.client.pairingWindow == nil)
         await session.client.disconnect()
     }
 
-    @Test("side drop clears only the side-owned window", arguments: [false, true])
+    @Test("side drop preserves the device window", arguments: [false, true])
     func pairingSideDropClearsWindow(primaryWindow: Bool) async throws {
         let session = try await makeStaticTestSession(primary: true)
         let side = try #require(session.client.pairingConnection)
         let owner = try #require(primaryWindow ? session.client.connection : side)
         if primaryWindow {
-            await owner.admitPairingAttempt()
+            await owner.admitCountedPairingAttemptForTesting()
         }
         let id = try #require(await owner.pairingAttemptID)
-        try await session.client.openPairingWindow(for: id)
-        #expect(await waitUntil { await MainActor.run { session.client.pairingWindow?.attemptID == id } })
-        let window = session.client.pairingWindow
+        try await session.client.openAuthorizedPairingWindowForTesting(for: id)
+        let window = try #require(await session.client.pairingWindow)
         session.client.dropPairingConnection(side)
-        #expect(session.client.pairingWindow == (primaryWindow ? window : nil))
+        #expect(await session.client.pairingWindow == window)
         #expect(session.client.connectionState == .connected)
         await session.client.disconnect()
     }
@@ -379,9 +664,9 @@ struct StaticPairingWindowTests {
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
         let id = try #require(await connection.pairingAttemptID)
-        try await session.client.openPairingWindow(for: id)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: id)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
-        #expect(await waitUntil { await !(connection.pairingWindowOpen) })
+        #expect(await waitUntil { await session.client.pairingWindow == nil })
         #expect(await connection.pairingAttemptID == id)
         #expect(await connection.staticPairingAttempt?.cpace != nil)
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
@@ -393,25 +678,25 @@ struct StaticPairingWindowTests {
         let session = try await makeStaticTestSession()
         let connection = try #require(session.client.connection)
         let reservedID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: reservedID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: reservedID)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let firstID = try #require(await connection.pairingAttemptID)
         await connection.pairingAttemptTimedOut(attemptID: firstID)
-        #expect(await connection.pairingWindowOpen)
-        #expect(session.client.pairingWindow != nil)
+        #expect(await session.client.pairingWindow?.state == .open)
+        #expect(await session.client.pairingWindow != nil)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString, count: 2)
-        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(PairAbortMessage(
-            payload: PairAbortPayload(reason: .userCancelled)
+        try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairAbortMessage(
+            payload: ServerPairAbortPayload(reason: PairAbortReason.userCancelled.rawValue)
         )), encoding: .utf8)))
         #expect(await waitUntil { await connection.staticPairingAttempt == nil })
-        #expect(await connection.pairingWindowOpen)
+        #expect(await session.client.pairingWindow?.state == .open)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString, count: 3)
         let currentID = try #require(await connection.pairingAttemptID)
         try await session.client.cancelPairing(attemptID: currentID)
-        #expect(await !(connection.pairingWindowOpen))
+        #expect(await session.client.pairingWindow?.state == .open)
         await session.client.disconnect()
     }
 
@@ -424,7 +709,7 @@ struct StaticPairingWindowTests {
         )
         let connection = try #require(session.client.connection)
         let reservedID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: reservedID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: reservedID)
         try await activateStatic(session.server)
         _ = try await staticServerTranscript(session)
         #expect(await connection.pendingPairingPsk != nil)
@@ -445,14 +730,14 @@ struct StaticPairingWindowTests {
         #expect(await connection.pendingPairingPsk == nil)
         #expect(await pairingRecords(session.store).isEmpty)
         #expect(try await session.store.dynamicPairingRoundCount() == budget)
-        #expect(await connection.pairingWindowOpen)
+        #expect(await session.client.pairingWindow?.state == .open)
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
         #expect(session.client.connectionState == .connected)
         try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerActivateMessage(
             payload: ServerActivatePayload(activities: [], activeRoles: [])
         )), encoding: .utf8)))
         #expect(await waitUntil { await connection.staticPairingAttempt == nil })
-        #expect(await connection.pairingWindowOpen)
+        #expect(await session.client.pairingWindow?.state == .open)
         #expect(await connection.pairingAttemptID == nil)
         #expect(await waitUntil { await MainActor.run { session.client.currentPairing == nil } })
         #expect(await collectClientEvent(from: session.events) {
@@ -464,15 +749,13 @@ struct StaticPairingWindowTests {
         await session.client.disconnect()
     }
 
-    @Test("the fifth failed confirmation closes the static window")
-    func fifthFailedConfirmationClosesWindow() async throws {
+    @Test("the fifth failed static confirmation exhausts the device window across disconnect")
+    func fifthFailedConfirmationExhaustsWindow() async throws {
         let fixture = try staticFixture()
         let hash = dataFromHex(fixture.handshakeHash)
         let session = try await makeStaticTestSession(pairingHandshakeHashOverride: hash)
-        let connection = try #require(session.client.connection)
-        let reservedID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: reservedID)
-        for index in 1 ... staticPairingWindowFailureLimit {
+        let windowID = try await session.client.openPairingWindow()
+        for index in 1 ... staticPairingAttemptLimit {
             try await activateStatic(session.server)
             _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString, count: index)
             let cpace = try CPace(role: .initiator, prs: Data(fixture.code.utf8), sid: CPaceSessionIdentifier.make(
@@ -482,15 +765,66 @@ struct StaticPairingWindowTests {
                 payload: ServerPairAuthPayload(pakeMsg1: Base64URL.encode(cpace.publicShare))
             )), encoding: .utf8)))
             _ = try await waitForStaticClientMessage(session.server, type: ClientPairAuthMessage.typeString, count: index)
+            let authenticatedWindow = try #require(await session.client.pairingWindow)
+            #expect(authenticatedWindow.staticAttempts == index)
+            #expect(authenticatedWindow.state == (index < staticPairingAttemptLimit ? .open : .exhausted))
             try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairConfirmMessage(
                 payload: ServerPairConfirmPayload(serverKc: Base64URL.encode(Data(repeating: 0, count: dataFromHex(fixture.serverKc).count)))
             )), encoding: .utf8)))
             _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString, count: index)
-            #expect(await connection.pairingWindowOpen == (index < staticPairingWindowFailureLimit))
+            let window = try #require(await session.client.pairingWindow)
+            #expect(window.id == windowID)
+            #expect(window.staticAttempts == index)
+            #expect(window.state == (index < staticPairingAttemptLimit ? .open : .exhausted))
         }
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
-        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == staticPairingWindowFailureLimit)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == staticPairingAttemptLimit)
+        await session.client.disconnect()
+        #expect(await session.client.pairingWindow?.id == windowID)
+        #expect(await session.client.pairingWindow?.state == .exhausted)
+    }
+
+    @Test("the fifth static attempt exhausts the window on receipt and still confirms, finalizes and persists")
+    func fifthAttemptCompletesAfterExhaustingWindow() async throws {
+        let fixture = try staticFixture()
+        let hash = dataFromHex(fixture.handshakeHash)
+        let session = try await makeStaticTestSession(pairingHandshakeHashOverride: hash)
+        _ = try await session.client.openPairingWindow()
+        for index in 1 ... staticPairingAttemptLimit {
+            try await activateStatic(session.server)
+            _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString, count: index)
+            let sid = CPaceSessionIdentifier.make(handshakeHash: hash, counter: UInt32(index), round: 1)
+            let cpace = try CPace(role: .initiator, prs: Data(fixture.code.utf8), sid: sid)
+            try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairAuthMessage(
+                payload: ServerPairAuthPayload(pakeMsg1: Base64URL.encode(cpace.publicShare))
+            )), encoding: .utf8)))
+            let authData = try await waitForStaticClientMessage(session.server, type: ClientPairAuthMessage.typeString, count: index)
+            var serverKc = Data(repeating: 0, count: dataFromHex(fixture.serverKc).count)
+            if index == staticPairingAttemptLimit {
+                #expect(await session.client.pairingWindow?.state == .exhausted)
+                let clientAuth = try JSONDecoder().decode(ClientPairAuthMessage.self, from: authData)
+                let clientShare = try #require(Base64URL.decode(clientAuth.payload.pakeMsg2, count: 32))
+                let secrets = try cpace.derive(remoteShare: clientShare)
+                serverKc = CPaceX25519.mcfTag(
+                    isk: secrets.isk, sid: sid, share: cpace.publicShare, associatedData: CPaceX25519.defaultInitiatorAD
+                )
+            }
+            try await session.server.sendJSON(#require(String(data: JSONEncoder().encode(ServerPairConfirmMessage(
+                payload: ServerPairConfirmPayload(serverKc: Base64URL.encode(serverKc))
+            )), encoding: .utf8)))
+            if index < staticPairingAttemptLimit {
+                _ = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString, count: index)
+            }
+        }
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairConfirmMessage.typeString)
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairFinalizeMessage.typeString)
+        #expect(await session.client.pairingWindow?.staticAttempts == staticPairingAttemptLimit)
+        #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == staticPairingAttemptLimit - 1)
+        try await session.server.sendJSON(#"{"type":"server/pair-finalize","payload":{}}"#)
+        let serverID = await session.server.serverId
+        #expect(await waitUntil { await pairingRecords(session.store).contains { $0.serverId == serverID } })
+        #expect(await waitUntil { await session.client.pairingWindow == nil })
         await session.client.disconnect()
     }
 
@@ -530,7 +864,7 @@ struct StaticPairingWindowTests {
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         let initData = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let pairInit = try JSONDecoder().decode(ClientPairInitMessage.self, from: initData)
         #expect(pairInit.payload.commitB == nil)
@@ -541,7 +875,7 @@ struct StaticPairingWindowTests {
     func preOpenedWindowSendsInitDirectly() async throws {
         let session = try await makeStaticTestSession()
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         #expect(await session.server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).isEmpty)
@@ -552,7 +886,7 @@ struct StaticPairingWindowTests {
     func expiredWindowGatesStaticActivation() async throws {
         let session = try await makeStaticTestSession(windowLifetime: .milliseconds(100))
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         try await Task.sleep(for: .milliseconds(150))
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
@@ -564,7 +898,7 @@ struct StaticPairingWindowTests {
     func rejectedStaticActivationCleansUpAttempt() async throws {
         let session = try await makeStaticTestSession()
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let connection = try #require(await MainActor.run { session.client.connection })
@@ -573,7 +907,7 @@ struct StaticPairingWindowTests {
 
         let runtime = try #require(await MainActor.run { session.client.pairingConfiguration?.runtime })
         let pairingPsk = await runtime.snapshot().pairingPsk
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: true,
@@ -592,7 +926,7 @@ struct StaticPairingWindowTests {
         }
         #expect(await session.server.clientJSONMessages(ofType: PairAbortMessage.typeString).count == 1)
 
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: true,
@@ -604,8 +938,7 @@ struct StaticPairingWindowTests {
             guard let current = session.client.currentPairing else { return false }
             return current.id != attemptID && current.phase == .pending
         } })
-        let refreshedAttemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: refreshedAttemptID)
+        #expect(await session.client.pairingWindow?.state == .open)
         let refreshedInit = try await waitForStaticClientMessage(
             session.server,
             type: ClientPairInitMessage.typeString,
@@ -649,12 +982,14 @@ struct StaticPairingTranscriptTests {
             pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash),
             pairingScalarBOverride: dataFromHex(fixture.scalarB)
         )
-        let windowEventsTask = Task { () -> [ClientEvent] in
-            var events = [ClientEvent]()
-            for await event in session.events {
-                if case .pairingWindowChanged = event {
+        let deviceEvents = session.client.pairingEvents
+        let windowEventsTask = Task { () -> [PairingDeviceEvent] in
+            var events = [PairingDeviceEvent]()
+            for await event in deviceEvents {
+                if case let .windowChanged(window) = event {
+                    guard window != nil || !events.isEmpty else { continue }
                     events.append(event)
-                    if events.count == 2 {
+                    if window == nil {
                         return events
                     }
                 }
@@ -665,20 +1000,23 @@ struct StaticPairingTranscriptTests {
         try await session.server.sendJSON(#"{"type":"server/pair-finalize","payload":{}}"#)
         let serverID = await session.server.serverId
         #expect(await waitUntil { await pairingRecords(session.store).contains { $0.serverId == serverID } })
+        #expect(await waitUntil { await session.client.pairingWindow == nil })
         let windowEvents = await observeTask(windowEventsTask, timeout: .seconds(2))
         guard case let .completed(events) = windowEvents else {
             Issue.record("parked static pairing window did not emit open then nil")
             await session.client.disconnect()
             return
         }
-        #expect(events.count == 2)
-        guard case .pairingWindowChanged(.some) = events[0],
-              case .pairingWindowChanged(nil) = events[1] else {
+        #expect(events.count == 3)
+        guard case .windowChanged(.some) = events.first,
+              case let .windowChanged(.some(counted)) = events.dropFirst().first,
+              counted.staticAttempts == 1,
+              case .windowChanged(nil) = events.last else {
             Issue.record("parked static pairing window did not emit open then nil")
             await session.client.disconnect()
             return
         }
-        #expect(session.client.pairingWindow == nil)
+        #expect(await session.client.pairingWindow == nil)
         await session.client.disconnect()
     }
 
@@ -691,10 +1029,11 @@ struct StaticPairingTranscriptTests {
         )
         _ = try await session.store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
         _ = try await session.store.reserveDynamicPairingRound(limit: dynamicPairingRoundLimit)
+        let priorDynamicCount = try await session.store.dynamicPairingRoundCount()
         try await activateStatic(session.server)
         let (confirmData, finalizeData) = try await staticServerTranscript(session, operatorOpen: true)
-        #expect(try await session.store.dynamicPairingRoundCount() == 0)
-        #expect(session.client.pairingWindow != nil)
+        #expect(try await session.store.dynamicPairingRoundCount() == priorDynamicCount)
+        #expect(await session.client.pairingWindow != nil)
         let confirm = try JSONDecoder().decode(ClientPairConfirmMessage.self, from: confirmData)
         let finalize = try JSONDecoder().decode(ClientPairFinalizeMessage.self, from: finalizeData)
         #expect(confirm.payload.clientKc == Base64URL.encode(dataFromHex(fixture.clientKc)))
@@ -720,8 +1059,53 @@ struct StaticPairingTranscriptTests {
             let serverId = await session.server.serverId
             return records.contains { $0.serverId == serverId }
         })
+        #expect(await waitUntil { await session.client.pairingWindow == nil })
+        await session.client.disconnect()
+    }
+
+    @Test("attempt-free device window authorizes actual encrypted static init")
+    func deviceWindowAuthorizesStaticInit() async throws {
+        let session = try await makeStaticTestSession()
+        try await activateStatic(session.server)
+        #expect(await session.server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
+        let window = try await session.client.openPairingWindow()
+        _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let connection = try #require(session.client.connection)
-        #expect(await waitUntil { await !(connection.pairingWindowOpen) })
+        #expect(await connection.admissionSnapshot().isPairingAttempt)
+        try await session.client.cancelPairingWindow(window)
+        await session.client.disconnect()
+    }
+
+    @Test("reserved PSK candidate never reaches wrapped finalize or storage")
+    func reservedPSKCandidateNeverReachesFinalizeOrStore() async throws {
+        let fixture = try staticFixture()
+        let session = try await makeStaticTestSession(
+            pairingHandshakeHashOverride: dataFromHex(fixture.handshakeHash),
+            pairingScalarBOverride: dataFromHex(fixture.scalarB)
+        )
+        let accepted = Psk.generate()
+        let candidates = OSAllocatedUnfairLock(initialState: [Psk.sentinel, accepted])
+        let connection = try #require(session.client.connection)
+        await connection.setPairingPskCandidateGenerator {
+            candidates.withLock { $0.isEmpty ? accepted : $0.removeFirst() }
+        }
+        try await activateStatic(session.server)
+        let (_, finalizeData) = try await staticServerTranscript(session, operatorOpen: true)
+        let finalize = try JSONDecoder().decode(ClientPairFinalizeMessage.self, from: finalizeData)
+        let wrapped = try #require(finalize.payload.wrappedPsk)
+        let ciphertext = try #require(Base64URL.decode(wrapped, count: PairingWrap.ciphertextLength))
+        let plaintext = try PairingWrap.unwrap(
+            ciphertext: ciphertext,
+            label: Data("sendspin-pair-psk-wrap-v1".utf8),
+            sid: dataFromHex(fixture.sid),
+            isk: dataFromHex(fixture.isk),
+            suite: .chaChaPoly
+        )
+        #expect(plaintext == accepted.bytes)
+        #expect(candidates.withLock { $0.isEmpty })
+        try await session.server.sendJSON(#"{"type":"server/pair-finalize","payload":{}}"#)
+        #expect(await waitUntil { await pairingRecords(session.store).contains { $0.psk == accepted } })
+        #expect(await pairingRecords(session.store).allSatisfy { $0.psk != .sentinel })
         await session.client.disconnect()
     }
 
@@ -738,7 +1122,7 @@ struct StaticPairingTranscriptTests {
         )
         try await activateStatic(session.server)
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let cpace = try CPace(
             role: .initiator,
@@ -805,7 +1189,7 @@ struct StaticPairingProtocolErrorTests {
         try await activateStatic(session.server)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         try await session.server.sendJSON(#"{"type":"server/pair-init","payload":{"nonce_A":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}"#)
         #expect(await waitUntil { await session.server.disconnectCalled })
@@ -821,7 +1205,7 @@ struct StaticPairingProtocolErrorTests {
             let session = try await makeStaticTestSession()
             try await activateStatic(session.server)
             let attemptID = try #require(session.client.currentPairing?.id)
-            try await session.client.openPairingWindow(for: attemptID)
+            try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
             _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
             try await session.server.sendJSON(#"{"type":"server/pair-auth","payload":{"pake_msg_1":"\#(share)"}}"#)
             #expect(await waitUntil { await session.server.disconnectCalled })
@@ -854,7 +1238,7 @@ struct PairingCancellationTests {
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairPendingMessage.typeString)
         try await session.server.sendJSON(#"{"type":"pair/abort","payload":{"reason":"user_cancelled"}}"#)
         #expect(await collectClientEvent(from: session.events) {
-            if case let .pairingAttemptEnded(snapshot) = $0, snapshot.phase == .ended(.userCancelled) {
+            if case let .pairingAttemptEnded(snapshot) = $0, snapshot.phase == .ended(PairAbortReason.userCancelled.rawValue) {
                 return true
             }
             return false
@@ -869,7 +1253,7 @@ struct PairingCancellationTests {
         await session.server.transport.setHonorCancellationSends(true)
         try await activateStatic(session.server)
         let attemptID = try #require(session.client.currentPairing?.id)
-        try await session.client.openPairingWindow(for: attemptID)
+        try await session.client.openAuthorizedPairingWindowForTesting(for: attemptID)
         _ = try await waitForStaticClientMessage(session.server, type: ClientPairInitMessage.typeString)
         let abortData = try await waitForStaticClientMessage(session.server, type: PairAbortMessage.typeString)
         let abort = try JSONDecoder().decode(PairAbortMessage.self, from: abortData)

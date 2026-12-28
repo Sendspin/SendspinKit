@@ -8,9 +8,12 @@ import os
 public final class SendspinClient {
     // Configuration
     let identity: SendspinIdentity
-    let name: String
+    public var name: String { settingsRuntime.snapshot.name }
+    let settingsRuntime: ClientSettingsRuntime
     var unpairedAccessEnabled: Bool
     @ObservationIgnored var ownedDevice: SendspinDevice?
+    @ObservationIgnored var pairingWindowRuntime = PairingWindowRuntime()
+    @ObservationIgnored let pairingPresentationGate = PairingPresentationGate()
     @ObservationIgnored var deviceLease: UUID?
     @ObservationIgnored var accessPolicyUpdateTask: Task<Void, Error>?
 
@@ -52,11 +55,6 @@ public final class SendspinClient {
     /// Latest immutable pairing projection; genuine ends retain their terminal snapshot until a new
     /// attempt starts. Server activation supersession clears it and emits `pairingAttemptSuperseded`.
     public private(set) var currentPairing: PairingAttemptSnapshot?
-    /// Connection-scoped operator authorization, or nil when no window is open. It survives
-    /// timed-out, cancelled, and superseded attempts; its identity can cancel the surviving window.
-    /// A window does not change the peer's ``TrustLevel``; that is established only after pairing.
-    public private(set) var pairingWindow: PairingWindowSnapshot?
-    var pairingSideWindowID: PairingAttemptID?
     /// The audio format currently being streamed by the server, or nil if no stream is active.
     public private(set) var currentStreamFormat: AudioFormatSpec?
     /// Written both here and by the control drain's `.operationalState` case, so
@@ -112,8 +110,9 @@ public final class SendspinClient {
         PlaybackStatus(group: currentGroup, metadata: currentMetadata, isPlayerStreamActive: playerStreamActive)
     }
 
-    /// Codec header for the current stream (e.g. FLAC streaminfo), if any.
-    /// Set when `stream/start` carries a `codec_header` field; cleared on `stream/end`.
+    /// The current FLAC stream's header as the decoder receives it: the validated `codec_header`
+    /// with its last-metadata-block flag set, which can differ from the bytes the server sent.
+    /// `nil` for other codecs and after `stream/end`.
     public private(set) var currentCodecHeader: Data?
 
     /// Most recently observed audio-output capability.
@@ -140,13 +139,16 @@ public final class SendspinClient {
     /// When a new connection replaces the old one, the old is shutdown.
     var connection: SendspinConnection?
     /// At most one pairing connection may be parked beside a playback holder.
+    let admissionCoordinator = SessionAdmissionCoordinator()
+    var primaryDataDelivery: ConnectionDataDelivery?
+    var primaryActivationGate: ConnectionActivationGate?
     var pairingConnection: SendspinConnection?
     var pairingConnectionDrainTask: Task<Void, Never>?
     var pairingActivationGate: ConnectionActivationGate?
     var pairingDataDelivery: ConnectionDataDelivery?
     var pairingSessionValidity: SessionValidityToken?
     var pairingPromotionInProgress = false
-    var deferredPairingEvents: [ConnectionEvent] = []
+    var deferredPairingEvents: [ControlEventReceipt] = []
 
     /// Client-lifetime audio-output capability service. The facade owns exactly
     /// one provider; connections consume later session snapshots but never own it.
@@ -166,6 +168,16 @@ public final class SendspinClient {
     var outboundTransportFactory: @Sendable (URL) -> any ClientDialingTransport
     var audioOutputFactory: @Sendable (PlayerConfiguration, (@Sendable (AudioOutputTransition) -> Void)?) -> any AudioOutput = AudioEngine
         .makeProductionOutput
+    @ObservationIgnored var activationSleep: @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+    @ObservationIgnored var initialStateWillPublish: (@Sendable () async -> Void)?
+    @ObservationIgnored var survivorSnapshotWillRead: (@Sendable () async -> Void)?
+    @ObservationIgnored var survivorPromotionDidFinish: (@Sendable () async -> Void)?
+    @ObservationIgnored var outputRegistrationDidComplete: (@Sendable () async -> Void)?
+    @ObservationIgnored var artworkObserverWillApply: (@Sendable () async -> Void)?
+    @ObservationIgnored var artworkObserverDidApply: (@Sendable () async -> Void)?
+    @ObservationIgnored var artworkObserverWillLockSession: (@Sendable (ArtworkData) -> Void)?
+    @ObservationIgnored var clockSyncNow: @Sendable () -> Int64 = { MonotonicClock.nowMicroseconds() }
+    @ObservationIgnored var clockSyncSleep: @Sendable (Int64) async throws -> Void = { try await ClockSyncDeadline.sleep(until: $0) }
     let sessionNegotiationHook: @Sendable () async -> Void
     private var audioOutputCapabilityTask: Task<Void, Never>?
     var audioOutputSnapshotSequence: UInt64 = 0
@@ -230,8 +242,31 @@ public final class SendspinClient {
     let artworkContinuation: AsyncStream<ArtworkData>.Continuation
     /// Artwork bytes from the artwork data stream.
     public let artwork: AsyncStream<ArtworkData>
-    /// Most recent artwork payload received from the artwork data stream.
+    /// Most recent image from the artwork data stream, on whichever channel delivered it.
+    /// Clearing a channel empties this only while it holds that channel's image.
     public private(set) var currentArtwork: ArtworkData?
+    /// The session and artwork stream that delivered `currentArtwork`.
+    @ObservationIgnored private var currentArtworkSource: (session: SessionValidityToken, stream: SessionValidityToken)?
+
+    private func applyDeliveredArtwork(_ delivery: ArtworkDelivery, order: ArtworkDeliveryOrder, session: SessionValidityToken) {
+        switch order.change(for: delivery, shownChannel: currentArtwork?.channel) {
+        case .show:
+            currentArtwork = delivery.artwork
+            currentArtworkSource = (session: session, stream: delivery.streamValidity)
+        case .clear:
+            currentArtwork = nil
+        case .none:
+            break
+        }
+    }
+
+    /// Applies the primary session's artwork stream end or role removal. An image stays only when
+    /// that session's newer stream delivered it; a parked session's tokens stay valid, so the
+    /// session is matched by identity.
+    private func clearArtworkOfEndedStream() {
+        if let source = currentArtworkSource, source.session === sessionValidity, source.stream.isValid { return }
+        currentArtwork = nil
+    }
 
     let visualizerFrameMailbox: VisualizerFrameMailbox
     /// Acquire the single app-facing visualizer frame subscription.
@@ -314,7 +349,9 @@ public final class SendspinClient {
         }
 
         self.identity = identity
-        self.name = name
+        try WireValidation.localDisplay(name: name, deviceInfo: deviceInfo)
+        guard orderedRoles.allSatisfy(\.isValid) else { throw .invalidClientHello }
+        settingsRuntime = ClientSettingsRuntime(name: name)
         self.unpairedAccessEnabled = pairing?.unpairedAccessEnabled ?? unpairedAccessEnabled
         self.roles = orderedRoles
         self.roleSet = roleSet
@@ -330,6 +367,7 @@ public final class SendspinClient {
         self.handshakeTimeout = handshakeTimeout
         self.pairingAttemptTimeout = pairingAttemptTimeout
         self.pairingWindowLifetime = pairingWindowLifetime
+        pairingWindowRuntime = PairingWindowRuntime(lifetime: pairingWindowLifetime)
         #if DEBUG
             self.nonceBOverride = nonceBOverride
             self.pairingHandshakeHashOverride = pairingHandshakeHashOverride
@@ -363,6 +401,7 @@ public final class SendspinClient {
     }
 
     isolated deinit {
+        settingsRuntime.finish()
         audioOutputCapabilityTask?.cancel()
         let capabilityProvider = audioOutputCapabilityProvider
         Task { await capabilityProvider.stopMonitoring() }
@@ -481,19 +520,51 @@ public final class SendspinClient {
         currentPairing = snapshot
     }
 
-    func updatePairingWindow(_ window: PairingWindowSnapshot?) {
-        pairingWindow = window
-    }
-
-    func clearPairingWindow() {
-        pairingWindow = nil
-    }
-
     private func updateCodecHeader(_ header: Data?) {
         currentCodecHeader = header
     }
 
-    func applyPromotedProjection(_ snapshot: SendspinConnection.ProjectionSnapshot) {
+    @ObservationIgnored var pairingRestorationWillEnqueue: (@Sendable () async -> Void)?
+    @ObservationIgnored var controlEventWillApply: (@Sendable () async -> Void)?
+
+    func restorePairingPresentation() async {
+        guard let receipt = pairingPresentationGate.receipt(), let connection else { return }
+        await pairingRestorationWillEnqueue?()
+        guard self.connection === connection, receipt.isValid, !isTerminated else { return }
+        await connection.enqueuePairingPresentationRestoration(validity: receipt)
+    }
+
+    func applyPairingPresentationHold() {
+        guard pairingPresentationGate.isHeld else { return }
+        currentArtwork = nil
+        currentMetadata = nil
+        currentColorState = nil
+        currentControllerState = nil
+        currentGroup = nil
+        currentStreamFormat = nil
+        currentCodecHeader = nil
+        currentVisualizerStreamConfiguration = nil
+        playerStreamActive = false
+        artworkStreamActive = false
+    }
+
+    func applyPromotedProjection(
+        _ snapshot: SendspinConnection.ProjectionSnapshot,
+        presentationValidity: SessionValidityToken?
+    ) {
+        pairingPresentationGate.project(presentationValidity) { allowed in
+            applyPromotedProjection(snapshot, presentationAllowed: allowed)
+        }
+    }
+
+    private func applyPromotedProjection(_ snapshot: SendspinConnection.ProjectionSnapshot, presentationAllowed: Bool) {
+        guard presentationAllowed else {
+            currentServerId = snapshot.serverId
+            currentActivities = snapshot.activities
+            trustLevel = snapshot.trustLevel
+            applyPairingPresentationHold()
+            return
+        }
         resetServerSessionState()
         playerStreamActive = snapshot.playerStreamActive
         artworkStreamActive = snapshot.artworkStreamActive
@@ -579,9 +650,10 @@ public final class SendspinClient {
                     clientHello: hello,
                     supportedRoles: roleSet,
                     unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
+                    settingsRuntime: settingsRuntime,
                     pairingStore: pairingConfiguration?.store
                 ),
-                phaseTimeout: handshakeTimeout
+                phaseTimeout: handshakeTimeout, activationSleep: activationSleep
             )
             guard !isTerminated, sessionEpoch == dialEpoch else {
                 if let lease = outcome.protectionLease, let store = outcome.pairingStore {
@@ -653,6 +725,7 @@ public final class SendspinClient {
             sessionEpoch += 1
             let acceptEpoch = sessionEpoch
             await preparePairingConfiguration()
+            var setupOwnsTransport = false
             do {
                 let negotiation = try await makeSessionFormatNegotiation()
                 let runtimeConfiguration = await pairingRuntimeConfiguration()
@@ -668,9 +741,10 @@ public final class SendspinClient {
                         clientHello: hello,
                         supportedRoles: roleSet,
                         unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
+                        settingsRuntime: settingsRuntime,
                         pairingStore: pairingConfiguration?.store
                     ),
-                    phaseTimeout: handshakeTimeout
+                    phaseTimeout: handshakeTimeout, activationSleep: activationSleep
                 )
                 guard !isTerminated, sessionEpoch == acceptEpoch else {
                     if let lease = outcome.protectionLease, let store = outcome.pairingStore {
@@ -680,6 +754,7 @@ public final class SendspinClient {
                     try requireOpen()
                     throw SendspinClientError.alreadyConnected
                 }
+                setupOwnsTransport = true
                 await setupConnection(
                     with: transport,
                     outcome: outcome,
@@ -691,7 +766,9 @@ public final class SendspinClient {
                 )
                 try requireOpen()
             } catch {
-                await transport.disconnect()
+                if !setupOwnsTransport {
+                    await transport.disconnect()
+                }
                 // Only a candidate still owning this epoch may reset the visible
                 // state; a stale failure must not clobber a replacement session.
                 if sessionEpoch == acceptEpoch, connectionState == .connecting {
@@ -728,6 +805,8 @@ public final class SendspinClient {
         visualizerFrameMailbox.clear()
         let retired = connection
         connection = nil
+        primaryDataDelivery = nil
+        primaryActivationGate = nil
         return retired
     }
 
@@ -743,7 +822,6 @@ public final class SendspinClient {
         negotiation: SessionFormatNegotiation,
         runtimeConfiguration: PairingManagementConfiguration,
         setupEpoch: Int,
-        installAsPairingSide: Bool = false,
         ownership: AdvertisingTransportOwnership? = nil,
         afterAcceptance: (@Sendable () async -> Void)? = nil
     ) async {
@@ -754,36 +832,43 @@ public final class SendspinClient {
             await transport.disconnect()
             return
         }
+        let admissionID = UUID()
+        let lastPlayback = await persistenceProvider?.loadLastPlayedServerId()
+        guard !isTerminated, sessionEpoch == setupEpoch else {
+            await HandshakeDriver.reject(outcome, reason: .concurrentAttempt, on: transport)
+            return
+        }
+        admissionCoordinator.configurePersistence(persistenceProvider)
+        admissionCoordinator.initializeLastPlayback(lastPlayback)
+        let decision = admissionCoordinator.admit(id: admissionID, serverId: outcome.serverId, activities: outcome.activities)
+        guard case let .admit(displacing) = decision else {
+            await HandshakeDriver.reject(outcome, reason: .concurrentAttempt, on: transport)
+            return
+        }
+        if let side = pairingConnection, displacing.contains(side.admissionID) {
+            _ = detachPairingConnection()
+        }
+        if let primary = connection, displacing.contains(primary.admissionID) {
+            _ = retireSession()
+        }
+        if outcome.activities.contains(.playback), connection != nil {
+            parkPrimaryForAdmission()
+        }
+        let installAsPairingSide = connection != nil
+        let expectedPrimary = connection
+        let expectedSide = pairingConnection
         if !installAsPairingSide {
-            // A new primary session drops server-reported state carried over from
-            // a prior connection before the first server/state update is applied.
             resetServerSessionState()
             isClockSynced = false
             effectivePlayerFormats = negotiation.effectivePlayerFormats
-
-            // Retire the old primary and any parked pairing side synchronously,
-            // then await both teardowns before installing the replacement.
-            let oldConnection = retireSession()
-            let oldPairingConnection = detachPairingConnection()
-            if let oldConnection {
-                await oldConnection.shutdown()
-            }
-            if let oldPairingConnection {
-                await oldPairingConnection.shutdown()
-            }
-            guard !isTerminated, sessionEpoch == setupEpoch else {
-                if let lease = outcome.protectionLease, let store = outcome.pairingStore {
-                    try? await store.releaseProtection(lease)
-                }
-                await transport.disconnect()
-                return
-            }
         }
+        await admissionCoordinator.disconnectRetired(displacing)
 
         let initialArtworkState = makeInitialArtworkState()
         await afterAcceptance?()
-        guard !isTerminated, sessionEpoch == setupEpoch,
+        guard !isTerminated, sessionEpoch == setupEpoch, !Task.isCancelled, admissionCoordinator.contains(id: admissionID),
               adoptAdvertisingTransport(transport, ownership: ownership) else {
+            admissionCoordinator.retire(id: admissionID)
             await transport.disconnect()
             if let lease = outcome.protectionLease, let store = outcome.pairingStore {
                 try? await store.releaseProtection(lease)
@@ -794,20 +879,32 @@ public final class SendspinClient {
             }
             return
         }
-        let sessionTransport = (transport as? AdvertisingCandidateTransport)?.underlying ?? transport
-        // Adoption and connection construction have no intervening suspension.
-        let validity = SessionValidityToken()
-        if !installAsPairingSide {
-            sessionValidity = validity
+        let adoptedPendingIDs = pendingTransports.compactMap { $0.value === transport ? $0.key : nil }
+        for id in adoptedPendingIDs {
+            pendingTransports.removeValue(forKey: id)
+            advertisingPendingIDs.remove(id)
         }
+        let sessionTransport = (transport as? AdvertisingCandidateTransport)?.underlying ?? transport
+        // Candidate validity stays local until registration and ownership checks complete.
+        let validity = SessionValidityToken()
         let clockSync = ClockSynchronizer()
-        let deliveryArtworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void) = { [weak self] artwork, deliveryValidity in
+        let observerWillApply = artworkObserverWillApply
+        let observerDidApply = artworkObserverDidApply
+        let observerWillLockSession = artworkObserverWillLockSession
+        // One per connection, so a promoted connection's delivery numbering never meets another's.
+        let artworkOrder = ArtworkDeliveryOrder()
+        let deliveryArtworkObserver: (@Sendable (ArtworkDelivery) -> Void) = { [weak self] delivery in
             Task { @MainActor [weak self] in
-                deliveryValidity.performIfValid {
+                await observerWillApply?()
+                delivery.streamValidity.performIfValid {
+                    observerWillLockSession?(delivery.artwork)
                     validity.performIfValid {
-                        self?.currentArtwork = artwork.clearsArtwork ? nil : artwork
+                        delivery.artwork.presentationValidity?.performIfValid {
+                            self?.applyDeliveredArtwork(delivery, order: artworkOrder, session: validity)
+                        }
                     }
                 }
+                await observerDidApply?()
             }
         }
         let dataDelivery = ConnectionDataDelivery(
@@ -819,18 +916,67 @@ public final class SendspinClient {
         if !installAsPairingSide {
             dataDelivery.promoteToPrimary()
         }
-        let activationGate = installAsPairingSide ? ConnectionActivationGate() : nil
+        let activationGate: ConnectionActivationGate? = ConnectionActivationGate()
 
         let audioEngine = makeAudioEngine(clock: clockSync, validity: validity)
+        let presentationGate = pairingPresentationGate
+        do {
+            try await attachPairingOutputRuntime()
+            try await pairingWindowRuntime.registerOutputParticipant(admissionID, participant: PairingOutputParticipant(
+                close: { hold in
+                    if hold != nil {
+                        audioEngine.closeOutputAdmission()
+                    }
+                    dataDelivery.setOutputHold(hold)
+                    presentationGate.transition(to: hold)
+                },
+                apply: { [weak self] hold in
+                    try await audioEngine.setOutputSuppressed(hold != nil)
+                    await self?.applyPairingPresentationHold()
+                },
+                complete: { [weak self] in
+                    await self?.restorePairingPresentation()
+                }
+            ))
+            #if DEBUG
+                await outputRegistrationDidComplete?()
+            #endif
+        } catch {
+            validity.invalidate()
+            await pairingWindowRuntime.removeOutputParticipant(admissionID)
+            admissionCoordinator.retire(id: admissionID)
+            await audioEngine.shutdown()
+            await sessionTransport.disconnect()
+            if let lease = outcome.protectionLease, let store = outcome.pairingStore {
+                try? await store.releaseProtection(lease)
+            }
+            if !isTerminated, sessionEpoch == setupEpoch, connection === expectedPrimary, pairingConnection === expectedSide {
+                updateConnectionState(.error(.audioStartFailed(error.localizedDescription)))
+            }
+            return
+        }
+        guard !isTerminated, !Task.isCancelled, sessionEpoch == setupEpoch,
+              admissionCoordinator.contains(id: admissionID),
+              connection === expectedPrimary, pairingConnection === expectedSide else {
+            validity.invalidate()
+            await pairingWindowRuntime.removeOutputParticipant(admissionID)
+            admissionCoordinator.retire(id: admissionID)
+            await audioEngine.shutdown()
+            await sessionTransport.disconnect()
+            if let lease = outcome.protectionLease, let store = outcome.pairingStore {
+                try? await store.releaseProtection(lease)
+            }
+            return
+        }
 
-        // A player always advertises set_output_delay; volume/mute depend on
-        // the resolved VolumeMode capabilities. Non-player roles advertise nothing.
+        // Volume/mute depend on VolumeMode; non-player roles advertise no player commands.
         let advertisedCommands: Set<PlayerCommand> = roleSet.contains(.playerV1)
             ? Set(volumeCapabilities.playerCommands).union([.setOutputDelay])
             : []
 
         let outcomeServerId = outcome.serverId
         let outcomeActivities = outcome.activities
+        let outcomePairingActivationCount = outcome.pairingActivationCount
         let outcomePairing = outcome.pairing
         let outcomeServerName = outcome.serverName
         let outcomeServerLanguages = outcome.serverLanguages
@@ -853,19 +999,22 @@ public final class SendspinClient {
         #endif
         let newConnection = SendspinConnection(
             transport: sessionTransport,
+            presentationGate: pairingPresentationGate,
             channel: sessionChannel,
             serverId: outcomeServerId,
             serverName: outcomeServerName,
             serverLanguages: outcomeServerLanguages,
             activities: outcomeActivities,
             activeRoles: outcomeActiveRoles,
+            pairingActivationCount: outcomePairingActivationCount,
             pskCategory: outcomeCategory,
             matchedPskId: outcomePskId,
             pairingStore: pairingConfiguration?.store,
+            settingsRuntime: settingsRuntime,
             pairingProtectionLease: outcomeProtectionLease,
             pairingConfigurationRuntime: pairingConfiguration?.runtime,
             pairingAttemptTimeout: pairingAttemptTimeout,
-            pairingWindowLifetime: pairingWindowLifetime,
+            pairingWindowRuntime: pairingWindowRuntime,
             nonceBOverride: nonceBOverride,
             pairingHandshakeHashOverride: pairingHandshakeHashOverride,
             pairingScalarBOverride: pairingScalarBOverride,
@@ -892,6 +1041,8 @@ public final class SendspinClient {
             visualizerDelivery: nil,
             dataDelivery: dataDelivery,
             activationGate: activationGate,
+            admissionID: admissionID,
+            admissionCoordinator: admissionCoordinator,
             emitRawAudio: playerConfig?.emitRawAudioEvents ?? false,
             artworkObserver: nil,
             validity: validity,
@@ -908,9 +1059,14 @@ public final class SendspinClient {
             requiredLeadTimeMs: playerConfig?.requiredLeadTimeMs ?? defaultRequiredLeadTimeMs,
             minBufferMs: playerConfig?.minBufferMs ?? defaultMinBufferMs,
             clock: clockSync,
+            clockSyncNow: clockSyncNow,
+            clockSyncSleep: clockSyncSleep,
             engine: audioEngine
         )
         // No suspension occurs between the re-check above and this install.
+        if let activationGate {
+            observeAdmissionActivations(from: activationGate, connection: newConnection)
+        }
 
         if installAsPairingSide {
             pairingConnection = newConnection
@@ -919,19 +1075,17 @@ public final class SendspinClient {
             pairingSessionValidity = validity
             pairingConnectionDrainTask?.cancel()
             pairingConnectionDrainTask = Task { @MainActor [weak self] in
-                if let activationGate {
-                    self?.observePairingActivations(from: activationGate, connection: newConnection)
-                }
-                for await event in newConnection.events {
+                for await event in newConnection.controlSink.receipts {
                     newConnection.controlSink.decrementDepth()
-                    guard let self else { return }
-                    guard !isTerminated,
+                    await self?.controlEventWillApply?()
+                    guard let self,
+                          !isTerminated,
                           pairingConnection === newConnection || connection === newConnection else { return }
                     if pairingConnection === newConnection || pairingPromotionInProgress {
                         if pairingPromotionInProgress {
                             deferredPairingEvents.append(event)
                         } else {
-                            applyPairingConnectionEvent(event)
+                            applyPairingConnectionEvent(event.event)
                         }
                     } else {
                         applyConnectionEvent(event)
@@ -939,24 +1093,88 @@ public final class SendspinClient {
                 }
             }
         } else {
+            sessionValidity = validity
             connection = newConnection
+            primaryDataDelivery = dataDelivery
+            primaryActivationGate = activationGate
             currentOutputFormatStatus = nil
         }
 
+        await completeConnectionSetup(
+            newConnection, context: SetupCompletionContext(
+                validity: validity, negotiation: negotiation,
+                outcomePairing: outcomePairing, outcomeActiveRoles: outcomeActiveRoles,
+                outcomeServerId: outcomeServerId, outcomeActivities: outcomeActivities
+            )
+        )
+    }
+
+    private struct SetupCompletionContext {
+        let validity: SessionValidityToken
+        let negotiation: SessionFormatNegotiation
+        let outcomePairing: PairingDirective?
+        let outcomeActiveRoles: Set<VersionedRole>
+        let outcomeServerId: String
+        let outcomeActivities: Set<Activity>
+    }
+
+    private func completeConnectionSetup(
+        _ newConnection: SendspinConnection,
+        context: SetupCompletionContext
+    ) async {
+        let validity = context.validity
+        let negotiation = context.negotiation
+        let outcomePairing = context.outcomePairing
+        let outcomeActiveRoles = context.outcomeActiveRoles
+        let outcomeServerId = context.outcomeServerId
+        let outcomeActivities = context.outcomeActivities
+        guard setupOwnsConnection(newConnection, validity: validity) else {
+            await abandonSetup(newConnection, validity: validity)
+            return
+        }
         // Pairing setup sends its first protocol message. Mark the connection
         // running for that handoff send, but defer the supervisor until setup is
         // complete so the live reader cannot race the initial activation replay.
         if let outcomePairing {
             await newConnection.prepareInitialPairingActivation(outcomePairing)
+            guard setupOwnsConnection(newConnection, validity: validity) else {
+                await abandonSetup(newConnection, validity: validity)
+                return
+            }
         }
         await newConnection.start()
-        if !installAsPairingSide, let snapshot = await newConnection.pairingAttemptSnapshot() {
-            updateCurrentPairing(snapshot)
+        guard setupOwnsConnection(newConnection, validity: validity) else {
+            await abandonSetup(newConnection, validity: validity)
+            return
+        }
+        if !outcomeActiveRoles.isEmpty {
+            await initialStateWillPublish?()
+            guard setupOwnsConnection(newConnection, validity: validity) else {
+                await abandonSetup(newConnection, validity: validity)
+                return
+            }
+            try? await newConnection.sendClientState()
+            guard setupOwnsConnection(newConnection, validity: validity) else {
+                await abandonSetup(newConnection, validity: validity)
+                return
+            }
+        }
+        if connection === newConnection {
+            let snapshot = await newConnection.pairingAttemptSnapshot()
+            guard setupOwnsConnection(newConnection, validity: validity) else {
+                await abandonSetup(newConnection, validity: validity)
+                return
+            }
+            if connection === newConnection, let snapshot {
+                updateCurrentPairing(snapshot)
+            }
         }
 
         // Drain control events without retaining the client: upgrade weak `self` per event.
         // Otherwise a parked task prevents deinit and its cleanup safety net.
-        guard !installAsPairingSide else { return }
+        guard connection === newConnection else { return }
+        // A transferred drain already owns projection updates, including later activations.
+        guard drainConnectionEventsTask == nil else { return }
         drainConnectionEventsTask = Task { [weak self] in
             guard newConnection === self?.connection else { return }
             if let sequence = self?.audioOutputSnapshotSequence,
@@ -967,31 +1185,27 @@ public final class SendspinClient {
                     sequence: sequence
                 )
             }
-            for await event in newConnection.events {
+            for await event in newConnection.controlSink.receipts {
                 // The event left the control buffer regardless of what we do with it.
                 newConnection.controlSink.decrementDepth()
+                await self?.controlEventWillApply?()
 
                 guard let self else { return }
                 // Identity guard: if connection was replaced, ignore this stale event.
-                guard newConnection === connection else { return }
-                // Promotion deliberately awaits the incumbent's graceful teardown
-                // before swapping facade ownership. Its terminal event is not a
-                // session loss; applying it here would retire the parked winner.
-                guard !pairingPromotionInProgress else { continue }
-                applyConnectionEvent(event)
+                guard newConnection === connection || newConnection === pairingConnection else { return }
+                if newConnection === connection {
+                    applyConnectionEvent(event)
+                } else {
+                    applyPairingConnectionEvent(event.event)
+                }
             }
         }
-
-        guard !installAsPairingSide else { return }
 
         // Set should-emit-raw-audio flag
         shouldEmitRawAudio = playerConfig?.emitRawAudioEvents ?? false
 
         currentServerId = outcomeServerId
         currentActivities = outcomeActivities
-        if outcomeActivities.contains(.playback) {
-            Task { await persistenceProvider?.saveLastPlayedServerId(outcomeServerId) }
-        }
         updateConnectionState(.connected)
     }
 
@@ -1108,6 +1322,9 @@ public final class SendspinClient {
             }
             await capabilityTask?.value
             await capabilityProvider.stopMonitoring()
+            if let self, ownedDevice == nil {
+                await pairingWindowRuntime.shutdown()
+            }
             self?.finishClose()
         }
         closeTask = task
@@ -1115,6 +1332,7 @@ public final class SendspinClient {
     }
 
     private func finishClose() {
+        settingsRuntime.finish()
         if let ownedDevice, let deviceLease {
             try? ownedDevice.release(deviceLease)
         }
@@ -1178,6 +1396,7 @@ public final class SendspinClient {
         // Invalidate any in-flight dial or arbitration before the first suspension, so
         // whichever one resumes sees a changed epoch and abandons its transport.
         sessionEpoch += 1
+        let disconnectEpoch = sessionEpoch
 
         guard let conn = connection else {
             if let side = pairingConnection {
@@ -1203,7 +1422,9 @@ public final class SendspinClient {
             return
         }
         await conn.disconnect(reason: reason)
-        if connection === conn {
+        // Abandoned setup can release identity before goodbye completes; only the
+        // disconnect's unchanged epoch may reconcile that ownerless projection.
+        if connection === conn || (connection == nil && sessionEpoch == disconnectEpoch) {
             applyDisconnected(reason: .explicit(reason))
         }
     }
@@ -1212,27 +1433,48 @@ public final class SendspinClient {
     /// Apply one control event to facade state, then re-emit the render-applied
     /// event to the public stream. Called per event by the drain
     /// task, which holds `self` only for the duration of the call.
+    func applyConnectionEvent(_ receipt: ControlEventReceipt) {
+        pairingPresentationGate.project(receipt.presentationValidity) { allowed in
+            if case let .pairingPresentationRestored(snapshot) = receipt.event {
+                guard allowed else { return }
+                applyPromotedProjection(snapshot, presentationAllowed: true)
+                return
+            }
+            applyConnectionEvent(receipt.event, presentationAllowed: allowed)
+        }
+    }
+
     @MainActor
-    func applyConnectionEvent(_ event: ConnectionEvent) { // swiftlint:disable:this function_body_length
+    func applyConnectionEvent(_ event: ConnectionEvent, presentationAllowed: Bool = true) { // swiftlint:disable:this function_body_length
         guard !isTerminated else { return }
+        if !presentationAllowed || pairingPresentationGate.isHeld {
+            switch event {
+            case .metadataReceived, .metadataCleared, .controllerStateUpdated, .controllerStateCleared,
+                 .colorStateUpdated, .colorStateCleared, .groupUpdated, .artworkStreamStarted,
+                 .visualizerStreamStarted, .streamAccepted, .streamStarted, .streamFormatChanged,
+                 .lastPlayedServerChanged:
+                applyPairingPresentationHold()
+                return
+            case let .serverConnected(info):
+                currentServerId = info.serverId
+                trustLevel = info.trustLevel
+                currentActivities = info.activities
+                updateConnectionState(.connected)
+                return
+            default:
+                break
+            }
+        }
         switch event {
+        case .pairingPresentationRestored:
+            break
+
         case let .paired(snapshot):
             currentPairing = snapshot
-            // A late success from an older attempt must not close a newer window.
-            if pairingWindow?.attemptID == snapshot.id {
-                pairingWindow = nil
-            }
             emitEvent(.paired(snapshot))
 
         case let .pairingCodeChanged(snapshot):
-            // A terminal nil-code projection follows the ended event so a
-            // consumer can observe both lifecycle and code removal in order.
-            if case .ended = snapshot.phase {
-                emitEvent(.pairingCodeChanged(snapshot))
-            } else {
-                currentPairing = snapshot
-                emitEvent(.pairingCodeChanged(snapshot))
-            }
+            deliverPairingCode(snapshot)
 
         case let .pairingAttemptEnded(snapshot):
             currentPairing = snapshot
@@ -1243,10 +1485,6 @@ public final class SendspinClient {
                 currentPairing = nil
             }
             emitEvent(.pairingAttemptSuperseded(attemptID))
-
-        case let .pairingWindowChanged(window):
-            pairingWindow = window
-            emitEvent(.pairingWindowChanged(window))
 
         case let .serverConnected(info):
             currentServerId = info.serverId
@@ -1333,18 +1571,18 @@ public final class SendspinClient {
             }
             if roles == nil || roles?.contains(StreamRole.artwork.rawValue) == true {
                 artworkStreamActive = false
-                currentArtwork = nil
+                clearArtworkOfEndedStream()
             }
             if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                 currentVisualizerStreamConfiguration = nil
             }
             emitEvent(.streamEnded(roles: roles))
 
-        case let .streamCleared(roles):
+        case let .streamCleared(roles, fromTimestamp):
             // stream/clear clears buffers WITHOUT ending the stream (per spec):
             // no format reset and no gate change — the stream stays active and
             // chunks received after this message continue to play.
-            emitEvent(.streamCleared(roles: roles))
+            emitEvent(.streamCleared(roles: roles, fromTimestamp: fromTimestamp))
 
         case let .outputDelayChanged(milliseconds):
             outputDelayMs = milliseconds
@@ -1352,12 +1590,9 @@ public final class SendspinClient {
 
         case let .serverActivated(activities, activeRoles):
             if !activeRoles.contains(.artworkV1) {
-                currentArtwork = nil
+                clearArtworkOfEndedStream()
             }
             currentActivities = activities
-            if activities.contains(.playback), let currentServerId {
-                Task { await persistenceProvider?.saveLastPlayedServerId(currentServerId) }
-            }
 
         case let .operationalState(state):
             clientOperationalState = state
@@ -1401,12 +1636,47 @@ public final class SendspinClient {
     /// or the awaited public `disconnect()` postcondition path.
     private func applyDisconnected(reason: DisconnectReason) {
         guard connection != nil || connectionState != .disconnected else { return }
-        // Terminal event: retire the connection and apply reconnect logic.
-        // A parked pairing side belongs to the same session and must not outlive
-        // a lost primary transport.
-        let retiredPairingConnection = detachPairingConnection()
-        if let retiredPairingConnection {
-            Task { await retiredPairingConnection.shutdown() }
+        // Each admitted transport has an independent lifetime. Only the terminal
+        // primary is retired; an admitted side keeps its gate and delivery token.
+        if let side = pairingConnection, admissionCoordinator.contains(id: side.admissionID) {
+            sessionValidity?.invalidate()
+            connection = nil
+            drainConnectionEventsTask = nil
+            primaryDataDelivery = nil
+            primaryActivationGate = nil
+            sessionEpoch += 1
+            let epoch = sessionEpoch
+            let snapshotWillRead = survivorSnapshotWillRead
+            let promotionDidFinish = survivorPromotionDidFinish
+            let presentationValidity = pairingPresentationGate.receipt()
+            Task { @MainActor [weak self] in
+                await snapshotWillRead?()
+                let snapshot = await side.projectionSnapshot()
+                guard let self, !isTerminated else { return }
+                guard sessionEpoch == epoch, connection == nil,
+                      pairingConnection === side, admissionCoordinator.contains(id: side.admissionID) else {
+                    if connection == nil, pairingConnection == nil {
+                        applyDisconnected(reason: reason)
+                    }
+                    await promotionDidFinish?()
+                    return
+                }
+                connection = side
+                drainConnectionEventsTask = pairingConnectionDrainTask
+                sessionValidity = pairingSessionValidity
+                primaryDataDelivery = pairingDataDelivery
+                primaryActivationGate = pairingActivationGate
+                pairingConnection = nil
+                pairingConnectionDrainTask = nil
+                pairingSessionValidity = nil
+                pairingDataDelivery = nil
+                pairingActivationGate = nil
+                primaryDataDelivery?.promoteToPrimary()
+                applyPromotedProjection(snapshot, presentationValidity: presentationValidity)
+                updateConnectionState(.connected)
+                await promotionDidFinish?()
+            }
+            return
         }
         // Volume/mute/outputDelay deliberately survive (device-user state,
         // like the spec's output-delay persistence): the next session is

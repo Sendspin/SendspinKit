@@ -21,11 +21,17 @@ extension SendspinConnection {
     /// Publish an application-selected player format in the full client/state snapshot.
     /// The server re-evaluates an active stream or remembers the preference for the next one.
     func setPlayerFormatPreference(codec: AudioCodec?, channels: Int?, sampleRate: Int?, bitDepth: Int?) async throws {
+        if let sampleRate {
+            try PlayerConfiguration.validateSampleRate(sampleRate)
+        }
         let target = try matchingEffectiveFormat(codec: codec, channels: channels, sampleRate: sampleRate, bitDepth: bitDepth)
         try await applyPlayerFormatPreference(target)
     }
 
     func applyPlayerFormatPreference(_ target: AudioFormatSpec?) async throws {
+        if let target {
+            try PlayerConfiguration.validateSampleRate(target.sampleRate)
+        }
         let previousPreference = preferredPlayerFormat
         let previousPending = pendingOutputFormatRequest
         let previousSuppression = automaticRequestsSuppressed
@@ -121,6 +127,7 @@ extension SendspinConnection {
         else { return }
         latestOutputSnapshotSequence = sequence
         outputSnapshot = snapshot
+        audioEngine.commands.enqueue(.outputRoute(snapshot, sequence: sequence))
         publishTruthfulOutputFormatStatus()
 
         let sampleRate = AudioOutputCapabilityService.normalizedSampleRateKey(for: snapshot)
@@ -158,7 +165,7 @@ extension SendspinConnection {
                 await failOutputFormat(.routeUnavailable)
                 return .rejected
             }
-            guard format.sampleRate == outputRate, effectivePlayerFormats?.contains(format) == true else {
+            guard format.sampleRate == outputRate else {
                 await failOutputFormat(.noMatchingFormat)
                 return .rejected
             }
@@ -321,10 +328,7 @@ extension SendspinConnection {
     }
 
     private func matchingEffectiveFormat(codec: AudioCodec?, channels: Int?, sampleRate: Int?, bitDepth: Int?) throws -> AudioFormatSpec {
-        guard codec != nil || channels != nil || sampleRate != nil || bitDepth != nil else {
-            throw OutputFormatError.noMatchingFormat
-        }
-        guard let format = effectivePlayerFormats?.first(where: { format in
+        guard codec != nil || channels != nil || sampleRate != nil || bitDepth != nil, let format = effectivePlayerFormats?.first(where: { format in
             (codec == nil || codec == format.codec)
                 && (channels == nil || channels == format.channels)
                 && (sampleRate == nil || sampleRate == format.sampleRate)

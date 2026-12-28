@@ -115,9 +115,6 @@ struct MetadataClient: AsyncParsableCommand {
                 if let year = metadata.year {
                     print("  Year:         \(year)")
                 }
-                if let art = metadata.artworkURL {
-                    print("  Artwork URL:  \(art)")
-                }
                 // Repeat/shuffle now live on the controller role's state, not metadata.
                 // Progress contains a snapshot timestamp — use currentPositionMs(at:)
                 // with client.currentServerTimeMicroseconds() to interpolate live.
@@ -180,7 +177,6 @@ struct MetadataClient: AsyncParsableCommand {
             case .paired,
                  .pairingCodeChanged,
                  .pairingAttemptEnded, .pairingAttemptSuperseded,
-                 .pairingWindowChanged,
                  .audioOutputChanged,
                  .outputFormatStatusChanged,
                  .streamingFailed,

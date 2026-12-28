@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import os
 @testable import SendspinKit
 import Testing
 
@@ -70,12 +71,48 @@ struct RehandshakeTests {
                 PairingRecord(psk: seededLongTermPsk, serverId: seededLongTermShared ? nil : server.serverId)
             )
         }
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: activities, activeRoles: activeRoles)
         try await accepted
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
+        try await establishClockSync(client, via: server)
         let runtime = try #require(await MainActor.run { client.pairingConfiguration?.runtime })
         return Session(client: client, server: server, store: store, pairingPsk: pairingPsk, runtime: runtime)
+    }
+
+    @Test("Voluntary goodbye is encrypted with new keys while activation is pending")
+    func voluntaryGoodbyeAfterKeySwap() async throws {
+        let session = try await makePairableSession()
+        try await rehandshake(session.server, to: .sentinel)
+        let connection = try #require(await session.client.connection)
+        #expect(await connection.awaitingRehandshakeActivation)
+        await session.client.disconnect(reason: .userRequest)
+        let messages = await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString)
+        let goodbye = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: #require(messages.last))
+        #expect(goodbye.payload.reason == .userRequest)
+        #expect(messages.count == 1)
+    }
+
+    @Test("Voluntary goodbye queued behind the parked handshake reply is encrypted with new keys")
+    func voluntaryGoodbyeQueuedBehindReply() async throws {
+        let session = try await makePairableSession()
+        let client = session.client
+        let connection = try #require(await client.connection)
+        try #require(await waitUntil { await !connection.outboundInFlight })
+        await session.server.parkNextOutboundFrame()
+        try await session.server.beginRehandshake(to: .sentinel, pskCategoryOverride: nil, mintStaleFrame: false)
+        try #require(await waitUntil { await session.server.isOutboundFrameParked })
+        #expect(await !session.server.rehandshakeComplete)
+        let disconnecting = Task { await client.disconnect(reason: .userRequest) }
+        try #require(await waitUntil { await connection.outboundWaiters.count == 1 })
+        await session.server.releaseOutboundFrame()
+        await disconnecting.value
+        #expect(await session.server.rehandshakeComplete)
+        try #require(await waitUntil { await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).count == 1 })
+        let messages = await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString)
+        let goodbye = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: #require(messages.last))
+        #expect(goodbye.payload.reason == .userRequest)
     }
 
     /// Drive one re-handshake to the new-key activation boundary.
@@ -92,7 +129,60 @@ struct RehandshakeTests {
             mintStaleFrame: mintStaleFrame
         )
         #expect(await waitUntil { await server.rehandshakeComplete })
+        if let time = await server.clockSyncTime {
+            time.advance(to: time.now + 1)
+        }
         #expect(await server.clientJSONMessages(ofType: ClientHelloMessage.typeString).count == helloCountBefore)
+    }
+
+    @Test("Re-handshake retains the filter and starts a fresh encrypted burst")
+    @MainActor
+    func rekeyBurstRetainsFilterAndRejectsOldEcho() async throws {
+        let session = try await makePairableSession()
+        let server = session.server
+        let connection = try #require(session.client.connection)
+        let time = try #require(await server.clockSyncTime)
+        let before = try #require(await connection.clock.diagnosticSnapshot())
+        let generation = await connection.clockBurst.generation
+        let oldMessages = await server.clientJSONMessages(ofType: ClientTimeMessage.typeString)
+        let old = try #require(oldMessages.last)
+        let oldRequest = try JSONDecoder().decode(ClientTimeMessage.self, from: old)
+        try await rehandshake(server, to: .sentinel)
+        try await server.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+        try #require(await waitUntil { await connection.clockBurst.generation != generation })
+        #expect(await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount)
+        let baseline = oldMessages.count
+        let stale = ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: oldRequest.payload.clientTransmitted,
+            serverReceived: oldRequest.payload.clientTransmitted + 1,
+            serverTransmitted: oldRequest.payload.clientTransmitted + 1
+        ))
+        var stalePlaintext = Data([NoiseFrameType.json])
+        try stalePlaintext.append(JSONEncoder().encode(stale))
+        try await server.sendEncrypted(stalePlaintext)
+        for index in 0 ..< ClockSyncBurstStateMachine.requestCount {
+            try #require(await waitUntil {
+                await server.clientJSONMessages(ofType: ClientTimeMessage.typeString).count >= baseline + index + 1
+            })
+            let messages = await server.clientJSONMessages(ofType: ClientTimeMessage.typeString)
+            let request = try JSONDecoder().decode(ClientTimeMessage.self, from: messages[baseline + index])
+            let transmitted = request.payload.clientTransmitted
+            #expect(transmitted > oldRequest.payload.clientTransmitted)
+            #expect(await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount)
+            time.advance(to: transmitted + 2)
+            let reply = ServerTimeMessage(payload: ServerTimePayload(
+                clientTransmitted: transmitted, serverReceived: transmitted + 1, serverTransmitted: transmitted + 1
+            ))
+            var plaintext = Data([NoiseFrameType.json])
+            try plaintext.append(JSONEncoder().encode(reply))
+            try await server.sendEncrypted(plaintext, receivedAt: [PresentationInstant(
+                rawMicroseconds: time.now + MonotonicClock.epochAnchorMicroseconds
+            )])
+        }
+        try #require(await waitUntil { await connection.clock.diagnosticSnapshot()?.sampleCount == before.sampleCount + 1 })
+        #expect(await server.clientJSONMessages(ofType: ClientTimeMessage.typeString).count == baseline + ClockSyncBurstStateMachine.requestCount)
+        await session.client.disconnect()
+        #expect(time.waiterCount == 0)
     }
 
     @Test("Re-handshake omits a pairing method disabled at runtime")
@@ -100,7 +190,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession()
         let runtime = session.runtime
         let current = await runtime.snapshot()
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: current.unpairedAccessEnabled
@@ -119,7 +209,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession(pairingEnabled: false)
         let runtime = session.runtime
         let current = await runtime.snapshot()
-        await runtime.update(PairingManagementConfiguration(
+        try await runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: true,
             unpairedAccessEnabled: current.unpairedAccessEnabled
@@ -143,6 +233,18 @@ struct RehandshakeTests {
         let session = try await makePairableSession()
         let server = session.server
         let serverId = await server.serverId
+        let accepted = Psk.generate()
+        let candidates = OSAllocatedUnfairLock(initialState: [Psk.sentinel, session.pairingPsk, accepted])
+        let connection = try #require(await session.client.connection)
+        let sharedStore = try #require(await session.client.pairingConfiguration?.store)
+        let other = try await makeEstablishedConnection(pairingStore: sharedStore)
+        try await other.connection.sendClientState()
+        try #require(await waitUntil {
+            await other.connection.effectivePlayerCommands.contains(.setOutputDelay)
+        })
+        await connection.setPairingPskCandidateGenerator {
+            candidates.withLock { $0.isEmpty ? accepted : $0.removeFirst() }
+        }
 
         try await rehandshake(server, to: session.pairingPsk)
         try await server.sendJSON(
@@ -167,6 +269,8 @@ struct RehandshakeTests {
         let finalizeData = await server.clientJSONMessages(ofType: ClientPairFinalizeMessage.typeString)[0]
         let finalize = try JSONDecoder().decode(ClientPairFinalizeMessage.self, from: finalizeData)
         let longTermPsk = try #require(Psk(base64URL: finalize.payload.longTermPsk))
+        #expect(longTermPsk == accepted)
+        #expect(candidates.withLock { $0.isEmpty })
 
         // The pending pairing PSK is not durable until the server acknowledges finalize.
         #expect(await pairingRecords(session.store).allSatisfy { $0.serverId == nil })
@@ -174,6 +278,12 @@ struct RehandshakeTests {
         #expect(await waitUntil { await pairingRecords(session.store).contains { $0.serverId == serverId } })
         let record = try #require(await pairingRecords(session.store).first { $0.serverId == serverId })
         #expect(record.psk == longTermPsk)
+        try #require(await waitUntil {
+            let data = await other.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last
+            return data.flatMap { try? JSONDecoder().decode(ClientStateMessage.self, from: $0) }?
+                .payload.player?.supportedCommands.contains(.setOutputDelay) == false
+        })
+        await other.connection.shutdown()
 
         // Promotion to the delivered long-term PSK marks the record as used.
         try await rehandshake(server, to: longTermPsk, pskCategory: .longTerm)
@@ -377,8 +487,8 @@ struct RehandshakeTests {
         await transport.parkNextOutboundFrame()
         let first = Task { () -> Result<Void, Error> in
             do {
-                try await connection.send(clientMessage:
-                    OutboundTestMessage(
+                try await connection.send(
+                    clientMessage: OutboundTestMessage(
                         type: OutboundTestMessageType.padded,
                         note: String(repeating: "g", count: NoiseChannel.maxSinglePayload + 2_000)
                     )
@@ -432,7 +542,24 @@ struct RehandshakeTests {
         await session.client.disconnect()
     }
 
-    @Test("Omitted roles persist across promotion without forced state publication")
+    @Test("Host record mutations refresh live output-delay capabilities")
+    func hostRecordMutationRefreshesCapabilities() async throws {
+        let session = try await makePairableSession()
+        let connection = try #require(await session.client.connection)
+        let record = PairingRecord(psk: .generate(), serverId: nil)
+        try await session.store.insertOrReplace(record)
+        try await session.client.refreshPairingState()
+        #expect(await connection.effectivePlayerCommands.contains(.setOutputDelay) == false)
+        let revokedData = try #require(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last)
+        let revoked = try JSONDecoder().decode(ClientStateMessage.self, from: revokedData)
+        #expect(revoked.payload.player?.supportedCommands.contains(.setOutputDelay) == false)
+        try await session.store.remove(pskId: record.pskId)
+        try await session.client.refreshPairingState()
+        #expect(await connection.effectivePlayerCommands.contains(.setOutputDelay))
+        await session.client.disconnect()
+    }
+
+    @Test("Omitted roles persist across promotion while trust capabilities republish")
     func postSwapActivationPreservesRoles() async throws {
         let longTermPsk = Psk.generate()
         let session = try await makePairableSession(seededLongTermPsk: longTermPsk)
@@ -449,7 +576,12 @@ struct RehandshakeTests {
         #expect(await waitUntil { await connection.isRehandshakeInProgress == false })
         #expect(await connection.activeRoles == [.playerV1])
         #expect(await connection.sessionContext.category == .longTerm)
-        #expect(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).count == statesBefore)
+        try #require(await waitUntil {
+            await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).count > statesBefore
+        })
+        let stateData = try #require(await session.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last)
+        let state = try JSONDecoder().decode(ClientStateMessage.self, from: stateData)
+        #expect(state.payload.player?.supportedCommands.contains(.setOutputDelay) == true)
         await session.client.disconnect()
     }
 
@@ -460,7 +592,8 @@ struct RehandshakeTests {
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
         await connection.seedRehandshakeStreamState(format: format)
         let engine = await connection.audioEngine
-        let artworkValidity = await connection.artworkDeliveryValidity
+        let artworkPendingValidity = await connection.artworkPendingValidity
+        let artworkStreamValidity = await connection.artworkStreamValidity
         let visualizerValidity = await connection.visualizerFrameValidity
         await connection.clock.processServerTime(clientTransmitted: 0, serverReceived: 100, serverTransmitted: 100, clientReceived: 200)
         let clockBefore = try #require(await connection.clock.diagnosticSnapshot())
@@ -470,7 +603,8 @@ struct RehandshakeTests {
         #expect(await connection.announcedPlayerStream?.format == format)
         #expect(await connection.artworkTransfer?.data == Data([BinaryMessageType.audioChunk.rawValue]))
         #expect(await connection.artworkTransfer?.received == 1)
-        #expect(await connection.artworkDeliveryValidity === artworkValidity)
+        #expect(await connection.artworkPendingValidity.elementsEqual(artworkPendingValidity, by: ===))
+        #expect(await connection.artworkStreamValidity === artworkStreamValidity)
         #expect(await connection.visualizerFrameValidity === visualizerValidity)
         #expect(await connection.audioEngine === engine)
         #expect(await connection.pairingActivateCounter == 0)
@@ -487,7 +621,7 @@ struct RehandshakeTests {
         let session = try await makePairableSession(seededLongTermPsk: longTermPsk, initialPsk: longTermPsk)
         let connection = try #require(await session.client.connection)
         let current = await session.runtime.snapshot()
-        await session.runtime.update(PairingManagementConfiguration(
+        try await session.runtime.update(PairingManagementConfiguration(
             pairingPsk: current.pairingPsk,
             pairingPskEnabled: true,
             unpairedAccessEnabled: false
@@ -510,7 +644,7 @@ struct RehandshakeTests {
         let connection = try #require(await session.client.connection)
         if reason == .pairingRequired {
             let current = await session.runtime.snapshot()
-            await session.runtime.update(PairingManagementConfiguration(
+            try await session.runtime.update(PairingManagementConfiguration(
                 pairingPsk: current.pairingPsk, pairingPskEnabled: true, unpairedAccessEnabled: false
             ))
             try await rehandshake(session.server, to: session.pairingPsk)

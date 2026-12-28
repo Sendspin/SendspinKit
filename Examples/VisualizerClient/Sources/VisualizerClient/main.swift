@@ -194,9 +194,11 @@ private final class VisualizerAppModel {
     private var subscription: VisualizerFrameSubscription?
     private var consumerTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
+    private var pairingEventTask: Task<Void, Never>?
     private var displayLink: DisplayLinkDriver?
     private var scheduler = VisualizerPresentationScheduler(capacityBytes: 65_536)
     private var hasStarted = false
+    private var outputHeld = false
 
     init(options: LaunchOptions) {
         self.options = options
@@ -264,40 +266,57 @@ private final class VisualizerAppModel {
     }
 
     private func startEventTask(client: SendspinClient) {
+        let pairingEvents = client.pairingEvents
+        pairingEventTask = Task { @MainActor [weak self] in
+            for await event in pairingEvents {
+                guard let self else { return }
+                switch event {
+                case let .windowChanged(window): pairingWindow = window
+                case let .outputHoldChanged(hold):
+                    outputHeld = hold != nil
+                    if let hold {
+                        clearPresentedVisualizer()
+                        serverName = ""
+                        if !hold.acknowledged {
+                            do {
+                                try await client.acknowledgePairingOutputSuppressed(hold.id)
+                            } catch {
+                                pairingMessage = "Output suppression acknowledgement failed"
+                            }
+                        }
+                    }
+                }
+            }
+        }
         eventTask = Task { @MainActor [weak self] in
             for await event in client.events() {
                 guard let self else { return }
                 switch event {
                 case let .serverConnected(info):
-                    serverName = info.name
+                    serverName = outputHeld ? "" : info.name
                     phase = .connected
                 case let .pairingCodeChanged(snapshot):
                     pairingSnapshot = snapshot
                     pairingMessage = snapshot.code.map { "\($0.format.rawValue): \($0.payload)" } ?? "Code cleared"
                 case let .pairingAttemptEnded(snapshot):
                     pairingSnapshot = snapshot
-                    pairingWindow = client.pairingWindow
                     pairingMessage = "Attempt ended: \(snapshot.phase)"
                 case .pairingAttemptSuperseded:
                     pairingSnapshot = client.currentPairing
-                    pairingWindow = client.pairingWindow
                     pairingMessage = "Pairing attempt superseded"
                 case let .streamEnded(roles):
                     if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                         clearPresentedVisualizer()
                     }
-                case let .streamCleared(roles):
-                    if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
+                case let .streamCleared(roles, fromTimestamp):
+                    if fromTimestamp == nil, roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                         clearPresentedVisualizer()
                     }
                 case let .paired(snapshot):
                     pairingSnapshot = snapshot
                     pairingMessage = "Paired: \(snapshot.peer.name) (\(snapshot.peer.trustLevel))"
-                case let .pairingWindowChanged(window):
-                    pairingWindow = window
                 case let .disconnected(reason):
                     clearPresentedVisualizer()
-                    pairingWindow = nil
                     pairingMessage = "Disconnected: \(reason)"
                     if phase != .closed { phase = .failed("Disconnected: \(reason)") }
                     return
@@ -322,6 +341,7 @@ private final class VisualizerAppModel {
             guard let self else { return }
             await VisualizerFrameIngestor.consume(from: subscription) { frame in
                 await MainActor.run {
+                    guard !self.outputHeld, frame.isValid else { return }
                     _ = self.scheduler.ingest(frame)
                 }
             }
@@ -337,7 +357,7 @@ private final class VisualizerAppModel {
     }
 
     private func displayTick() {
-        guard phase != .closed else { return }
+        guard phase != .closed, !outputHeld else { return }
         displayTickCount += 1
         let batch = scheduler.tick(at: presentationClock.now)
         for type in batch.clearedTypes {
@@ -372,13 +392,10 @@ private final class VisualizerAppModel {
         }
     }
 
-    func openPairingWindow(for attemptID: PairingAttemptID?) async {
-        guard let attemptID, let client else {
-            pairingMessage = "No admitted pairing attempt"
-            return
-        }
+    func openPairingWindow() async {
+        guard let client else { return }
         do {
-            try await client.openPairingWindow(for: attemptID)
+            _ = try await client.openPairingWindow()
             pairingMessage = "Authorization window requested"
         } catch {
             pairingMessage = error.localizedDescription
@@ -403,6 +420,7 @@ private final class VisualizerAppModel {
         phase = .closed
         consumerTask?.cancel()
         eventTask?.cancel()
+        pairingEventTask?.cancel()
         subscription?.cancel()
         displayLink?.stop()
         displayLink = nil
@@ -465,15 +483,13 @@ private struct VisualizerView: View {
                 ].joined(separator: " ")
                 Text(verbatim: peerDescription)
                     .font(.caption)
-                if let window = model.pairingWindow,
-                   window.attemptID == renderedPairing.id {
+                if let window = model.pairingWindow {
                     Text(model.pairingWindowText(for: window)).font(.caption)
                 }
                 let terminal = if case .ended = renderedPairing.phase { true } else { false }
                 HStack {
                     Button("Authorize") {
-                        let attemptID = renderedPairing.id
-                        Task { await model.openPairingWindow(for: attemptID) }
+                        Task { await model.openPairingWindow() }
                     }
                     .disabled(terminal || model.phase != .connected)
                     Button("Cancel attempt") {

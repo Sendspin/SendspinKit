@@ -8,7 +8,7 @@ struct ConnectionLostTeardownTests {
 
     private func metadataJSON(title: String) throws -> String {
         let message = ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(title: .value(title))
+            metadata: ServerMetadataState(timestamp: 0, title: title)
         ))
         return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
     }
@@ -63,10 +63,10 @@ struct ConnectionLostTeardownTests {
         let mock = try await connectClient(client)
 
         try await mock.injectText(metadataJSON(title: "Now Playing"))
-        try await mock.injectText(groupUpdateJSON(groupId: "g1", groupName: "Kitchen"))
+        try await mock.injectText(groupUpdateJSON(groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", groupName: "Kitchen"))
         _ = await waitUntil {
             await MainActor.run {
-                client.currentMetadata?.title == "Now Playing" && client.currentGroup?.groupId == "g1"
+                client.currentMetadata?.title == "Now Playing" && client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
             }
         }
 
@@ -76,7 +76,7 @@ struct ConnectionLostTeardownTests {
         // A transient drop must not blank the UI: last-known state stays observable
         // until the next connection replaces it.
         #expect(client.currentMetadata?.title == "Now Playing", "Metadata must survive a transient drop")
-        #expect(client.currentGroup?.groupId == "g1", "Group must survive a transient drop")
+        #expect(client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", "Group must survive a transient drop")
     }
 
     // MARK: Generation guard
@@ -93,7 +93,7 @@ struct ConnectionLostTeardownTests {
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
         async let acceptB: Void = client.acceptConnection(transportB)
-        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await acceptB
 
         // Verify B is now live
@@ -202,7 +202,7 @@ struct ConnectionLostTeardownTests {
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
         async let acceptB: Void = client.acceptConnection(transportB)
-        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await mockB.establishSession(name: "Server B", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await acceptB
         let admittedServerId = await mockB.serverId
 

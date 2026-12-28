@@ -5,8 +5,11 @@ import Testing
 struct MinBufferDerivationTests {
     @Test("pre-sync chunks do not contribute arrival-delay samples")
     func preSyncChunksAreExcludedFromArrivalDelaySamples() async throws {
-        let fixture = try await makeEstablishedConnection(clock: PreSyncClock(), minBufferMs: 1)
-        await fixture.connection.handleStreamStart(validStreamStart())
+        let fixture = try await makeEstablishedConnection(
+            clock: PreSyncClock(), playerFormats: [stereoPCMFixtureFormat()], minBufferMs: 1
+        )
+        try await fixture.connection.sendClientState()
+        try await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         for index in 0 ..< 16 {
             await fixture.connection.handleAudioChunk(
@@ -22,18 +25,20 @@ struct MinBufferDerivationTests {
     func sentinelSendAheadValuesAreExcluded() async throws {
         let fixture = try await makeEstablishedConnection(
             clock: MockClockSynchronizer(offset: 0, drift: 0),
+            playerFormats: [stereoPCMFixtureFormat()],
             minBufferMs: 1
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
-        await fixture.connection.handleStreamStart(validStreamStart())
+        try await fixture.connection.sendClientState()
+        try await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         let server = fixture.server
         #expect(
-            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 2 },
-            "The first-sync and explicit state publications must be observed before taking the baseline"
+            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 1 },
+            "The explicit state publication must be observed before taking the baseline"
         )
         let baseline = await clientStateCount(server)
 
@@ -62,18 +67,20 @@ struct MinBufferDerivationTests {
     func derivedBufferDebouncesAndUsesFloor() async throws {
         let fixture = try await makeEstablishedConnection(
             clock: MockClockSynchronizer(offset: 0, drift: 0),
+            playerFormats: [stereoPCMFixtureFormat()],
             minBufferMs: 7
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
-        await fixture.connection.handleStreamStart(validStreamStart())
+        try await fixture.connection.sendClientState()
+        try await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
         let server = fixture.server
         #expect(
-            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 2 },
-            "The first-sync and explicit state publications must be observed before taking the baseline"
+            await waitUntil(timeout: .seconds(2)) { await clientStateCount(server) >= 1 },
+            "The explicit state publication must be observed before taking the baseline"
         )
         let baseline = await clientStateCount(server)
 
@@ -112,14 +119,52 @@ struct MinBufferDerivationTests {
         await fixture.connection.shutdown()
     }
 
-    @Test("fragmented audio is measured once after Noise reassembly")
-    func fragmentedAudioArrivalMeasurementUsesCompletedMessage() async throws {
-        let fixture = try await makeEstablishedConnection(clock: MockClockSynchronizer(offset: 0, drift: 0), minBufferMs: 1)
-        await fixture.connection.handleServerTime(
+    @Test("arrival-derived buffer saturates while required lead time remains uncapped")
+    func derivedBufferSaturatesOnWire() async throws {
+        let lead = maxMinBufferMs + 1_000
+        let fixture = try await makeEstablishedConnection(
+            clock: MockClockSynchronizer(offset: 0, drift: 0),
+            playerFormats: [stereoPCMFixtureFormat()],
+            requiredLeadTimeMs: lead,
+            minBufferMs: 1
+        )
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
-        await fixture.connection.handleStreamStart(validStreamStart())
+        try await fixture.connection.sendClientState()
+        try await fixture.connection.handleStreamStart(validStreamStart())
+        let delay = Int64(maxMinBufferMs + 1_000) * 1_000
+        for index in 0 ..< 20 {
+            let timestamp = Int64(100_000 + index)
+            await fixture.connection.handleAudioChunk(
+                audioMessage(timestamp: timestamp, sendAhead: 10_000),
+                arrival: timestamp - 10_000 + delay
+            )
+        }
+        #expect(await fixture.connection.arrivalDelaySamples.allSatisfy { $0 == delay })
+        #expect(await fixture.connection.derivedMinBufferMs == maxMinBufferMs)
+        #expect(await fixture.connection.lastPublishedMinBufferMs == maxMinBufferMs)
+        let server = fixture.server
+        #expect(await waitUntil {
+            await lastClientState(server)?.payload.player?.minBufferMs == maxMinBufferMs
+        })
+        let state = try #require(await lastClientState(server))
+        #expect(state.payload.player?.requiredLeadTimeMs == lead)
+        await fixture.connection.shutdown()
+    }
+
+    @Test("fragmented audio is measured once after Noise reassembly")
+    func fragmentedAudioArrivalMeasurementUsesCompletedMessage() async throws {
+        let fixture = try await makeEstablishedConnection(
+            clock: MockClockSynchronizer(offset: 0, drift: 0), playerFormats: [stereoPCMFixtureFormat()], minBufferMs: 1
+        )
+        await fixture.connection.applyClockSample(
+            ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
+            clientReceived: 0
+        )
+        try await fixture.connection.sendClientState()
+        try await fixture.connection.handleStreamStart(validStreamStart())
         try await fixture.connection.sendClientState()
 
         var oversized = Data([BinaryMessageType.audioChunk.rawValue])
@@ -128,12 +173,15 @@ struct MinBufferDerivationTests {
         oversized.append(Data(bytes: &timestamp, count: MemoryLayout<Int64>.size))
         oversized.append(Data(bytes: &sendAhead, count: MemoryLayout<UInt32>.size))
         oversized.append(Data(repeating: 0x7F, count: NoiseChannel.maxSinglePayload))
-        try await fixture.server.sendEncrypted(oversized)
+        let expectedTransmit: Int64 = 900_000
+        let finalArrival = PresentationInstant(rawMicroseconds: expectedTransmit + 12_345)
+        try await fixture.server.sendEncrypted(oversized, receivedAt: [finalArrival.adding(.milliseconds(-1)), finalArrival])
         let connection = fixture.connection
         #expect(
             await waitUntil(timeout: .seconds(2)) { await connection.arrivalDelaySamples.count == 1 },
             "arrival delay is measured once after fragmented reassembly"
         )
+        #expect(await connection.arrivalDelaySamples == [12_345])
         await fixture.connection.shutdown()
     }
 

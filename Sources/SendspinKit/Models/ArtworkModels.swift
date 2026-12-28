@@ -55,11 +55,11 @@ public struct ArtworkChannel: Codable, Sendable, Hashable {
         source: ArtworkSource, width: Int, height: Int
     ) throws(ConfigurationError) {
         if source != .none {
-            guard width > 0 else { throw .artworkDimensionNotPositive(field: "media_width", value: width) }
-            guard height > 0 else { throw .artworkDimensionNotPositive(field: "media_height", value: height) }
+            guard width > 0 else { throw .artworkDimensionNotPositive(field: "width", value: width) }
+            guard height > 0 else { throw .artworkDimensionNotPositive(field: "height", value: height) }
         } else {
-            guard width >= 0 else { throw .artworkDimensionNegative(field: "media_width", value: width) }
-            guard height >= 0 else { throw .artworkDimensionNegative(field: "media_height", value: height) }
+            guard width >= 0 else { throw .artworkDimensionNegative(field: "width", value: width) }
+            guard height >= 0 else { throw .artworkDimensionNegative(field: "height", value: height) }
         }
     }
 
@@ -103,12 +103,8 @@ public struct ArtworkChannel: Codable, Sendable, Hashable {
 
 /// Configuration for a single artwork channel as received in stream/start.
 ///
-/// Uses `width`/`height` (not `media_width`/`media_height`) per spec.
-/// This is a server-provided type: the library never reads `width`/`height`
-/// internally, so they are forwarded to the consumer verbatim with no validation
-/// beyond `Decodable`. Treat them as untrusted informational metadata — a
-/// non-conforming server could report non-positive values, and the consumer is
-/// responsible for sanity-checking before relying on them.
+/// A `width` or `height` the server sends is at least 1; the connection closes on any other
+/// value. A channel whose source is `.none` normally carries neither.
 public struct StreamArtworkChannelConfig: Codable, Sendable, Hashable {
     /// Artwork source type
     public let source: ArtworkSource
@@ -134,9 +130,9 @@ public struct StreamArtworkChannelConfig: Codable, Sendable, Hashable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         source = try container.decode(ArtworkSource.self, forKey: .source)
         if source == .none {
-            format = try container.decodeIfPresent(ImageFormat.self, forKey: .format)
-            width = try container.decodeIfPresent(Int.self, forKey: .width)
-            height = try container.decodeIfPresent(Int.self, forKey: .height)
+            format = try container.decodeOptional(ImageFormat.self, forKey: .format)
+            width = try container.decodeOptional(Int.self, forKey: .width)
+            height = try container.decodeOptional(Int.self, forKey: .height)
         } else {
             format = try container.decode(ImageFormat.self, forKey: .format)
             width = try container.decode(Int.self, forKey: .width)

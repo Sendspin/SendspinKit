@@ -15,7 +15,7 @@ struct ClientHelloMessage: SendspinMessage, Equatable {
 }
 
 struct ClientHelloPayload: Codable, Equatable {
-    let name: String
+    var name: String
     let deviceInfo: DeviceInfo?
     let supportedPairMethods: [String: PairMethodDescriptor]
     let unpairedAccess: UnpairedAccessAdvertisement
@@ -61,19 +61,19 @@ public struct DeviceInfo: Codable, Equatable, Sendable {
 
     public static var current: DeviceInfo {
         #if os(iOS) || os(tvOS)
-            return DeviceInfo(
+            DeviceInfo(
                 productName: UIDevice.current.model,
                 manufacturer: "Apple",
                 softwareVersion: UIDevice.current.systemVersion
             )
         #elseif os(macOS)
-            return DeviceInfo(
+            DeviceInfo(
                 productName: "Mac",
                 manufacturer: "Apple",
                 softwareVersion: ProcessInfo.processInfo.operatingSystemVersionString
             )
         #else
-            return DeviceInfo(productName: nil, manufacturer: "Apple", softwareVersion: nil)
+            DeviceInfo(productName: nil, manufacturer: "Apple", softwareVersion: nil)
         #endif
     }
 }
@@ -94,6 +94,7 @@ public enum PlayerCommand: String, Codable, Hashable, Sendable {
     case mute
     /// Set output delay in milliseconds (0-5000)
     case setOutputDelay = "set_output_delay"
+    case setMultichannelGroup = "set_multichannel_group"
 }
 
 struct PlayerSupport: Codable, Equatable {

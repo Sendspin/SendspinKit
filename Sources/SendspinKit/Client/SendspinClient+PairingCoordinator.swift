@@ -1,26 +1,29 @@
 import Foundation
 
+@MainActor
 extension SendspinClient {
-    @MainActor
+    func deliverPairingCode(_ snapshot: PairingAttemptSnapshot) {
+        let deliver = {
+            if case .ended = snapshot.phase {} else {
+                self.updateCurrentPairing(snapshot)
+            }
+            self.emitEvent(.pairingCodeChanged(snapshot))
+        }
+        if let code = snapshot.code {
+            code.deliverIfValid(deliver)
+        } else {
+            deliver()
+        }
+    }
+
     func applyPairingConnectionEvent(_ event: ConnectionEvent) {
         guard pairingConnection != nil else { return }
         switch event {
         case let .paired(snapshot):
             updateCurrentPairing(snapshot)
-            // A late success from an older attempt must not close a newer window.
-            if pairingWindow?.attemptID == snapshot.id {
-                clearPairingWindow()
-            }
             emitEvent(.paired(snapshot))
         case let .pairingCodeChanged(snapshot):
-            // The terminal event is followed by a nil-code projection so observers
-            // can see code removal without losing the terminal lifecycle state.
-            if case .ended = snapshot.phase {
-                emitEvent(.pairingCodeChanged(snapshot))
-            } else {
-                updateCurrentPairing(snapshot)
-                emitEvent(.pairingCodeChanged(snapshot))
-            }
+            deliverPairingCode(snapshot)
         case let .pairingAttemptEnded(snapshot):
             updateCurrentPairing(snapshot)
             emitEvent(.pairingAttemptEnded(snapshot))
@@ -29,15 +32,11 @@ extension SendspinClient {
                 updateCurrentPairing(nil)
             }
             emitEvent(.pairingAttemptSuperseded(attemptID))
-        case let .pairingWindowChanged(window):
-            pairingSideWindowID = window?.attemptID
-            updatePairingWindow(window)
-            emitEvent(.pairingWindowChanged(window))
         case .disconnected:
             if let side = pairingConnection {
                 dropPairingConnection(side)
             }
-        case .serverConnected, .audioOutputChanged, .outputFormatStatusChanged,
+        case .pairingPresentationRestored, .serverConnected, .audioOutputChanged, .outputFormatStatusChanged,
              .metadataReceived, .metadataCleared, .controllerStateUpdated,
              .controllerStateCleared, .colorStateUpdated, .colorStateCleared,
              .groupUpdated, .artworkStreamStarted, .visualizerStreamStarted,
@@ -49,7 +48,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     func observePairingActivations(
         from gate: ConnectionActivationGate,
         connection side: SendspinConnection
@@ -73,7 +71,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     private func resolvePairingActivation(
         _ proposal: ConnectionActivationProposal,
         side: SendspinConnection,
@@ -109,7 +106,6 @@ extension SendspinClient {
         }
     }
 
-    @MainActor
     private func promotePairingConnection(
         _ side: SendspinConnection,
         primary: SendspinConnection,
@@ -120,6 +116,7 @@ extension SendspinClient {
         // Capture the parked connection's complete projection before retiring the
         // primary. The side remains in its pairing activation while the gate is
         // unresolved, so this is the stable state that promotion must inherit.
+        let presentationValidity = pairingPresentationGate.receipt()
         let snapshot = await side.projectionSnapshot()
         guard !isTerminated, pairingConnection === side, connection === primary else { return false }
         sessionEpoch += 1
@@ -151,7 +148,7 @@ extension SendspinClient {
         drainConnectionEventsTask = pairingConnectionDrainTask
         pairingConnectionDrainTask = nil
 
-        applyPromotedProjection(snapshot)
+        applyPromotedProjection(snapshot, presentationValidity: presentationValidity)
         updateConnectionState(.connected)
         gate.resolve(token, verdict: .admit)
         sideDelivery?.promoteToPrimary()
@@ -165,7 +162,6 @@ extension SendspinClient {
         return true
     }
 
-    @MainActor
     func detachPairingConnection() -> SendspinConnection? {
         pairingConnectionDrainTask?.cancel()
         pairingConnectionDrainTask = nil
@@ -181,14 +177,8 @@ extension SendspinClient {
         return side
     }
 
-    @MainActor
     func dropPairingConnection(_ side: SendspinConnection) {
         guard pairingConnection === side else { return }
-        if let pairingSideWindowID, pairingWindow?.attemptID == pairingSideWindowID {
-            clearPairingWindow()
-            emitEvent(.pairingWindowChanged(nil))
-        }
-        pairingSideWindowID = nil
         _ = detachPairingConnection()
         Task { await side.shutdown() }
     }

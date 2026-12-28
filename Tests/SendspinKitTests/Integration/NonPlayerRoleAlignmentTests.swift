@@ -85,7 +85,7 @@ struct NonPlayerRoleAlignmentTests {
             )
         )
         let fixture = try await makeEstablishedConnection(activeRoles: [.artworkV1], roles: [.artworkV1])
-        await fixture.connection.handleStreamStart(start)
+        try await fixture.connection.handleStreamStart(start)
         let channels = await fixture.connection.artworkStreamChannels
         #expect(channels.count == 2)
         #expect(channels[0].source == .none)
@@ -105,13 +105,13 @@ struct NonPlayerRoleAlignmentTests {
         let spectrum = SpectrumConfiguration(nDispBins: 2, scale: .lin, fMin: 20, fMax: 20_000)
         let requested = try VisualizerStateObject(types: [.loudness, .spectrum], rateMax: 30, spectrum: spectrum)
         let fixture = try await makeEstablishedConnection(activeRoles: [.visualizerV1], roles: [.visualizerV1], initialVisualizerState: requested)
-        await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [.loudness], rateMax: 30)))
+        try await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [.loudness], rateMax: 30)))
         #expect(await fixture.connection.visualizerStreamConfiguration?.types == [.loudness])
         #expect(await fixture.connection.visualizerStreamActive)
-        await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [], rateMax: 30)))
+        try await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [], rateMax: 30)))
         #expect(await fixture.connection.visualizerStreamConfiguration?.types == [])
         #expect(await fixture.connection.visualizerStreamActive)
-        await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [.peak], rateMax: 30)))
+        try await fixture.connection.handleStreamStart(start(visualizer: StreamStartVisualizer(types: [.peak], rateMax: 30)))
         #expect(await fixture.connection.visualizerStreamConfiguration == nil)
         await fixture.connection.shutdown()
     }
@@ -133,11 +133,11 @@ struct NonPlayerRoleAlignmentTests {
         #expect(await waitUntil { await server.clientJSONMessages(ofType: ClientStateMessage.typeString).isEmpty == false })
         let bytes = try #require(await fixture.server.clientJSONMessages(ofType: ClientStateMessage.typeString).last)
         let snapshot = try JSONDecoder().decode(ClientStateMessage.self, from: bytes)
-        #expect(snapshot.payload.available == false)
+        #expect(snapshot.payload.available)
         #expect(snapshot.payload.player != nil)
         let object = try #require(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
         let payload = try #require(object["payload"] as? [String: Any])
-        #expect(payload["available"] as? Bool == false)
+        #expect(payload["available"] as? Bool == true)
         #expect(snapshot.payload.visualizer?.types == [])
         #expect(snapshot.payload.visualizer?.rateMax == 30)
         #expect(snapshot.payload.visualizer?.spectrum == nil)
@@ -178,6 +178,7 @@ struct NonPlayerRoleAlignmentTests {
         let fixture = try await makeEstablishedConnection(
             clock: StubClock(),
             activeRoles: roles,
+            playerFormats: [stereoPCMFixtureFormat()],
             audioSink: audio.1,
             artworkSink: artwork.1,
             visualizerSink: visualizer.1,
@@ -186,12 +187,12 @@ struct NonPlayerRoleAlignmentTests {
             initialVisualizerState: requested,
             scheduleNow: { 100 }
         )
-        await fixture.connection.handleServerTime(
+        await fixture.connection.applyClockSample(
             ServerTimeMessage(payload: ServerTimePayload(clientTransmitted: 0, serverReceived: 0, serverTransmitted: 0)),
             clientReceived: 0
         )
         try await fixture.connection.sendClientState()
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: StreamStartArtwork(channels: [StreamArtworkChannelConfig(source: .album, format: .jpeg, width: 64, height: 64)]),
             visualizer: StreamStartVisualizer(types: [.loudness], rateMax: 30)

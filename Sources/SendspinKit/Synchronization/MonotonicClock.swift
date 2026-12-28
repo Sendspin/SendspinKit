@@ -47,7 +47,8 @@ enum MonotonicClock {
     /// is captured once at process start, so this never drifts with NTP — it's
     /// monotonic time with a fixed epoch offset.
     static func absoluteMicroseconds() -> Int64 {
-        nowMicroseconds() + epochAnchorMicroseconds
+        let anchor = epochAnchorMicroseconds
+        return nowMicroseconds() + anchor
     }
 
     // MARK: - Internal

@@ -18,6 +18,10 @@ final class SessionValidityToken: Sendable {
         lock = OSAllocatedUnfairLock(initialState: true)
     }
 
+    func isAvailableForTesting() -> Bool {
+        lock.withLockIfAvailable { _ in true } ?? false
+    }
+
     /// Atomically invalidate this token (idempotent).
     func invalidate() {
         lock.withLock { $0 = false }

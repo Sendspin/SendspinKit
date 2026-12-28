@@ -49,7 +49,7 @@ struct SendspinClientTests {
         )
         await client.preparePairingConfiguration()
         let configuration = await pairing.runtime.snapshot()
-        await pairing.runtime.update(PairingManagementConfiguration(
+        try await pairing.runtime.update(PairingManagementConfiguration(
             pairingPsk: configuration.pairingPsk,
             pairingPskEnabled: configuration.pairingPskEnabled,
             unpairedAccessEnabled: configuration.unpairedAccessEnabled,
@@ -60,6 +60,7 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.beginAdmission()
         try await server.sendActivation()
@@ -88,7 +89,7 @@ struct SendspinClientTests {
 
         let longTermPsk = Psk.generate()
         try await pairing.store.insertOrReplace(PairingRecord(psk: longTermPsk, serverId: "server"))
-        await pairing.runtime.update(PairingManagementConfiguration(
+        try await pairing.runtime.update(PairingManagementConfiguration(
             pairingPsk: pairingPsk,
             pairingPskEnabled: false,
             unpairedAccessEnabled: enabled.unpairedAccessEnabled
@@ -258,8 +259,9 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.metadataV1])
         try await accepted
         await noiseReadbackRegistry.insert(server, for: transport)
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
@@ -365,8 +367,9 @@ struct SendspinClientTests {
             return values
         }
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         await noiseReadbackRegistry.insert(server, for: transport)
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
@@ -542,6 +545,7 @@ struct SendspinClientTests {
 
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -603,6 +607,7 @@ struct SendspinClientTests {
         let baselineSnapshots = await provider.snapshotCount
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.respondToHandshake()
         try await server.sendJSON(#"{"type":"server/hello","payload":{"name":"Output Capability Test"}}"#)
@@ -686,7 +691,7 @@ struct SendspinClientTests {
     }
 
     @Test
-    func strictStreamMismatchFailsBeforeEngineAndDisconnectsInOrder() async throws {
+    func strictStreamOutsideTheAdvertisedCatalogClosesBeforeEngine() async throws {
         let provider = FakeAudioOutputCapabilityProvider(initialSnapshot: AudioOutputSnapshot(
             sampleRate: 48_000,
             reportedBitDepth: nil,
@@ -696,8 +701,9 @@ struct SendspinClientTests {
         let transport = MockTransport()
         let events = client.events()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         await transport.installEncryptedTextSender(server.encryptedTextSender())
         await transport.installEncryptedBinarySender(server.encryptedBinarySender())
@@ -737,12 +743,9 @@ struct SendspinClientTests {
             operation: { await collector.value }
         )
         let collected = try #require(try result?.get())
-        let failureIndex = try #require(collected.firstIndex(of: .streamingFailed(.outputFormat(.noMatchingFormat))))
-        let disconnectIndex = try #require(collected.firstIndex(of: .disconnected(
-            reason: .outputFormatRejected(.noMatchingFormat)
-        )))
-
-        #expect(failureIndex < disconnectIndex)
+        // The strict catalog advertises only the output rate, so the other rate is a protocol error.
+        #expect(collected.contains(.disconnected(reason: .incompatibleServer)))
+        #expect(!collected.contains(.streamingFailed(.outputFormat(.noMatchingFormat))))
         #expect(await !engine.appliedCommandKinds().contains(.streamStart))
         #expect(client.connectionState == .disconnected)
         await client.finishAudioOutputCapabilityMonitoring()
@@ -1103,6 +1106,7 @@ struct SendspinClientTests {
     private func connectOutputClient(_ client: SendspinClient) async throws -> MockTransport {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
@@ -1112,6 +1116,7 @@ struct SendspinClientTests {
         await transport.installEncryptedTextSender(server.encryptedTextSender())
         await transport.installEncryptedBinarySender(server.encryptedBinarySender())
         await noiseReadbackRegistry.insert(server, for: transport)
+        try await establishClockSync(client, via: server)
         return transport
     }
 
@@ -1126,7 +1131,7 @@ struct SendspinClientTests {
                 sampleRate: format.sampleRate,
                 channels: format.channels,
                 bitDepth: format.bitDepth,
-                codecHeader: nil
+                codecHeader: FLACHeaderFixture.codecHeaderField(announcing: format)
             ),
             artwork: nil,
             visualizer: nil

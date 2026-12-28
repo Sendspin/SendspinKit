@@ -14,5 +14,5 @@ protocol ClockSyncProtocol: Actor {
     func serverTimeToLocal(_ serverTime: Int64) -> Int64
     func localTimeToServer(_ localTime: Int64) -> Int64
     func snapshot() -> TimeFilterSnapshot?
-    func diagnosticSnapshot() -> ClockSynchronizer.DiagnosticSnapshot?
+    func diagnosticSnapshot() async -> ClockSynchronizer.DiagnosticSnapshot?
 }

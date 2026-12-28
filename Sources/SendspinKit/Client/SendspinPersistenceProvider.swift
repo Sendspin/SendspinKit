@@ -39,7 +39,7 @@ struct PairingStorageAccounting: Sendable, Equatable {
 }
 
 let dynamicPairingRoundLimit: UInt32 = 20
-let staticPairingWindowFailureLimit = 5
+let staticPairingAttemptLimit = 5
 let minimumPairingRecordCapacity = 5
 
 /// Presentation capabilities shared by candidate handshakes and live sessions.
@@ -110,16 +110,38 @@ struct PairingManagementConfiguration: Sendable, Equatable {
 /// Shared mutable pairing settings. The facade remains the policy owner.
 actor PairingConfigurationRuntime {
     private var configuration: PairingManagementConfiguration
+    private var outputRuntime: PairingWindowRuntime?
+    private let updates = AudioSubmissionGate()
+
+    private var outputAuthority: @Sendable () -> Bool = { true }
+
+    func attachOutputRuntime(
+        _ runtime: PairingWindowRuntime,
+        authority: @escaping @Sendable () -> Bool = { true }
+    ) async throws {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        guard authority() else { throw SendspinDeviceError.invalidLease }
+        try await runtime.setDynamicOffered(configuration.dynamicPairingCodeEnabled, authority: authority)
+        guard authority() else { throw SendspinDeviceError.invalidLease }
+        outputRuntime = runtime
+        outputAuthority = authority
+    }
 
     init(configuration: PairingManagementConfiguration) {
         self.configuration = configuration
     }
 
-    func snapshot() -> PairingManagementConfiguration {
-        configuration
+    func snapshot() async -> PairingManagementConfiguration {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        return configuration
     }
 
-    func update(_ configuration: PairingManagementConfiguration) {
+    func update(_ configuration: PairingManagementConfiguration) async throws {
+        await updates.acquireOperation()
+        defer { updates.releaseOperation() }
+        try await outputRuntime?.setDynamicOffered(configuration.dynamicPairingCodeEnabled, authority: outputAuthority)
         self.configuration = configuration
     }
 }
@@ -308,6 +330,7 @@ actor InMemoryPairingRecordStore: PairingRecordStore {
 struct PairingConfiguration: Sendable {
     let pairingPsk: Psk
     let store: any PairingRecordStore
+    let trust: PairingTrustRuntime
     let enabled: Bool
     let dynamicPairingCodeEnabled: Bool
     let staticPairingCodeEnabled: Bool
@@ -325,7 +348,10 @@ struct PairingConfiguration: Sendable {
         precondition(presentation != .staticCode || staticPairingCode != nil)
         precondition(staticPairingCode.map(PairingManagementConfiguration.isValidStaticPairingCode) ?? true)
         self.pairingPsk = pairingPsk
-        self.store = store
+        let wrapped = store as? TrustAwarePairingRecordStore
+        let trust = wrapped?.trust ?? (store as? DevicePairingRecordStore)?.device.pairingTrust ?? PairingTrustRuntime()
+        self.trust = trust
+        self.store = wrapped ?? TrustAwarePairingRecordStore(base: store, trust: trust)
         enabled = true
         dynamicPairingCodeEnabled = presentation.usesDynamicCode
         staticPairingCodeEnabled = presentation == .staticCode
@@ -355,7 +381,10 @@ struct PairingConfiguration: Sendable {
         let resolved = pairingPsk ?? .generate()
         let resolvedStore = store ?? InMemoryPairingRecordStore(pairingPsk: resolved)
         self.pairingPsk = resolved
-        self.store = resolvedStore
+        let wrapped = resolvedStore as? TrustAwarePairingRecordStore
+        let trust = wrapped?.trust ?? (resolvedStore as? DevicePairingRecordStore)?.device.pairingTrust ?? PairingTrustRuntime()
+        self.trust = trust
+        self.store = wrapped ?? TrustAwarePairingRecordStore(base: resolvedStore, trust: trust)
         self.enabled = enabled
         self.dynamicPairingCodeEnabled = dynamicPairingCodeEnabled
         self.staticPairingCodeEnabled = staticPairingCodeEnabled

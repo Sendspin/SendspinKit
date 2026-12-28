@@ -32,7 +32,29 @@ extension SendspinConnection {
                 disconnectReason = .connectionLost(nil)
             }
         }
-        await transport.disconnect()
+        await closeTransport()
+    }
+
+    func sendClockRequest() async throws {
+        let generation = clockBurst.generation
+        await acquireOutboundSlot()
+        defer { releaseOutboundSlot() }
+        try Task.checkCancellation()
+        guard generation == clockBurst.generation, !rehandshakeInProgress,
+              lifecycle == .running, !outboundFailed,
+              let transmitted = clockBurst.beginRequest(now: clockSyncNow()) else { return }
+        let start = clockBurst.started
+        try await sendWrappedInOutboundSlot(
+            ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: transmitted)),
+            requireRunningLifecycle: true
+        )
+        guard generation == clockBurst.generation else { return }
+        clockBurst.sentCountAfterSuccessfulSend()
+        if let start, clockSyncNow() - start > ClockSyncBurstStateMachine.startInterval {
+            // A blocked transport/FIFO cannot satisfy the start-spacing bound.
+            // Keep actual sends and immediately start the next burst when complete.
+            Log.client.warning("Clock burst delayed by outbound transport or scheduling")
+        }
     }
 
     func sendWrapped(
@@ -104,13 +126,65 @@ extension SendspinConnection {
             }
         }
         let data = try SendspinEncoding.makeEncoder().encode(message)
+        try WireValidation.outbound(data)
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(data)
+        let terminal = message is ClientGoodbyeMessage || message is PairAbortMessage
+        guard terminal || admissionCoordinator?.contains(id: admissionID) != false else {
+            throw SendspinClientError.notConnected
+        }
+        let startsPairing = message is ClientPairInitMessage
+        let sendingAttemptID = pairingAttemptID
+        let sendingReservation = startsPairing ? pairingWindowReservation : nil
+        if startsPairing {
+            if pskCategory == .sentinel {
+                guard let reservation = pairingWindowReservation,
+                      reservation.attempt == sendingAttemptID,
+                      pairingWindowRuntime.initAuthorization.commit(reservation, admission: {
+                          admissionCoordinator?.beginPairingInit(id: admissionID) ?? true
+                      }) else { throw PairingInitAuthorizationError.revoked }
+            } else if let admissionCoordinator {
+                guard admissionCoordinator.beginPairingInit(id: admissionID) else { throw SendspinClientError.notConnected }
+            }
+        }
+        if startsPairing, let sendingAttemptID, pairingAttemptTask == nil {
+            pairingAttemptTask = Task { [weak self] in
+                try? await Task.sleep(for: self?.pairingAttemptTimeout ?? .seconds(120))
+                guard !Task.isCancelled else { return }
+                await self?.pairingAttemptTimedOut(attemptID: sendingAttemptID)
+            }
+        }
         do {
-            for frame in try channel.encryptMessage(plaintext) {
+            let frames: [Data] = if message is ClientStateMessage, let pairingTrust {
+                try pairingTrust.synchronized {
+                    let current = ClientStateMessage(payload: currentClientStatePayload())
+                    let data = try SendspinEncoding.makeEncoder().encode(current)
+                    var currentPlaintext = Data([NoiseFrameType.json])
+                    currentPlaintext.append(data)
+                    return try channel.encryptMessage(currentPlaintext)
+                }
+            } else {
+                try channel.encryptMessage(plaintext)
+            }
+            for frame in frames {
                 try await transport.sendBinary(frame)
             }
+            if startsPairing {
+                let revoked = sendingReservation.map { pairingWindowRuntime.initAuthorization.isRevoked($0) } ?? false
+                let current = sendingAttemptID != nil && pairingAttemptID == sendingAttemptID && !shuttingDown
+                    && sendingReservation == pairingWindowReservation && !revoked
+                if current {
+                    pairingInitSent = true
+                }
+                admissionCoordinator?.finishPairingInit(id: admissionID, protectsCurrentAttempt: current)
+                if revoked {
+                    Task { await self.reconcilePairingWindowAuthorization() }
+                }
+            }
         } catch {
+            if startsPairing {
+                admissionCoordinator?.finishPairingInit(id: admissionID, protectsCurrentAttempt: false)
+            }
             await failOutbound()
             throw error
         }
@@ -180,12 +254,24 @@ extension SendspinConnection {
         clientStateSendInFlight = true
         defer { clientStateSendInFlight = false }
         while clientStateDirty {
+            await acquireOutboundSlot()
+            defer { releaseOutboundSlot() }
+            if !clientStateClockReady {
+                clientStateClockReady = await (clock.diagnosticSnapshot()?.sampleCount ?? 0) >= 1
+            }
+            guard lifecycle == .running, bypassRehandshakeGate || !rehandshakeInProgress else {
+                throw SendspinClientError.handshakeIncomplete
+            }
+            // The initial state of every role waits for one accepted clock sample;
+            // the state stays dirty so the first sample publishes it.
+            guard clientStateClockReady else { return }
+            // Roles can change during either actor hop. Build only the current
+            // snapshot after readiness and outbound ownership are established.
             clientStateDirty = false
             let payload = currentClientStatePayload()
-            // Forward the rehandshake bypass: handleServerActivate publishes the
-            // post-swap full state while rehandshakeInProgress is still true.
-            try await sendWrapped(ClientStateMessage(payload: payload), bypassRehandshakeGate: bypassRehandshakeGate)
+            try await sendWrappedInOutboundSlot(ClientStateMessage(payload: payload), bypassRehandshakeGate: bypassRehandshakeGate)
             publishedAvailability = payload.available
+            initialClientStateSent = true
             if payload.player != nil {
                 playerStateSent = true
             }
@@ -199,7 +285,7 @@ extension SendspinConnection {
     }
 
     func currentClientStatePayload() -> ClientStatePayload {
-        let commands = advertisedCommands
+        let commands = effectivePlayerCommands
             .intersection(PlayerStateObject.validStateCommands)
             .sorted { $0.rawValue < $1.rawValue }
         var player: PlayerStateObject?
@@ -210,8 +296,8 @@ extension SendspinConnection {
                     muted: currentMuted,
                     outputDelayMs: currentOutputDelayMs,
                     supportedCommands: commands,
-                    requiredLeadTimeMs: requiredLeadTimeMs,
-                    minBufferMs: max(minBufferMs, derivedMinBufferMs),
+                    requiredLeadTimeMs: max(requiredLeadTimeMs, backendLeadTimeMs),
+                    minBufferMs: min(maxMinBufferMs, max(0, max(minBufferMs, derivedMinBufferMs))),
                     format: preferredPlayerFormat
                 )
             } catch {
@@ -232,11 +318,18 @@ extension SendspinConnection {
             }
             visualizer = visualizerState
         }
-        return ClientStatePayload(
-            available: isClockSynced && clientOperationalState != .externalSource,
+        let settings = settingsRuntime.snapshot
+        player?.multichannelGroup = settings.multichannelGroup
+        var payload = ClientStatePayload(
+            available: clientOperationalState != .externalSource,
             player: player,
             artwork: artwork,
             visualizer: visualizer
         )
+        payload.client = ClientSettingsState(
+            name: settings.name,
+            supportedCommands: settings.remoteNamingEnabled && settingsTrustAllowed ? ["set_name"] : []
+        )
+        return payload
     }
 }

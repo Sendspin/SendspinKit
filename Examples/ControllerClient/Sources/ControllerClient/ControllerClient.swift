@@ -185,7 +185,6 @@ struct ControllerClient: AsyncParsableCommand {
                  .pairingCodeChanged,
                  .pairingAttemptEnded,
                  .pairingAttemptSuperseded,
-                 .pairingWindowChanged,
                  .audioOutputChanged,
                  .outputFormatStatusChanged,
                  .streamingFailed,

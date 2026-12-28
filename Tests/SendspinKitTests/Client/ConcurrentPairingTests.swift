@@ -34,7 +34,9 @@ struct ConcurrentPairingTests {
         #expect(session.client.connection === primaryConnection)
         #expect(session.client.pairingConnection != nil)
         #expect(session.client.currentServerId == primaryId)
-        #expect(session.client.currentMetadata == primaryMetadata)
+        #expect(primaryMetadata != nil)
+        #expect(session.client.currentMetadata == nil)
+        #expect(session.client.pairingPresentationGate.isHeld)
         #expect(session.client.currentActivities == [.playback])
         #expect(await side.disconnectCalled == false)
 
@@ -87,7 +89,7 @@ struct ConcurrentPairingTests {
             }
         }
 
-        try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+        try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1, .metadataV1])
 
         #expect(await waitUntil(timeout: .seconds(3)) {
             await MainActor.run {
@@ -104,6 +106,12 @@ struct ConcurrentPairingTests {
         #expect(await sentGoodbyeReasons(from: primary).last == .anotherServer)
         #expect(await primary.disconnectCalled)
 
+        #expect(session.client.pairingPresentationGate.isHeld)
+        let window = try #require(await session.client.pairingWindow)
+        try await session.client.cancelPairingWindow(window.id)
+        try #require(await waitUntil {
+            await MainActor.run { !session.client.pairingPresentationGate.isHeld }
+        })
         try await side.injectText(metadataStateJSON(title: "Promoted Track"))
         #expect(await waitUntil { await MainActor.run { session.client.currentMetadata?.title == "Promoted Track" } })
         try await side.injectText(streamStartPCMJSON())
@@ -142,23 +150,18 @@ struct ConcurrentPairingTests {
         #expect(await waitUntil { await side.disconnectCalled })
     }
 
-    @Test("empty activation is rejected by the pairing side without affecting playback")
+    @Test("admitted pairing side can deescalate to empty without affecting playback")
     func emptyActivationRejectsSide() async throws {
         let session = try await makeSession()
         let side = try await admitPairingSide(to: session.client)
         let primaryConnection = session.client.connection
         let primaryId = session.client.currentServerId
-        let goodbyeTask = Task {
-            try? await waitForClientJSON(side, type: ClientGoodbyeMessage.typeString)
-        }
-
+        let sideConnection = try #require(session.client.pairingConnection)
         try await side.sendActivation(activities: [], activeRoles: [])
-
-        let goodbye = try #require(await goodbyeTask.value)
-        let decoded = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: goodbye)
-        #expect(decoded.payload.reason == .concurrentAttempt)
-        #expect(await side.disconnectCalled)
-        #expect(await waitUntil { await MainActor.run { session.client.pairingConnection == nil } })
+        #expect(await waitUntil { await sideConnection.activities.isEmpty })
+        #expect(await side.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).isEmpty)
+        #expect(await side.disconnectCalled == false)
+        #expect(session.client.pairingConnection === sideConnection)
         #expect(session.client.connection === primaryConnection)
         #expect(session.client.currentServerId == primaryId)
         #expect(session.client.connectionState == .connected)
@@ -212,17 +215,20 @@ struct ConcurrentPairingTests {
         await session.client.disconnect()
     }
 
-    @Test("disconnecting the primary closes both the primary and parked pairing side")
-    func primaryDisconnectClosesBoth() async throws {
+    @Test("primary peer loss preserves its independently admitted pairing side")
+    func primaryPeerLossPromotesSide() async throws {
         let session = try await makeSession()
         let side = try await admitPairingSide(to: session.client)
+        let survivor = try #require(session.client.pairingConnection)
 
         await session.primary.simulateClose(.peerClosed(code: nil))
 
         #expect(await waitUntil { await MainActor.run {
-            session.client.connection == nil && session.client.pairingConnection == nil
+            session.client.connection === survivor && session.client.pairingConnection == nil
         } })
-        #expect(session.client.connectionState == .disconnected)
+        #expect(session.client.connectionState == .connected)
+        #expect(await side.disconnectCalled == false)
+        await session.client.disconnect()
         #expect(await side.disconnectCalled)
     }
 
@@ -239,7 +245,7 @@ struct ConcurrentPairingTests {
         let client = try SendspinClient(
             identity: .generate(),
             name: "Concurrent Pairing Client",
-            roles: [.playerV1, .controllerV1],
+            roles: [.playerV1, .controllerV1, .metadataV1],
             playerConfig: PlayerConfiguration(
                 bufferCapacity: 65_536,
                 supportedFormats: [AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16)],
@@ -259,7 +265,7 @@ struct ConcurrentPairingTests {
             audioOutputFactory: { _, _ in NoOpAudioOutput() }
         )
         let events = client.events()
-        let primary = try await connectClient(client, activeRoles: [.playerV1, .controllerV1], activities: [.playback])
+        let primary = try await connectClient(client, activeRoles: [.playerV1, .controllerV1, .metadataV1], activities: [.playback])
         let primaryConnection = client.connection
         return Session(client: client, primary: primary, events: events, primaryConnection: primaryConnection)
     }
@@ -267,17 +273,20 @@ struct ConcurrentPairingTests {
     private func admitPairingSide(to client: SendspinClient) async throws -> MockNoiseServer {
         let transport = MockTransport()
         let side = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: side)
         async let accepted: Void = client.acceptConnection(transport)
         try await side.beginAdmission(name: "Pairing Side")
         try await sendDynamicPairingActivation(to: side)
         try await accepted
         #expect(await waitUntil { await MainActor.run { client.pairingConnection != nil } })
+        try await client.openAuthorizedPairingWindowForTesting()
+        _ = try await waitForClientJSON(side, type: ClientPairInitMessage.typeString)
         return side
     }
 }
 
 private func sideTransportActivation(from side: MockNoiseServer) async throws {
-    try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1])
+    try await side.sendActivation(activities: [.playback], activeRoles: [.playerV1, .metadataV1])
 }
 
 private func sendDynamicPairingActivation(to server: MockNoiseServer) async throws {
@@ -304,7 +313,7 @@ private func waitForClientJSON(_ server: MockNoiseServer, type: String) async th
 
 private func metadataStateJSON(title: String) throws -> String {
     let message = ServerStateMessage(payload: ServerStatePayload(
-        metadata: ServerMetadataState(title: .value(title))
+        metadata: ServerMetadataState(timestamp: 0, title: title)
     ))
     return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
 }

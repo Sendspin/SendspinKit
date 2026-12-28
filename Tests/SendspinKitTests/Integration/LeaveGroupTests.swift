@@ -35,9 +35,12 @@ struct LeaveGroupTests {
         let client = try makeTestClient(roles: [.metadataV1])
         let server = try await connectClient(client, activeRoles: [.metadataV1])
         try await establishClockSync(client, via: server)
-        try await server.sendJSON(#"{"type":"group/update","payload":{"playback_state":"playing","group_id":"group-1","group_name":"Living Room"}}"#)
+        let groupID = String(repeating: "A", count: WireValidation.groupIDBytes)
+        try await server.sendJSON(
+            #"{"type":"group/update","payload":{"playback_state":"playing","group_id":"\#(groupID)","group_name":"Living Room"}}"#
+        )
         #expect(await waitUntil {
-            await MainActor.run { client.currentGroup?.groupId == "group-1" }
+            await MainActor.run { client.currentGroup?.groupId == "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" }
         })
 
         try await client.enterExternalSource()

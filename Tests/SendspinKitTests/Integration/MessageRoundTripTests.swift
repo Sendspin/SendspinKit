@@ -132,7 +132,7 @@ struct MessageRoundTripTests {
     }
 
     @Test
-    func groupUpdate_requiresCompleteSnapshot() throws {
+    func groupUpdate_requiresCompleteSnapshot() {
         let jsonWithMissingField = Data("""
         {
             "type": "group/update",

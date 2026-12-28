@@ -31,6 +31,128 @@ struct PCMRecoveryTests {
         return output
     }
 
+    @Test(arguments: [false, true])
+    func repeatedUnrenderedCutsRecomputeRetainedFloor(shortenedPrefix: Bool) {
+        var state = state()
+        defer { state.deallocateResources() }
+        state.timeSnapshot = nil
+        if shortenedPrefix {
+            enqueue([1, 2], at: 1_000_000, into: &state)
+        }
+        enqueue([11, 12, 13], at: 1_010_000, into: &state)
+        enqueue([21, 22, 23], at: 1_020_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_020_000)
+        state.clearPCM(fromTimestamp: 1_010_000)
+        enqueue([31, 32, 33], at: 1_010_000, into: &state)
+        let expected: [Int16] = shortenedPrefix ? [1, 2, 31, 32, 33] : [31, 32, 33]
+        #expect(render(&state, now: 1_000_000, frames: expected.count) == expected)
+    }
+
+    @Test(arguments: [0, 250_000])
+    func partialClearCommittedEndpointRetainsFractionAcrossRateChange(outputDelay: Int64) {
+        var state = state(rate: 44_100)
+        defer { state.deallocateResources() }
+        state.outputDelayUs = outputDelay
+        state.timeSnapshot = nil
+        enqueue([11], at: 1_000_000, into: &state)
+        var first: [Int16] = [0]
+        first.withUnsafeMutableBytes {
+            _ = state.fillFrames(into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: $0.count)
+        }
+        #expect(first == [11])
+        state.clearPCM(fromTimestamp: 1_000_000)
+        state.sampleRate = 48_000
+        #expect(enqueue([21, 22, 23, 24], at: 1_000_000, into: &state) == 4)
+        #expect(state.timestampSpans.first?.serverTime == 1_000_041)
+        #expect(state.timestampSpans.first?.remainder == 32_000)
+        #expect(render(&state, now: 1_000_000, frames: 2, depth: 0) == [23, 24])
+    }
+
+    @Test func partialClearDropsReplacementThroughCommittedEnd() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        #expect(render(&state, now: 1_000_000, frames: 4, depth: 0) == [11, 12, 13, 14])
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([31, 32, 33, 34], at: 1_002_000, into: &state) == 4)
+        #expect(state.timestampSpans.first?.originalTimestamp == 1_002_000)
+        #expect(state.timestampSpans.first?.serverTime == 1_004_000)
+        #expect(render(&state, now: 1_004_000, frames: 2, depth: 0) == [33, 34])
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([41, 42], at: 1_004_000, into: &state) == 0)
+        state.clearPCM()
+        #expect(enqueue([51, 52], at: 1_004_000, into: &state) == 4)
+    }
+
+    @Test func partialClearRetainedStraddlerSuppressesReplacementPrefix() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(enqueue([31, 32, 33, 34], at: 1_002_000, into: &state) == 4)
+        #expect(render(&state, now: 1_000_000, frames: 6, depth: 0) == [11, 12, 13, 14, 33, 34])
+    }
+
+    @Test func partialClearPreservesOriginalStraddlingChunkAndRewindsReplacement() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        enqueue([31, 32], at: 1_006_000, into: &state)
+        let generation = state.mappingGeneration
+        state.correctionGraceFrames = 123
+        state.clearPCM(fromTimestamp: 1_003_000)
+        #expect(state.pcmRingBuffer.availableToRead == 8)
+        #expect(state.timestampSpans.count == 1)
+        #expect(state.mappingGeneration == generation)
+        #expect(state.correctionGraceFrames == 123)
+        #expect(render(&state, now: 1_000_000, frames: 4, depth: 0) == [11, 12, 13, 14])
+        #expect(state.cursorMicroseconds == 1_004_000)
+        enqueue([41, 42], at: 1_004_000, into: &state)
+        #expect(render(&state, now: 1_004_000, frames: 2, depth: 0) == [41, 42])
+        #expect(state.cursorMicroseconds == 1_006_000)
+    }
+
+    @Test func partialClearUsesOriginalStartAfterConsumptionAndExactBoundary() {
+        var state = state()
+        defer { state.deallocateResources() }
+        enqueue([11, 12, 13, 14], at: 1_000_000, into: &state)
+        enqueue([21, 22], at: 1_004_000, into: &state)
+        #expect(render(&state, now: 1_000_000, frames: 3, depth: 0) == [11, 12, 13])
+        state.clearPCM(fromTimestamp: 1_002_000)
+        #expect(state.pcmRingBuffer.availableToRead == 2)
+        #expect(render(&state, now: 1_003_000, frames: 1, depth: 0) == [14])
+        enqueue([31, 32], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_004_000)
+        #expect(state.pcmRingBuffer.availableToRead == 0)
+        #expect(state.timestampSpans.count == 0)
+        enqueue([41, 42], at: 1_004_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_005_000)
+        #expect(render(&state, now: 1_004_000, frames: 2, depth: 0) == [41, 42])
+        state.clearPCM()
+        #expect(state.timestampSpans.count == 0)
+    }
+
+    @Test func partialClearCompactsWrappedPCMWithoutRelabelingRetainedChunks() {
+        var state = state(capacity: 16)
+        defer { state.deallocateResources() }
+        enqueue([1, 2, 3, 4, 5, 6], at: 1_000_000, into: &state)
+        #expect(render(&state, now: 1_000_000, frames: 6, depth: 0) == [1, 2, 3, 4, 5, 6])
+        enqueue([11, 12], at: 1_006_000, into: &state)
+        enqueue([21, 22], at: 1_008_000, into: &state)
+        enqueue([31, 32], at: 1_007_000, into: &state)
+        state.clearPCM(fromTimestamp: 1_008_000)
+        #expect(state.pcmRingBuffer.availableToRead == 8)
+        #expect(render(&state, now: 1_006_000, frames: 2, depth: 0) == [11, 12])
+        #expect(state.timestampSpans.first?.serverTime == 1_007_000)
+        #expect(state.timestampSpans.first?.originalTimestamp == 1_007_000)
+        state.timeSnapshot = nil
+        #expect(render(&state, now: 1_008_000, frames: 2, depth: 0) == [31, 32])
+        #expect(state.cursorMicroseconds == 1_009_000)
+    }
+
     @Test func fullFutureWaitEndsInsideBufferWithoutConsumingSource() {
         var state = state()
         defer { state.deallocateResources() }
@@ -135,9 +257,9 @@ struct PCMRecoveryTests {
         output.withUnsafeMutableBytes {
             _ = state.fillFrames(into: $0.baseAddress!.assumingMemoryBound(to: UInt8.self), capacity: $0.count)
         }
-        #expect(output == [4, 5])
-        #expect(state.cursorMicroseconds == 1_005_000)
-        #expect(render(&state, now: 1_005_000, frames: 3, depth: 0) == [6, 0, 0])
+        #expect(output == [5, 6])
+        #expect(state.cursorMicroseconds == 1_006_000)
+        #expect(render(&state, now: 1_006_000, frames: 3, depth: 0) == [0, 0, 0])
         #expect(state.cursorMicroseconds == 1_006_000)
         #expect(state.timestampSpans.count == 0)
     }
@@ -192,14 +314,14 @@ struct PCMRecoveryTests {
         #expect(render(&state, now: 1_000_000, frames: 12, depth: 0) == Array(repeating: 0, count: 10) + [51, 52])
     }
 
-    @Test func contiguousSpansMergeButDiscontinuitiesRemainOrdered() {
+    @Test func contiguousChunksRetainIdentityAndDiscontinuitiesRemainOrdered() {
         var state = state()
         defer { state.deallocateResources() }
         enqueue([1, 2], at: 1_000_000, into: &state)
         enqueue([3, 4], at: 1_002_000, into: &state)
-        #expect(state.timestampSpans.count == 1)
-        enqueue([9], at: 2_000_000, into: &state)
         #expect(state.timestampSpans.count == 2)
+        enqueue([9], at: 2_000_000, into: &state)
+        #expect(state.timestampSpans.count == 3)
         #expect(render(&state, now: 1_000_000, frames: 6, depth: 0) == [1, 2, 3, 4, 0, 0])
         #expect(state.cursorMicroseconds == 2_000_000)
         #expect(state.pcmRingBuffer.availableToRead == 2)
@@ -300,7 +422,7 @@ struct PCMRecoveryTests {
         #expect(state.timestampSpans.count == 0)
         #expect(enqueue([2], at: .max - 100, into: &state) == 2)
         #expect(enqueue([3], at: .max - 77, into: &state) == 2)
-        #expect(state.timestampSpans.count == 1)
+        #expect(state.timestampSpans.count == 2)
         #expect(render(&state, now: .max - 100, frames: 4, depth: 0).prefix(2) == [2, 3])
         state.clearPCM()
         #expect(enqueue([4, 5], at: .min, into: &state) == 4)

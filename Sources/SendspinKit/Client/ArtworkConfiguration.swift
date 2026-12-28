@@ -12,7 +12,7 @@ public struct ArtworkConfiguration: Sendable, Hashable {
 
     public init(channels: [ArtworkChannel]) throws(ConfigurationError) {
         guard !channels.isEmpty else { throw .emptyArtworkChannels }
-        guard channels.count <= 4 else { throw .tooManyArtworkChannels(channels.count) }
+        guard channels.count <= WireValidation.maximumArtworkChannels else { throw .tooManyArtworkChannels(channels.count) }
         self.channels = channels
     }
 }

@@ -17,6 +17,7 @@ enum HandshakeDriver {
         let activities: Set<Activity>
         let activeRoles: Set<VersionedRole>
         let pairing: PairingDirective?
+        let pairingActivationCount: UInt32
         let session: ActivationAdmissibility.SessionContext
 
         consuming func takeChannel() -> NoiseChannel {
@@ -31,6 +32,7 @@ enum HandshakeDriver {
         let supportedRoles: Set<VersionedRole>
         let unpairedAccessEnabled: Bool
         let pairingStore: (any PairingRecordStore)?
+        let settingsRuntime: ClientSettingsRuntime?
 
         init(
             identity: SendspinIdentity,
@@ -38,11 +40,13 @@ enum HandshakeDriver {
             clientHello: ClientHelloPayload,
             supportedRoles: Set<VersionedRole>,
             unpairedAccessEnabled: Bool,
+            settingsRuntime: ClientSettingsRuntime? = nil,
             pairingStore: (any PairingRecordStore)? = nil
         ) {
             self.identity = identity
             self.candidates = candidates
             self.clientHello = clientHello
+            self.settingsRuntime = settingsRuntime
             self.supportedRoles = supportedRoles
             self.unpairedAccessEnabled = unpairedAccessEnabled
             self.pairingStore = pairingStore
@@ -70,10 +74,13 @@ enum HandshakeDriver {
         )
     }
 
+    static let firstActivationTimeout: Duration = .seconds(30)
+
     static func establish(
         on transport: any SendspinTransport,
         configuration: Configuration,
-        phaseTimeout: Duration = NoiseSessionEstablisher.defaultPhaseTimeout
+        phaseTimeout: Duration = NoiseSessionEstablisher.defaultPhaseTimeout,
+        activationSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> Result {
         var protectionLease: PairingRecordProtectionLease?
         do {
@@ -94,7 +101,8 @@ enum HandshakeDriver {
                 timeout: phaseTimeout
             )
             let hello = try JSONDecoder().decode(ServerHelloMessage.self, from: helloData)
-            let clientHello = configuration.clientHello
+            var clientHello = configuration.clientHello
+            clientHello.name = configuration.settingsRuntime?.snapshot.name ?? clientHello.name
             try await sendJSON(
                 ClientHelloMessage(payload: clientHello),
                 on: transport,
@@ -108,20 +116,26 @@ enum HandshakeDriver {
                 offeredDynamicFormats: Set(clientHello.supportedPairMethods[PairMethod.dynamicPairingCode]?.formats ?? [])
             )
 
+            var pairingActivationCount: UInt32 = 0
+            let firstDeadline = ContinuousClock.now.advanced(by: min(phaseTimeout, firstActivationTimeout))
             while true {
                 let activateData = try await nextJSON(
                     from: transport,
                     channel: &outcome.channel,
                     expected: ServerActivateMessage.typeString,
-                    timeout: phaseTimeout
+                    timeout: phaseTimeout,
+                    deadline: firstDeadline,
+                    sleep: activationSleep
                 )
                 let activate = try JSONDecoder().decode(ServerActivateMessage.self, from: activateData)
                 let activities = Set(activate.payload.activities)
-                let resolvedRoles = Set(activate.payload.activeRoles ?? []).intersection(configuration.supportedRoles)
+                pairingActivationCount &+= activities.contains(.pairing) ? 1 : 0
+                let resolvedRoles = Set(activate.payload.activeRoles ?? [])
                 switch ActivationAdmissibility.evaluate(
                     activities: activities,
                     activeRoles: resolvedRoles,
                     pairing: activate.payload.pairing,
+                    supportedRoles: configuration.supportedRoles,
                     session: session
                 ) {
                 case .admit:
@@ -131,7 +145,7 @@ enum HandshakeDriver {
                         serverStaticPublicKey: outcome.serverStaticPublicKey,
                         suite: outcome.suite,
                         identityPrivateKey: configuration.identity.privateKey,
-                        serverName: hello.payload.name,
+                        serverName: PlainText.received(hello.payload.name),
                         serverLanguages: hello.payload.languages ?? [],
                         matchedCandidate: outcome.matchedCandidate,
                         protectionLease: protectionLease,
@@ -139,6 +153,7 @@ enum HandshakeDriver {
                         activities: activities,
                         activeRoles: resolvedRoles,
                         pairing: activate.payload.pairing,
+                        pairingActivationCount: pairingActivationCount,
                         session: session
                     )
                 case let .close(reason):
@@ -151,7 +166,7 @@ enum HandshakeDriver {
                     throw HandshakeDriverError.rejected(reason)
                 case .abortPairing:
                     try await sendJSON(
-                        PairAbortMessage(payload: PairAbortPayload(reason: .methodNotSupported)),
+                        PairAbortMessage(payload: PairAbortPayload(pairingIndex: pairingActivationCount, reason: .methodNotSupported)),
                         on: transport,
                         channel: &outcome.channel
                     )
@@ -182,7 +197,7 @@ enum HandshakeDriver {
         }
         if outcome.activities.contains(.pairing), reason == .concurrentAttempt {
             try? await sendJSON(
-                PairAbortMessage(payload: PairAbortPayload(reason: .concurrentAttempt)),
+                PairAbortMessage(payload: PairAbortPayload(pairingIndex: outcome.pairingActivationCount, reason: .concurrentAttempt)),
                 on: transport,
                 channel: &channel
             )
@@ -203,6 +218,9 @@ enum HandshakeDriver {
     ) async throws {
         let encoder = SendspinEncoding.makeEncoder()
         let json = try encoder.encode(message)
+        if message is ClientHelloMessage {
+            try WireValidation.clientHello(json)
+        }
         var plaintext = Data([NoiseFrameType.json])
         plaintext.append(json)
         for frame in try channel.encryptMessage(plaintext) {
@@ -214,14 +232,18 @@ enum HandshakeDriver {
         from transport: any SendspinTransport,
         channel: inout NoiseChannel,
         expected: String,
-        timeout: Duration
+        timeout: Duration,
+        deadline: ContinuousClock.Instant? = nil,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
     ) async throws -> Data {
         while true {
-            let frame = try await nextFrame(from: transport, timeout: timeout)
-            guard case let .binary(ciphertext) = frame else {
+            let remaining = deadline.map { ContinuousClock.now.duration(to: $0) } ?? timeout
+            let frame = try await nextFrame(from: transport, timeout: max(.zero, remaining), sleep: sleep)
+            guard case let .binary(ciphertext, receivedAt) = frame else {
                 throw HandshakeDriverError.protocolError
             }
-            guard let plaintext = try channel.decryptFrame(ciphertext) else { continue }
+            guard let message = try channel.decryptFrame(ciphertext, receivedAt: receivedAt) else { continue }
+            let plaintext = message.payload
             guard plaintext.first == NoiseFrameType.json else {
                 throw HandshakeDriverError.protocolError
             }
@@ -229,13 +251,15 @@ enum HandshakeDriver {
             guard SendspinEncoding.messageType(of: json) == expected else {
                 throw HandshakeDriverError.protocolError
             }
+            try WireValidation.validate(json, messageType: expected)
             return json
         }
     }
 
     private static func nextFrame(
         from transport: any SendspinTransport,
-        timeout: Duration
+        timeout: Duration,
+        sleep: @escaping @Sendable (Duration) async throws -> Void
     ) async throws -> TransportFrame {
         try await withTaskCancellationHandler(operation: {
             try await withThrowingTaskGroup(of: TransportFrame?.self) { group in
@@ -243,7 +267,7 @@ enum HandshakeDriver {
                     await transport.nextFrame()
                 }
                 group.addTask {
-                    try await Task.sleep(for: timeout)
+                    try await sleep(timeout)
                     await transport.disconnect()
                     throw HandshakeError.timeout
                 }

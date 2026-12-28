@@ -215,11 +215,7 @@ struct NWWebSocketTransportStaticHelpersTests {
 
     @Test
     func usesTLSIsCaseInsensitive() {
-        guard let urlUpper = URL(string: "WSS://host/") else {
-            Issue.record("Failed to create URL")
-            return
-        }
-        guard let urlLower = URL(string: "wss://host/") else {
+        guard let urlUpper = URL(string: "WSS://host/"), let urlLower = URL(string: "wss://host/") else {
             Issue.record("Failed to create URL")
             return
         }

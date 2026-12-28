@@ -266,8 +266,7 @@ struct NoiseHandshake {
     /// Responder writes message 2 (`e, ee, se, psk` + encrypted payload). The PSK
     /// chosen from the message-1 `psk_id` is mixed here — the psk2 placement.
     mutating func writeMessage2(psk: Psk, payload: Data) throws -> Data {
-        guard role == .responder, phase == .awaitingMessage2 else { throw NoiseError.invalidState }
-        guard let remoteEphemeral else { throw NoiseError.invalidState }
+        guard role == .responder, phase == .awaitingMessage2, let remoteEphemeral else { throw NoiseError.invalidState }
         let ephemeral = generateEphemeral()
         let ephemeralPublic = ephemeral.publicKey.rawRepresentation
         var message = ephemeralPublic

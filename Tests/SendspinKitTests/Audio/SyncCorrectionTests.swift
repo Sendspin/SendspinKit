@@ -5,7 +5,8 @@ struct SyncCorrectionTests {
     // Reference the planner's default constants so tests break if they change.
     private static let deadbandUs = CorrectionPlanner.defaultDeadbandUs
     private static let engageUs = CorrectionPlanner.defaultEngageUs
-    private static let reanchorUs = CorrectionPlanner.defaultReanchorThresholdUs
+    private static let reanchorUs = CorrectionPlanner
+        .accuracyFloorUs + Int64(CorrectionPlanner.recoverySeconds * CorrectionPlanner.defaultMaxSpeedCorrection * 1_000_000)
     private static let maxSpeedCorrection = CorrectionPlanner.defaultMaxSpeedCorrection
 
     @Test
@@ -116,7 +117,7 @@ struct SyncCorrectionTests {
     func defaultsMatchPlayerSyncAccuracyPolicy() {
         #expect(Self.deadbandUs == 100, "soft correction should stop inside the dead band")
         #expect(Self.engageUs == 500, "soft correction should start at the recommended accuracy target")
-        #expect(Self.reanchorUs == 500_000, "large reanchor should remain a rare recovery path")
+        #expect(Self.reanchorUs == 51_000, "ten seconds at the speed cap plus the accuracy floor")
         #expect(Self.maxSpeedCorrection == 0.005, "soft correction should not exceed the playback speed cap")
     }
 
@@ -134,7 +135,7 @@ struct SyncCorrectionTests {
         let planner = CorrectionPlanner()
         for sampleRate in [24_000, 32_000, 44_100, 48_000, 96_000] {
             let schedule = planner.plan(
-                errorMicroseconds: 100_000,
+                errorMicroseconds: 40_000,
                 sampleRate: UInt32(sampleRate),
                 currentlyCorrecting: false
             )
@@ -212,10 +213,17 @@ struct SyncCorrectionTests {
     }
 
     @Test
-    func reanchorAtExactThreshold() {
+    func recoverableErrorPrefersSoftCorrectionWithinTenSeconds() {
         let planner = CorrectionPlanner()
-        let schedule = planner.plan(errorMicroseconds: Self.reanchorUs, sampleRate: 48_000, currentlyCorrecting: false)
-        #expect(schedule.reanchor)
+        for sign: Int64 in [-1, 1] {
+            let schedule = planner.plan(errorMicroseconds: sign * 50_958, sampleRate: 48_000, currentlyCorrecting: false)
+            #expect(!schedule.reanchor)
+            let outside = planner.plan(errorMicroseconds: sign * 50_959, sampleRate: 48_000, currentlyCorrecting: false)
+            #expect(outside.reanchor)
+            let steady = planner.plan(errorMicroseconds: sign * 600_000, sampleRate: 48_000, currentlyCorrecting: false, steadyState: true)
+            #expect(!steady.reanchor)
+            #expect(steady.isCorrecting)
+        }
     }
 
     @Test

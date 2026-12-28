@@ -54,7 +54,7 @@ private func serverStateControllerJSON(_ controller: ServerControllerState) thro
 /// Create a SendspinClient configured for testing with both player and controller roles.
 @MainActor
 func makeTestClient(
-    roles: [VersionedRole] = [.playerV1, .controllerV1],
+    roles: [VersionedRole] = [.playerV1, .controllerV1, .metadataV1],
     persistenceProvider: (any SendspinPersistenceProvider)? = nil,
     unpairedAccessEnabled: Bool = true,
     handshakeTimeout: Duration = .seconds(3)
@@ -117,29 +117,40 @@ private actor AsyncVoidOutcomeBox {
 
 /// Accept a mock transport connection and wait for the handshake to complete.
 ///
-/// Injects a server/hello after the transport is accepted, then waits for
-/// `connectionState == .connected`. Returns the mock transport for further interaction.
-///
-/// `runClockSync` fires its first two client/time samples 10 ms apart, then
-/// settles into a 1 s cadence. We don't inject server/time responses here, so
-/// `isClockSynced` stays false, but `connectionState` becomes `.connected`
-/// immediately after server/hello is processed (the sync task is spawned
-/// detached; `handleServerHello` doesn't await it). The 3s timeout accommodates
-/// CI scheduling jitter.
+/// Establishes an encrypted session and answers clock bursts by default.
+/// Synchronization-focused tests opt out to inspect the unsampled filter.
 @MainActor
 func connectClient(
     _ client: SendspinClient,
-    activeRoles: [VersionedRole] = [.playerV1, .controllerV1],
+    activeRoles: [VersionedRole] = [.playerV1, .controllerV1, .metadataV1],
     activities: Set<Activity> = [.playback],
-    connectionReason _: LegacyConnectionReason? = nil
+    connectionReason _: LegacyConnectionReason? = nil,
+    synchronizeClock: Bool = true
 ) async throws -> MockNoiseServer {
     let transport = MockTransport()
     let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
     async let accepted: Void = client.acceptConnection(transport)
     try await mock.establishSession(activities: activities, activeRoles: activeRoles)
     try await accepted
     try await waitForState(client, expected: .connected, timeout: .seconds(3))
+    if synchronizeClock {
+        try await establishClockSync(client, via: mock)
+    }
     return mock
+}
+
+@MainActor
+func installTestClockSync(_ client: SendspinClient, via mock: MockNoiseServer) async {
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
 }
 
 /// Poll until the client reaches the expected connection state.
@@ -161,11 +172,8 @@ func waitForState(
 
 /// Drive a connected client to `isClockSynced == true`.
 ///
-/// Injects two well-formed `server/time` responses whose `clientTransmitted`
-/// is sampled from the client's own monotonic clock. The RTT gate sees
-/// `clientReceived - clientTransmitted` (a sub-millisecond test latency), so
-/// both samples are accepted; the filter reaches `isSynchronized` (count >= 2)
-/// on the second, at which point `handleServerTime` flips `isClockSynced`.
+/// Answers the client's sequential clock requests with stamped encrypted replies,
+/// advancing virtual time between bursts until the filter reports sync.
 ///
 /// Without this, `handleAudioChunk` drops every chunk before sync, so no
 /// `.chunk` command ever reaches the engine.
@@ -175,25 +183,50 @@ func establishClockSync(
     via mock: MockNoiseServer,
     timeout: Duration = .seconds(3)
 ) async throws {
-    // Inject fresh samples until sync establishes, not a fixed two-shot: each
-    // sample's RTT is measured from its injection-time stamp to processing, and
-    // under suite load that lag can exceed the synchronizer's 100ms RTT gate,
-    // silently rejecting the sample. Re-stamping until two land keeps the
-    // helper deterministic on a loaded machine.
+    try await answerClockRequests(via: mock, timeout: timeout) { client.isClockSynced }
+}
+
+/// Answer the clock requests arriving at `mock` until `isDone` reports true.
+@MainActor
+func answerClockRequests(
+    via mock: MockNoiseServer,
+    timeout: Duration = .seconds(3),
+    until isDone: @MainActor () async -> Bool
+) async throws {
     let deadline = ContinuousClock.now + timeout
-    while !client.isClockSynced {
+    let time = try #require(await mock.clockSyncTime)
+    var answered: Set<Int64> = []
+    var burstStart: Int64?
+    while await !isDone() {
+        let requests = await mock.sentTextMessages.compactMap { data -> Int64? in
+            guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  object["type"] as? String == ClientTimeMessage.typeString,
+                  let payload = object["payload"] as? [String: Any] else { return nil }
+            return payload["client_transmitted"] as? Int64
+        }
+        for transmitted in requests where !answered.contains(transmitted) {
+            if answered.count.isMultiple(of: ClockSyncBurstStateMachine.requestCount) {
+                burstStart = transmitted
+            }
+            answered.insert(transmitted)
+            time.advance(to: max(time.now, transmitted + 2))
+            let json = try serverTimeJSON(clientTransmitted: transmitted, serverReceived: transmitted + 1, serverTransmitted: transmitted + 1)
+            var plaintext = Data([NoiseFrameType.json])
+            plaintext.append(Data(json.utf8))
+            try await mock.sendEncrypted(
+                plaintext,
+                receivedAt: [PresentationInstant(rawMicroseconds: time.now + MonotonicClock.epochAnchorMicroseconds)]
+            )
+        }
+        if !answered.isEmpty, answered.count.isMultiple(of: ClockSyncBurstStateMachine.requestCount), let burstStart,
+           time.now < burstStart + ClockSyncBurstStateMachine.startInterval {
+            time.advance(to: burstStart + ClockSyncBurstStateMachine.startInterval)
+        }
         guard ContinuousClock.now < deadline else {
-            Issue.record("Timed out waiting for isClockSynced; clock sync was not established")
+            Issue.record("Timed out waiting for matched clock bursts")
             return
         }
-        let now = client.getCurrentMicroseconds()
-        try await mock.injectText(serverTimeJSON(
-            clientTransmitted: now,
-            serverReceived: now,
-            serverTransmitted: now
-        ))
-        // Let the frame loop process this server/time before sampling the next.
-        try await Task.sleep(for: .milliseconds(20))
+        await Task.yield()
     }
 }
 
@@ -291,6 +324,11 @@ private func acceptCompeting(
     let activities = activities ?? (connectionReason == .discovery ? [] : [.playback])
     let transport = MockTransport()
     let mock = MockNoiseServer(transport: transport, staticKey: .init(), psk: psk)
+    let time = ManualClockSyncTime()
+    time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+    client.clockSyncNow = { time.now }
+    client.clockSyncSleep = { try await time.sleep(until: $0) }
+    await mock.setClockSyncTime(time)
     async let accepted: Void = client.acceptConnection(transport)
     try await mock.establishSession(activities: activities, activeRoles: activeRoles)
     try await accepted
@@ -356,7 +394,7 @@ private func promotionAudioChunkFrame(index: Int) -> Data {
 /// Build a `server/state` frame carrying a metadata `title` for ordering tests.
 private func metadataStateJSON(title: String) throws -> String {
     let message = ServerStateMessage(payload: ServerStatePayload(
-        metadata: ServerMetadataState(title: .value(title))
+        metadata: ServerMetadataState(timestamp: 0, title: title)
     ))
     return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
 }
@@ -366,22 +404,15 @@ private func metadataStateJSON(title: String) throws -> String {
 @MainActor
 struct ClientIntegrationTests {
     @Test
-    func serverStateNullControllerClearsFacadeStateAndEmitsEvent() async throws {
+    func serverStateNullControllerDisconnects() async throws {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
         try await mock.injectText(serverStateControllerJSON(ServerControllerState(
             supportedCommands: [.volume], volume: 42, muted: false
         )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 42 } })
-        let eventTask = Task { await collectEvent(from: client) { event in
-            if case .controllerStateCleared = event {
-                return true
-            }
-            return false
-        } }
         await mock.injectText(#"{"type":"server/state","payload":{"controller":null}}"#)
-        #expect(await waitUntil { await MainActor.run { client.currentControllerState == nil } })
-        #expect(await (eventTask.value) != nil, "controller null must emit controllerStateCleared")
+        #expect(await waitUntil { await MainActor.run { client.connectionState == .disconnected } })
         await client.disconnect()
     }
 
@@ -859,7 +890,7 @@ struct ClientIntegrationTests {
         try await mock.injectText(streamClearJSON())
 
         let event = await eventTask.value
-        #expect(event == .streamCleared(roles: nil))
+        #expect(event == .streamCleared(roles: nil, fromTimestamp: nil))
 
         await client.disconnect()
     }
@@ -881,7 +912,7 @@ struct ClientIntegrationTests {
         }
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -900,7 +931,7 @@ struct ClientIntegrationTests {
         let mock = try await connectClient(client)
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -910,7 +941,7 @@ struct ClientIntegrationTests {
         #expect(saved, "Admitted playback activation must persist the last-played server_id")
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .playing
         ))
@@ -928,7 +959,7 @@ struct ClientIntegrationTests {
         let mock = try await connectClient(client, activities: [])
 
         try await mock.injectText(groupUpdateJSON(
-            groupId: "group-1",
+            groupId: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             groupName: "Living Room",
             playbackState: .stopped
         ))
@@ -976,12 +1007,13 @@ struct ClientIntegrationTests {
 
         #expect(client.currentServerId == existingServerId)
         #expect(client.connectionState == .connected)
-        // The losing (new) server is told `concurrent_attempt` and dropped; old untouched.
+        // Empty activities do not conflict with playback below the two-session cap.
         let newGoodbyes = await sentGoodbyeReasons(from: mock2)
         let newDisconnected = await mock2.disconnectCalled
         let oldDisconnected = await mock1.disconnectCalled
-        #expect(newGoodbyes == [.concurrentAttempt])
-        #expect(newDisconnected)
+        #expect(newGoodbyes.isEmpty)
+        #expect(!newDisconnected)
+        #expect(client.pairingConnection != nil)
         #expect(!oldDisconnected)
 
         await client.disconnect()
@@ -1083,10 +1115,15 @@ struct ClientIntegrationTests {
             audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider()
         )
         client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
-        _ = try await connectClient(client, connectionReason: .discovery)
+        _ = try await connectClient(client, activeRoles: [.playerV1, .controllerV1], connectionReason: .discovery)
 
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
+        let time = ManualClockSyncTime()
+        time.advance(to: max(time.now, MonotonicClock.nowMicroseconds()))
+        client.clockSyncNow = { time.now }
+        client.clockSyncSleep = { try await time.sleep(until: $0) }
+        await mockB.setClockSyncTime(time)
         async let accepted: Void = client.acceptConnection(transportB)
         try await mockB.beginAdmission(name: "Test Server")
 
@@ -1140,7 +1177,8 @@ struct ClientIntegrationTests {
         let oldDisconnected = await mock1.disconnectCalled
         let existingServerId = await mock1.serverId
         #expect(client.currentServerId == existingServerId)
-        #expect(newDisconnected)
+        #expect(!newDisconnected)
+        #expect(client.pairingConnection != nil)
         #expect(!oldDisconnected)
 
         await client.disconnect()
@@ -1230,7 +1268,7 @@ struct ClientIntegrationTests {
         try await mock2.beginAdmission(name: "Kitchen")
         try await mock2.sendActivation(activities: [.playback], activeRoles: [.playerV1, .controllerV1])
         try await mock2.injectText(groupUpdateJSON(
-            groupId: "group-2",
+            groupId: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
             groupName: "Kitchen",
             playbackState: .playing
         ))
@@ -1284,7 +1322,9 @@ struct ClientIntegrationTests {
         )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.seekMaxMs == 312_000 } })
 
-        await mock.injectText(#"{"type":"server/state","payload":{"controller":{"seek_max_ms":null}}}"#)
+        try await mock.injectText(serverStateControllerJSON(ServerControllerState(
+            supportedCommands: [], volume: 50, muted: false
+        )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.seekMaxMs == nil } })
         let countBefore = await mock.sentTextMessages.count
 
@@ -1389,7 +1429,7 @@ struct ClientIntegrationTests {
 
         let replaced = await waitUntil {
             let state = await MainActor.run { client.currentControllerState }
-            return state?.volume == 60 && state?.repeatMode == nil && state?.shuffle == nil
+            return state?.volume == 60 && state?.repeatMode == .off && state?.shuffle == false
         }
         #expect(replaced, "A present controller object replaces omitted fields")
 
@@ -1573,28 +1613,13 @@ struct ClientIntegrationTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
         let connection = try #require(client.connection)
-        let maxDelayMs = maxOutputDelayMs
-        let eventTask = Task {
-            await collectEvent(from: client) { event in
-                if case .outputDelayChanged = event {
-                    return true
-                }
-                return false
-            }
-        }
-
-        // Inject malformed input as raw JSON because the typed fixture rejects it before transport.
+        // Fixed-range violations close the session rather than clamp or ignore the command.
         await mock.injectText("""
-        {"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":\(maxDelayMs + 1_000)}}}
+        {"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":\(maxOutputDelayMs + 1)}}}
         """)
-        // A valid command is an ordered barrier: seeing its event proves the malformed command
-        // was already decoded and ignored by the message loop.
-        try await mock.injectText(setOutputDelayCommandJSON(250))
-
-        let event = await eventTask.value
-        #expect(event == .outputDelayChanged(milliseconds: 250))
-        #expect(client.outputDelayMs == 250)
-        #expect(await waitUntil { await connection.currentOutputDelayMs == 250 })
+        #expect(await waitUntil { await mock.disconnectCalled })
+        #expect(await connection.currentOutputDelayMs == 0)
+        #expect(client.outputDelayMs == 0)
 
         await client.disconnect()
     }

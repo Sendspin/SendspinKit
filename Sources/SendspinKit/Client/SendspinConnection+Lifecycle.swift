@@ -4,7 +4,7 @@ import os
 extension SendspinConnection {
     // MARK: - Message loop
 
-    /// Ordered message loop: pull frames, stamp arrival, classify, route.
+    /// Ordered message loop: pull stamped frames, decrypt, classify, route.
     ///
     /// Exits when the transport returns nil (close), triggering supervisor teardown.
     func messageLoop() async {
@@ -36,14 +36,15 @@ extension SendspinConnection {
         }
 
         while let frame = await transport.nextFrame() {
-            let clientReceived = MonotonicClock.nowMicroseconds()
-            guard case let .binary(ciphertext) = frame else {
+            guard case let .binary(ciphertext, receivedAt) = frame else {
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             }
             do {
-                guard let plaintext = try channel.decryptFrame(ciphertext) else { continue }
+                guard let message = try channel.decryptFrame(ciphertext, receivedAt: receivedAt) else { continue }
+                let plaintext = message.payload
+                let clientReceived = message.receivedAt.rawMicroseconds - MonotonicClock.epochAnchorMicroseconds
                 guard let type = plaintext.first else { throw NoiseError.malformedMessage }
                 // Ordered decryption/routing and rekey's receive-transport swap make every post-swap frame new-key.
                 // Only server/activate is allowed before activation; old-key frames fail AEAD before this guard.
@@ -51,16 +52,16 @@ extension SendspinConnection {
                    type != NoiseFrameType.json
                    || SendspinEncoding.messageType(of: Data(plaintext.dropFirst())) != ServerActivateMessage.typeString {
                     disconnectReason = .incompatibleServer
-                    await transport.disconnect()
+                    await closeTransport()
                     return
                 }
-                let applicationArrival = MonotonicClock.absoluteMicroseconds()
+                let applicationArrival = message.receivedAt.rawMicroseconds
                 if type == NoiseFrameType.json {
                     await route(text: String(bytes: plaintext.dropFirst(), encoding: .utf8) ?? "", clientReceived: clientReceived)
                 } else if type == BinaryMessageType.audioChunk.rawValue {
                     guard let message = BinaryMessage(data: plaintext) else {
                         disconnectReason = .incompatibleServer
-                        await transport.disconnect()
+                        await closeTransport()
                         return
                     }
                     await handleAudioChunk(message, arrival: applicationArrival)
@@ -70,47 +71,83 @@ extension SendspinConnection {
             } catch let error as NoiseError {
                 Log.client.error("Noise frame rejected: \(String(describing: error))")
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             } catch {
                 disconnectReason = .incompatibleServer
-                await transport.disconnect()
+                await closeTransport()
                 return
             }
         }
     }
 
-    /// Clock sync loop: continuous background sampling.
-    /// Cancellation-cooperative via Task.sleep.
+    /// Replies and chosen deadlines advance one connection-owned burst at a time.
     func clockSyncLoop() async {
-        var sampleCount: UInt32 = 0
-        while !Task.isCancelled {
-            // Send client/time samples. The clock sync itself is handled by
-            // processServerTime in the message loop. This loop just keeps the
-            // sampling going with the tuned double-tap cadence: first 2 samples
-            // ~10ms apart (for quick filter initialization), then 1s steady-state.
-            do {
-                let now = MonotonicClock.nowMicroseconds()
-                try await sendWrapped(ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: now)))
-                sampleCount = sampleCount &+ 1
-            } catch {
-                // The re-handshake gate rejects sends transiently — sampling must
-                // resume once the exchange completes. Only a terminal teardown
-                // (which sets shuttingDown) ends the loop.
-                if shuttingDown || lifecycle != .running {
-                    break
+        let wake = clockSyncWake
+        await withTaskCancellationHandler {
+            var iterator = wake.stream.makeAsyncIterator()
+            while !Task.isCancelled {
+                clockSyncDeadlineTask?.cancel()
+                clockSyncDeadlineTask = nil
+                guard !rehandshakeInProgress else {
+                    guard await iterator.next() != nil else { break }
+                    continue
                 }
+                clockBurst.expire(now: clockSyncNow())
+                if clockBurst.isComplete, let best = clockBurst.complete() {
+                    await applyClockSample(best.message, clientReceived: best.received)
+                }
+                if clockBurst.canSend,
+                   clockBurst.started != nil || clockSyncNow() >= clockBurst.nextStart {
+                    do {
+                        try await sendClockRequest()
+                    } catch {
+                        if Task.isCancelled || lifecycle != .running {
+                            break
+                        }
+                    }
+                    if clockBurst.pendingT1 == nil, !rehandshakeInProgress {
+                        armClockDeadline(clockSyncNow() + 1)
+                    }
+                }
+                if let deadline = clockBurst.deadline {
+                    armClockDeadline(deadline)
+                } else if clockBurst.started == nil, !rehandshakeInProgress {
+                    armClockDeadline(clockBurst.nextStart)
+                }
+                guard await iterator.next() != nil else { break }
             }
-
-            // First two samples 10 ms apart so the filter's count==1→2
-            // branch fires quickly (that branch initializes drift from the
-            // finite difference between the first two samples); then relax
-            // to a 1-second cadence.
-            let delay: Duration = sampleCount < 2
-                ? .milliseconds(10)
-                : .seconds(1)
-            try? await Task.sleep(for: delay)
+            clockSyncDeadlineTask?.cancel()
+            clockSyncDeadlineTask = nil
+            clockBurst.reset()
+        } onCancel: {
+            wake.continuation.finish()
         }
+    }
+
+    func armClockDeadline(_ deadline: Int64) {
+        clockSyncDeadlineTask?.cancel()
+        let generation = clockBurst.generation
+        let sleep = clockSyncSleep
+        clockSyncDeadlineTask = Task { [weak self] in
+            do {
+                try await sleep(deadline)
+                try Task.checkCancellation()
+                await self?.clockDeadlineReached(generation: generation)
+            } catch {}
+        }
+    }
+
+    func clockDeadlineReached(generation: UInt64) {
+        guard generation == clockBurst.generation else { return }
+        clockSyncWake.continuation.yield(())
+    }
+
+    func retireClockBurst() {
+        clockBurst.reset()
+        clockSyncDeadlineTask?.cancel()
+        clockSyncDeadlineTask = nil
+        clockSyncWake.continuation.yield(())
     }
 
     /// Report drain: consume engine reports and translate to control events.
@@ -122,6 +159,11 @@ extension SendspinConnection {
 
     func applyEngineReport(_ report: EngineReport) async {
         switch report {
+        case let .backendLeadTime(milliseconds):
+            guard milliseconds > backendLeadTimeMs else { return }
+            backendLeadTimeMs = milliseconds
+            try? await publishClientState()
+
         case let .operationalState(state):
             clientOperationalState = state
             controlSink.enqueue(.operationalState(state))
@@ -192,7 +234,7 @@ extension SendspinConnection {
             // `nextFrame()`. If a sibling loop exits first, close the transport
             // before cancellation so the message loop observes EOF instead of
             // relying on task cancellation to unwind FrameInbox internals.
-            await transport.disconnect()
+            await closeTransport()
 
             // Cancel the rest
             group.cancelAll()
@@ -214,7 +256,10 @@ extension SendspinConnection {
     /// so no frame can reach a finished engine channel.
     func finishTeardown(_ reason: DisconnectReason) async {
         let teardownStartedAt = MonotonicClock.absoluteMicroseconds()
-        guard lifecycle == .running || lifecycle == .shuttingDown else { return }
+        admissionCoordinator?.retire(id: admissionID)
+        activationGate?.cancel()
+        guard !teardownStarted, lifecycle == .running || lifecycle == .shuttingDown else { return }
+        teardownStarted = true
         lifecycle = .shuttingDown
 
         stopOutputFormatNegotiation()
@@ -222,6 +267,8 @@ extension SendspinConnection {
 
         // Invalidate both the session and any queued visualizer frames.
         validity.invalidate()
+        audioReceipts.clear(fromTimestamp: nil)
+        visualizerReceipts.clear(fromTimestamp: nil)
         visualizerFrameValidity.invalidate()
         if let dataDelivery {
             dataDelivery.clearVisualizer()
@@ -232,7 +279,15 @@ extension SendspinConnection {
             enqueuePairingCode(nil)
         }
         pairingAttemptTask?.cancel()
-        closePairingWindow()
+        pairingWindowObserver?.cancel()
+        pairingWindowObserver = nil
+        settingsObserver?.cancel()
+        settingsObserver = nil
+        if let pairingTrustObserver {
+            pairingTrust?.removeObserver(pairingTrustObserver)
+            self.pairingTrustObserver = nil
+        }
+        await pairingWindowRuntime.disconnect(admissionID)
         pairingAttemptActive = false
         pendingPairingPsk = nil
         dynamicPairingAttempt = nil
@@ -278,6 +333,8 @@ extension SendspinConnection {
         stopOutputFormatNegotiation()
         lifecycle = .stopped
         validity.invalidate()
+        audioReceipts.clear(fromTimestamp: nil)
+        visualizerReceipts.clear(fromTimestamp: nil)
         visualizerFrameValidity.invalidate()
         if let lease = pairingProtectionLease {
             pairingProtectionLease = nil
@@ -293,6 +350,6 @@ extension SendspinConnection {
             visualizerDelivery?.clear()
         }
         controlSink.finish()
-        await transport.disconnect()
+        await closeTransport()
     }
 }

@@ -4,7 +4,7 @@ import Testing
 
 @MainActor
 struct MultiServerArbitrationTests {
-    @Test("a weaker candidate is rejected with concurrent_attempt")
+    @Test("a nonconflicting empty candidate coexists with playback below capacity")
     func keepExistingRejectsCandidateThroughEncryptedGoodbye() async throws {
         let client = try makeTestClient()
         let incumbent = try await connectClient(client, activities: [.playback])
@@ -12,13 +12,15 @@ struct MultiServerArbitrationTests {
         let candidate = MockNoiseServer(transport: candidateTransport, psk: .sentinel)
 
         async let accepted: Void = client.acceptConnection(candidateTransport)
-        try await candidate.establishSession(activities: [], activeRoles: [.playerV1, .controllerV1])
+        try await candidate.establishSession(activities: [], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await accepted
 
         let reasons = await candidate.sentTextMessages
             .filter { SendspinEncoding.messageType(of: $0) == ClientGoodbyeMessage.typeString }
             .compactMap { try? JSONDecoder().decode(ClientGoodbyeMessage.self, from: $0).payload.reason }
-        #expect(reasons.contains(.concurrentAttempt))
+        #expect(reasons.isEmpty)
+        #expect(client.pairingConnection != nil)
+        #expect(await candidateTransport.disconnectCalled == false)
         #expect(client.connection != nil)
         _ = incumbent
         await client.disconnect()
@@ -33,7 +35,7 @@ struct MultiServerArbitrationTests {
         let candidate = MockNoiseServer(transport: candidateTransport, psk: .sentinel)
 
         async let accepted: Void = client.acceptConnection(candidateTransport)
-        try await candidate.establishSession(name: "Candidate", activities: [.playback], activeRoles: [.playerV1, .controllerV1])
+        try await candidate.establishSession(name: "Candidate", activities: [.playback], activeRoles: [.playerV1, .controllerV1, .metadataV1])
         try await accepted
 
         let reasons = await incumbent.sentTextMessages
@@ -41,7 +43,7 @@ struct MultiServerArbitrationTests {
             .compactMap { try? JSONDecoder().decode(ClientGoodbyeMessage.self, from: $0).payload.reason }
         #expect(reasons.contains(.anotherServer))
         #expect(client.connection !== incumbentConnection)
-        try await candidate.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"Candidate Track"}}}"#)
+        try await candidate.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"Candidate Track"}}}"#)
         #expect(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Candidate Track" } })
         await client.disconnect()
     }

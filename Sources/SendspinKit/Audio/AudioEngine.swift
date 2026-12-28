@@ -20,6 +20,7 @@ actor AudioEngine {
     private let _commandsSink: DataPlaneSink
     private let _commandStream: AsyncStream<DataPlaneCommand>
     private let routeInvalidationGate = AudioRouteInvalidationGate()
+    private var latestRouteObservationSequence: UInt64?
 
     // Report egress
     private let reportStream: AsyncStream<EngineReport>
@@ -54,6 +55,52 @@ actor AudioEngine {
 
     /// Output delay in milliseconds, applied in the local scheduling domain.
     private var outputDelayMs: Int = 0
+    private var playbackActivityEnabled = true
+    private(set) var outputSuppressed = false
+    private var suppressionEpoch: UInt64 = 0
+    private let suppressionOperations = AudioSubmissionGate()
+
+    nonisolated func closeOutputAdmission() {
+        output.outputSubmissionGate.close()
+    }
+
+    func setOutputSuppressed(_ suppressed: Bool) async throws {
+        if suppressed {
+            closeOutputAdmission()
+        }
+        let authority = output.outputSubmissionGate.authority
+        await suppressionOperations.acquireOperation()
+        defer { suppressionOperations.releaseOperation() }
+        outputSuppressed = true
+        suppressionEpoch &+= 1
+        chunkReceipts.clear(fromTimestamp: nil)
+        cancelStartupReleaseTimer()
+        startupSequence &+= 1
+        startupReleaseInProgress = false
+        startupReleaseDeferredChunks.removeAll()
+        if !outputHasStarted, let format = startupFormat {
+            startupBuffer = StartupBuffer(
+                startGeneration: playerStartGeneration, sequence: startupSequence,
+                format: format, startupLeadUs: startupLeadUs
+            )
+        } else {
+            startupBuffer = nil
+        }
+        await audioScheduler.clear()
+        try await output.setOutputSuppressed(suppressed, authority: authority)
+        guard suppressed || output.outputSubmissionGate.hasAuthority(authority) else { throw CancellationError() }
+        outputSuppressed = suppressed
+        signalStartupCoordinator(.stateChanged)
+    }
+
+    private let chunkReceipts = MediaReceiptSegments()
+
+    func setPlaybackActivityEnabled(_ enabled: Bool) async {
+        playbackActivityEnabled = enabled
+        if !enabled {
+            await applyStreamClear(roles: [StreamRole.player.rawValue])
+        }
+    }
 
     /// Map a server timestamp into the local scheduling domain, applying output delay once.
     /// Server-domain metadata and correction cursors continue to use the original timestamp.
@@ -238,6 +285,11 @@ actor AudioEngine {
         var timelineAdjustmentUs: Int64?
         let originalTimestamp: Int64
         let generation: UInt64
+        var receiptSegment: MediaReceiptSegment?
+
+        var isValid: Bool {
+            receiptSegment?.contains(originalTimestamp) ?? true
+        }
     }
 
     /// Operational state tracking for telemetry (engine maintains the state, client drains reports)
@@ -777,11 +829,16 @@ actor AudioEngine {
             guard generation == streamGeneration &+ 1 else { return }
             await applyFormatChange(format: format, codecHeader: codecHeader, generation: generation)
 
-        case let .streamClear(roles):
-            await applyStreamClear(roles: roles)
+        case let .streamClear(roles, fromTimestamp):
+            await applyStreamClear(roles: roles, fromTimestamp: fromTimestamp)
 
         case let .streamEnd(roles):
             await applyStreamEnd(roles: roles)
+
+        case let .outputRoute(snapshot, sequence):
+            guard latestRouteObservationSequence.map({ sequence > $0 }) ?? true else { return }
+            latestRouteObservationSequence = sequence
+            await output.updateOutputRoute(snapshot)
 
         case let .setOutputDelay(delayMs):
             let oldDelayUs = Self.outputDelayMicroseconds(outputDelayMs)
@@ -840,6 +897,7 @@ actor AudioEngine {
                 outputHasStarted = true
                 armUnderrunGrace()
                 await audioScheduler.startScheduling()
+                await reportBackendLeadTime()
                 yield(.started(format, startGeneration: startGeneration))
             }
         } catch {
@@ -876,6 +934,7 @@ actor AudioEngine {
         }
 
         let chunkGeneration = generation ?? streamGeneration
+        let epoch = suppressionEpoch
         guard failedDecoderGeneration != chunkGeneration else { return }
         do {
             let pcm = try await output.decode(data)
@@ -924,6 +983,7 @@ actor AudioEngine {
             }
             let timelineAdjustmentUs = playbackTimeline.usesDecodedTimeline
                 ? playTime.saturatingSubtracting(wirePlayTime) : nil
+            guard !outputSuppressed, epoch == suppressionEpoch else { return }
             if startupBuffer != nil || startupReleaseInProgress {
                 if startupReleaseInProgress, startupBuffer == nil {
                     startupReleaseDeferredChunks.append(StartupBufferedChunk(
@@ -931,7 +991,8 @@ actor AudioEngine {
                         playTimeMicroseconds: playTime,
                         timelineAdjustmentUs: timelineAdjustmentUs,
                         originalTimestamp: ts,
-                        generation: chunkGeneration
+                        generation: chunkGeneration,
+                        receiptSegment: chunkReceipts.current
                     ))
                     return
                 }
@@ -947,7 +1008,8 @@ actor AudioEngine {
                         playTimeMicroseconds: playTime,
                         timelineAdjustmentUs: timelineAdjustmentUs,
                         originalTimestamp: ts,
-                        generation: chunkGeneration
+                        generation: chunkGeneration,
+                        receiptSegment: chunkReceipts.current
                     ))
                     if !startupReleaseInProgress {
                         signalStartupCoordinator(.stateChanged)
@@ -981,7 +1043,7 @@ actor AudioEngine {
     /// the ring before starting AudioQueue, then hands any future chunks back to the scheduler.
     private func releaseStartupBufferIfReady(arm: StartupReleaseTimerArm? = nil) async { // swiftlint:disable:this function_body_length
         startupReleaseEvaluations += 1
-        guard !outputHasStarted, !startupReleaseInProgress,
+        guard !outputSuppressed, !outputHasStarted, !startupReleaseInProgress,
               var buffer = startupBuffer, !buffer.chunks.isEmpty else { return }
         if let arm {
             guard buffer.sequence == arm.sequence, arm.token == startupReleaseTimerToken else {
@@ -1158,11 +1220,13 @@ actor AudioEngine {
                     Log.audio.debug("\(invalidatedLog, privacy: .public)")
                     return
                 }
+                guard chunk.isValid else { continue }
                 try await output.playPCM(
                     chunk.pcmData,
                     serverTimestamp: chunk.originalTimestamp,
                     playTimeMicroseconds: chunk.playTimeMicroseconds,
-                    timelineAdjustmentUs: chunk.timelineAdjustmentUs
+                    timelineAdjustmentUs: chunk.timelineAdjustmentUs,
+                    receiptSegment: chunk.receiptSegment
                 )
             }
             guard startupReleaseInProgress, startupSequence == sequence, !outputHasStarted else {
@@ -1188,6 +1252,7 @@ actor AudioEngine {
             armUnderrunGrace()
             await audioScheduler.startScheduling()
             guard startupSequence == sequence else { return }
+            await reportBackendLeadTime()
             yield(.started(buffer.format, startGeneration: startGeneration))
         } catch {
             guard startupSequence == sequence else { return }
@@ -1201,21 +1266,25 @@ actor AudioEngine {
 
         for chunk in buffer.chunks where chunk.playTimeMicroseconds > releaseHorizon
             || chunk.generation != primingGeneration {
+            guard chunk.isValid else { continue }
             await audioScheduler.schedule(
                 pcm: chunk.pcmData,
                 serverTimestamp: chunk.originalTimestamp,
                 playTimeMicroseconds: chunk.playTimeMicroseconds,
                 timelineAdjustmentUs: chunk.timelineAdjustmentUs,
-                generation: chunk.generation
+                generation: chunk.generation,
+                receiptSegment: chunk.receiptSegment
             )
         }
         for chunk in deferred {
+            guard chunk.isValid else { continue }
             await audioScheduler.schedule(
                 pcm: chunk.pcmData,
                 serverTimestamp: chunk.originalTimestamp,
                 playTimeMicroseconds: chunk.playTimeMicroseconds,
                 timelineAdjustmentUs: chunk.timelineAdjustmentUs,
-                generation: chunk.generation
+                generation: chunk.generation,
+                receiptSegment: chunk.receiptSegment
             )
         }
     }
@@ -1280,8 +1349,20 @@ actor AudioEngine {
     }
 
     /// Clear buffered audio.
-    private func applyStreamClear(roles: [String]?) async {
+    private func applyStreamClear(roles: [String]?, fromTimestamp: Int64? = nil) async {
         let shouldClear = roles == nil || roles?.contains("player") ?? false
+        if shouldClear {
+            chunkReceipts.clear(fromTimestamp: fromTimestamp)
+        }
+        if shouldClear, let fromTimestamp {
+            startupBuffer?.chunks.removeAll { $0.originalTimestamp >= fromTimestamp }
+            startupReleaseDeferredChunks.removeAll { $0.originalTimestamp >= fromTimestamp }
+            playbackTimeline = AudioChunkPlaybackTimeline()
+            await audioScheduler.clear(fromTimestamp: fromTimestamp)
+            await output.clearBuffer(fromTimestamp: fromTimestamp)
+            signalStartupCoordinator(.stateChanged)
+            return
+        }
         if shouldClear {
             let pendingBoundary = formatBoundaries[streamGeneration]
             cancelStartupReleaseTimer()
@@ -1298,6 +1379,8 @@ actor AudioEngine {
             if let pendingBoundary {
                 formatBoundaries[streamGeneration] = pendingBoundary
             }
+            // A full clear starts a new timeline, so later chunks play at their own timestamps.
+            playbackTimeline = AudioChunkPlaybackTimeline()
             signalStartupCoordinator(.stateChanged)
             if !outputHasStarted, let format = startupFormat {
                 startupBuffer = StartupBuffer(
@@ -1318,6 +1401,7 @@ actor AudioEngine {
     private func applyStreamEnd(roles: [String]?) async {
         let shouldEnd = roles == nil || roles?.contains("player") ?? false
         if shouldEnd {
+            chunkReceipts.clear(fromTimestamp: nil)
             startupBuffer = nil
             startupFormat = nil
             chunkTimingFormat = nil
@@ -1366,7 +1450,7 @@ actor AudioEngine {
                 chunk = await iterator.next()
             }
             guard let chunk else { break }
-            guard chunk.generation >= currentGeneration, chunk.generation >= discardBeforeGeneration else { continue }
+            guard chunk.isValid, chunk.generation >= currentGeneration, chunk.generation >= discardBeforeGeneration else { continue }
 
             if chunk.generation > currentGeneration {
                 let generation = chunk.generation
@@ -1395,6 +1479,7 @@ actor AudioEngine {
                     await audioScheduler.startScheduling()
                     formatBoundaries = formatBoundaries.filter { $0.key > generation }
                     currentGeneration = generation
+                    await reportBackendLeadTime()
                     yield(.formatApplied(boundary.format, startGeneration: boundary.startGeneration))
                 } else {
                     guard generation <= streamGeneration, generation >= discardBeforeGeneration else { continue }
@@ -1402,19 +1487,27 @@ actor AudioEngine {
                 }
             }
 
-            guard chunk.generation == currentGeneration else { continue }
+            guard !outputSuppressed, playbackActivityEnabled, chunk.isValid, chunk.generation == currentGeneration,
+                  chunk.generation >= discardBeforeGeneration else { continue }
             let requestedAt = MonotonicClock.absoluteMicroseconds()
             try? await output.playPCM(
                 chunk.pcmData,
                 serverTimestamp: chunk.originalTimestamp,
                 playTimeMicroseconds: chunk.playTimeMicroseconds,
-                timelineAdjustmentUs: chunk.timelineAdjustmentUs
+                timelineAdjustmentUs: chunk.timelineAdjustmentUs,
+                receiptSegment: chunk.receiptSegment
             )
             let elapsed = MonotonicClock.absoluteMicroseconds() - requestedAt
             if elapsed > 20_000 {
                 Log.audio.notice("Slow PCM handoff: \(elapsed)us")
             }
         }
+    }
+
+    private func reportBackendLeadTime() async {
+        let microseconds = await max(0, output.pipelineLatencyMicroseconds())
+        let milliseconds = microseconds / 1_000 + (microseconds % 1_000 == 0 ? 0 : 1)
+        yield(.backendLeadTime(Int(milliseconds)))
     }
 
     private func measuredOutputTelemetry() async -> AudioPlayer.TelemetrySnapshot {

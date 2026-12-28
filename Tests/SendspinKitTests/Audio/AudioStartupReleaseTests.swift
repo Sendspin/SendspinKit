@@ -727,7 +727,6 @@ struct AudioStartupReleaseTests {
             startupNow: time.now,
             startupSleep: time.sleep
         )
-        await time.releaseSleeps()
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
         await engine.start()
 
@@ -740,6 +739,13 @@ struct AudioStartupReleaseTests {
                 .chunk(Data(repeating: UInt8(index), count: 100), ts: leadUs + Int64(index) * 20_000)
             )
         }
+        try #require(await waitUntil(timeout: audioProcessingBudget) {
+            let chunks = await engine.appliedCommandKinds().filter { $0 == .chunk }.count
+            let arms = await engine.startupReleaseTimerArms
+            return chunks == 3 && arms == 1
+        })
+        #expect(await output.recordedCalls.contains("startPrepared()") == false)
+        await time.releaseSleeps()
 
         let report = await awaitFirstReport(from: engine, timeoutMs: audioProcessingBudgetMilliseconds) { report in
             if case .started = report {
@@ -751,10 +757,14 @@ struct AudioStartupReleaseTests {
             return false
         }
         let calls = await output.recordedCalls
+        let evaluations = await engine.startupReleaseEvaluations
+        let arms = await engine.startupReleaseTimerArms
         await engine.shutdown()
 
         guard case .started = report else {
-            #expect(Bool(false), "a short stream must eventually start, not buffer forever")
+            let diagnostic = "report=\(String(describing: report)) calls=\(calls)"
+                + " evaluations=\(evaluations) arms=\(arms) virtualElapsed=\(time.now() - time.anchor)"
+            #expect(Bool(false), "a short stream must eventually start: \(diagnostic)")
             return
         }
         #expect(

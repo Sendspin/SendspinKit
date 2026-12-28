@@ -16,7 +16,7 @@ struct NextFrameTests {
 
         let frame1 = await mock.nextFrame()
         #expect(frame1 != nil)
-        if case let .text(json) = frame1 {
+        if case let .text(json, _) = frame1 {
             #expect(json == #"{"type": "text-1"}"#)
         } else {
             Issue.record("Expected text frame, got \(String(describing: frame1))")
@@ -24,7 +24,7 @@ struct NextFrameTests {
 
         let frame2 = await mock.nextFrame()
         #expect(frame2 != nil)
-        if case let .binary(data) = frame2 {
+        if case let .binary(data, _) = frame2 {
             #expect(data == Data([0x01, 0x02]))
         } else {
             Issue.record("Expected binary frame, got \(String(describing: frame2))")
@@ -88,8 +88,9 @@ struct NextFrameTests {
 
         let transport = MockTransport()
         let mock = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: mock)
         async let accepted: Void = client.acceptConnection(transport)
-        try await mock.establishSession(activeRoles: [.playerV1])
+        try await mock.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
 
         let reachedConnected = await waitUntil(timeout: .seconds(3)) {

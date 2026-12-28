@@ -100,6 +100,17 @@ public struct AudioChunk: Sendable, Equatable {
     public let serverTimestamp: Int64
     /// Server-reported lead time in microseconds, used for arrival-delay measurement only.
     public let sendAhead: UInt32
+    var receiptSegment: MediaReceiptSegment?
+    var presentationValidity: SessionValidityToken?
+
+    /// Check under the host's submission barrier; validity cannot retract committed audio.
+    public var isValid: Bool {
+        (presentationValidity?.isValid ?? true) && (receiptSegment?.contains(serverTimestamp) ?? true)
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.data == rhs.data && lhs.serverTimestamp == rhs.serverTimestamp && lhs.sendAhead == rhs.sendAhead
+    }
 
     public init(data: Data, serverTimestamp: Int64, sendAhead: UInt32 = 0) {
         self.data = data
@@ -108,23 +119,31 @@ public struct AudioChunk: Sendable, Equatable {
     }
 }
 
-/// Artwork bytes received for one artwork stream channel.
+/// One encoded image, or a clear, for one artwork stream channel.
 public struct ArtworkData: Sendable, Equatable {
-    /// Artwork channel index from the binary message type.
+    /// Index of the artwork channel this image arrived on, or that this clear empties.
     public let channel: Int
-    /// Raw artwork payload bytes after the Sendspin binary header.
+    /// The complete encoded image, reassembled from the transfer's parts.
     ///
-    /// Per the Sendspin spec, an empty payload is an explicit clear signal for
-    /// ``channel``: the binary frame contains only the message type byte and
-    /// timestamp, with no image data.
+    /// Empty when the channel's image is cleared: the server announced an image of size 0,
+    /// or a `stream/start` stopped streaming ``channel``.
     public let data: Data
     /// Whether this payload clears the currently displayed artwork for ``channel``.
     public var clearsArtwork: Bool {
         data.isEmpty
     }
 
-    /// Local absolute display time in microseconds, or `nil` when clock sync is not ready.
+    /// Local absolute time in microseconds at which the image, or the clear, takes effect.
     public let localDisplayTime: Int64?
+    var presentationValidity: SessionValidityToken?
+
+    public var isValid: Bool {
+        presentationValidity?.isValid ?? true
+    }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.channel == rhs.channel && lhs.data == rhs.data && lhs.localDisplayTime == rhs.localDisplayTime
+    }
 }
 
 /// The server-negotiated visualizer stream configuration from `stream/start`.
@@ -236,24 +255,27 @@ public struct VisualizerFrame: Sendable, Equatable {
     public let configuration: VisualizerStreamConfiguration
 
     private let validity: VisualizerFrameValidity
+    public let serverTimestamp: Int64
+    var receiptSegment: MediaReceiptSegment?
+    var presentationValidity: SessionValidityToken?
 
     /// Whether this frame belongs to the active visualizer stream.
     /// Check immediately before presenting; a late frame can remain `isValid`.
     /// Lateness is scheduling eligibility, not stream lifetime.
     public var isValid: Bool {
-        validity.isValid
+        validity.isValid && (presentationValidity?.isValid ?? true) && (receiptSegment?.contains(serverTimestamp) ?? true)
     }
 
     /// Whether this frame may be submitted to a future display schedule at `instant`.
     /// The deadline check is intentionally separate from ``isValid`` at presentation.
     public func eligibilityForScheduling(at instant: PresentationInstant) -> Bool {
-        validity.isValid && presentationTime > instant
+        isValid && presentationTime > instant
     }
 
     /// Explicit payload comparison that excludes stream-generation lifetime.
     public func matchesPayload(_ other: VisualizerFrame) -> Bool {
         type == other.type && data == other.data && presentationTime == other.presentationTime
-            && configuration == other.configuration
+            && configuration == other.configuration && serverTimestamp == other.serverTimestamp
     }
 
     public static func == (lhs: Self, rhs: Self) -> Bool {
@@ -264,11 +286,13 @@ public struct VisualizerFrame: Sendable, Equatable {
         type: VisualizerType,
         data: Data,
         presentationTime: PresentationInstant,
+        serverTimestamp: Int64,
         configuration: VisualizerStreamConfiguration
     ) {
         self.type = type
         self.data = data
         self.presentationTime = presentationTime
+        self.serverTimestamp = serverTimestamp
         self.configuration = configuration
         validity = VisualizerFrameValidity()
     }
@@ -277,12 +301,14 @@ public struct VisualizerFrame: Sendable, Equatable {
         type: VisualizerType,
         data: Data,
         presentationTime: PresentationInstant,
+        serverTimestamp: Int64,
         configuration: VisualizerStreamConfiguration,
         validity: VisualizerFrameValidity
     ) {
         self.type = type
         self.data = data
         self.presentationTime = presentationTime
+        self.serverTimestamp = serverTimestamp
         self.configuration = configuration
         self.validity = validity
     }
@@ -294,6 +320,21 @@ public enum PairingCodeFormat: String, Codable, Sendable, Equatable {
 }
 
 public struct PairingCodeEmission: Sendable, Equatable {
+    var receipt: PairingInitAuthorization.Receipt?
+
+    /// Recheck immediately before presenting retained code; stop presentation when the attempt ends or changes.
+    public var isValid: Bool {
+        receipt?.isValid ?? true
+    }
+
+    func deliverIfValid(_ body: () -> Void) {
+        if let receipt {
+            receipt.deliver(body)
+        } else {
+            body()
+        }
+    }
+
     public let format: PairingCodeFormat
     public let payload: String
     /// Server language tags in descending operator preference; an empty list supplies no hint.
@@ -338,7 +379,9 @@ public enum PairingAttemptPhase: Sendable, Equatable {
     case codeReady
     case authenticating
     case succeeded
-    case ended(PairAbortReason)
+    /// The `pair/abort` wire reason. A received reason may be one this client does not
+    /// recognise; it arrives with control characters removed.
+    case ended(String)
 }
 
 /// Immutable UI projection of a connection-owned pairing attempt.
@@ -356,24 +399,11 @@ public struct PairingAttemptSnapshot: Sendable, Equatable {
     }
 }
 
-/// The operator-authorized window for one pairing attempt. The owning attempt
-/// identity is explicit because pairing peers are untrusted until pairing succeeds.
-public struct PairingWindowSnapshot: Sendable, Equatable {
-    public let attemptID: PairingAttemptID
-    public let expiresAt: PresentationInstant
-
-    public init(attemptID: PairingAttemptID, expiresAt: PresentationInstant) {
-        self.attemptID = attemptID
-        self.expiresAt = expiresAt
-    }
-}
-
 public enum ClientEvent: Sendable, Equatable {
     case serverConnected(ServerInfo)
     case pairingCodeChanged(PairingAttemptSnapshot)
     case pairingAttemptEnded(PairingAttemptSnapshot)
     case pairingAttemptSuperseded(PairingAttemptID)
-    case pairingWindowChanged(PairingWindowSnapshot?)
     case paired(PairingAttemptSnapshot)
     /// The client observed a new advisory audio-output capability snapshot.
     case audioOutputChanged(AudioOutputSnapshot)
@@ -384,9 +414,9 @@ public enum ClientEvent: Sendable, Equatable {
     case streamStarted(AudioFormatSpec)
     /// Format changed mid-stream after the server applies a client format preference.
     case streamFormatChanged(AudioFormatSpec)
-    /// One or more streams end through `stream/end` or active-role removal.
-    /// Consumers clear output for those roles. `roles` contains the ended roles, or
-    /// `nil` if all active streams ended (matching the wire format's semantics).
+    /// Streams ended by `stream/end` or active-role removal; `roles` is `nil` when every active stream
+    /// ended. Consumers clear output for those roles. The visualizer role also ends when its stream
+    /// configuration is discarded, and frames buffered before that stay valid and readable.
     case streamEnded(roles: [String]?)
     /// Server sent `stream/clear` — buffers have been flushed without ending
     /// the stream. Typically sent during a seek operation. Consumers should
@@ -395,7 +425,7 @@ public enum ClientEvent: Sendable, Equatable {
     ///
     /// `roles` contains the roles that were cleared, or `nil` if all roles
     /// were cleared (matching the wire format's semantics).
-    case streamCleared(roles: [String]?)
+    case streamCleared(roles: [String]?, fromTimestamp: Int64?)
     case groupUpdated(GroupInfo)
     case metadataReceived(TrackMetadata)
     case controllerStateUpdated(ControllerState)
@@ -506,7 +536,7 @@ public struct PlaybackProgress: Sendable, Hashable {
 /// via ``ClientEvent/metadataReceived(_:)``.
 public struct TrackMetadata: Sendable, Hashable {
     static let empty = TrackMetadata(
-        title: nil, artist: nil, album: nil, albumArtist: nil, track: nil, year: nil, artworkURL: nil, progress: nil
+        title: nil, artist: nil, album: nil, albumArtist: nil, track: nil, year: nil, progress: nil
     )
 
     public let title: String?
@@ -515,9 +545,6 @@ public struct TrackMetadata: Sendable, Hashable {
     public let albumArtist: String?
     public let track: Int?
     public let year: Int?
-    /// URL to artwork image as provided by the server. Useful for forwarding
-    /// metadata to external systems or for clients that fetch images themselves.
-    public let artworkURL: String?
     public let progress: PlaybackProgress?
 }
 
@@ -565,7 +592,8 @@ public struct SendspinColor: Codable, Sendable, Hashable {
 public struct ColorState: Sendable, Hashable {
     /// Raw server clock time in microseconds for when these colors are valid.
     public let serverTimestamp: Int64
-    /// Local absolute display time in microseconds, or `nil` when clock sync was not ready.
+    /// `serverTimestamp` on the local clock in microseconds, from the current clock estimate. The first
+    /// state after the role becomes active applies on receipt, so this can lie in the future.
     public let localDisplayTime: Int64?
     public let backgroundDark: SendspinColor?
     public let backgroundLight: SendspinColor?

@@ -61,9 +61,11 @@ struct ServerCommandMessage: SendspinMessage, Equatable {
 
 struct ServerCommandPayload: Codable, Equatable {
     let player: PlayerCommandObject?
+    let client: ClientSettingsCommand?
 
-    init(player: PlayerCommandObject? = nil) {
+    init(player: PlayerCommandObject? = nil, client: ClientSettingsCommand? = nil) {
         self.player = player
+        self.client = client
     }
 }
 
@@ -77,12 +79,14 @@ struct PlayerCommandObject: Codable, Equatable {
     let mute: Bool?
     /// Output delay in ms (0-5000), present when command is `.setOutputDelay`
     let outputDelayMs: Int?
+    var multichannelGroup: MultichannelGroup?
 
     enum CodingKeys: String, CodingKey {
         case command
         case volume
         case mute
         case outputDelayMs = "output_delay_ms"
+        case multichannelGroup = "multichannel_group"
     }
 
     init(command: PlayerCommand, volume: Int? = nil, mute: Bool? = nil, outputDelayMs: Int? = nil) {
@@ -95,9 +99,10 @@ struct PlayerCommandObject: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         command = try container.decode(PlayerCommand.self, forKey: .command)
-        volume = try container.decodeIfPresent(Int.self, forKey: .volume)
-        mute = try container.decodeIfPresent(Bool.self, forKey: .mute)
-        outputDelayMs = try container.decodeIfPresent(Int.self, forKey: .outputDelayMs)
+        volume = try container.decodeOptional(Int.self, forKey: .volume)
+        mute = try container.decodeOptional(Bool.self, forKey: .mute)
+        outputDelayMs = try container.decodeOptional(Int.self, forKey: .outputDelayMs)
+        multichannelGroup = try container.decodeOptional(MultichannelGroup.self, forKey: .multichannelGroup)
 
         let valid: Bool = switch command {
         case .volume:
@@ -108,8 +113,10 @@ struct PlayerCommandObject: Codable, Equatable {
         case .setOutputDelay:
             outputDelayMs.map { (0 ... maxOutputDelayMs).contains($0) } == true
                 && !container.contains(.volume) && !container.contains(.mute)
+        case .setMultichannelGroup:
+            !container.contains(.volume) && !container.contains(.mute) && !container.contains(.outputDelayMs)
         }
-        guard valid else {
+        guard valid, command == .setMultichannelGroup || !container.contains(.multichannelGroup) else {
             throw DecodingError.dataCorruptedError(
                 forKey: .command,
                 in: container,

@@ -30,6 +30,12 @@ public enum ConfigurationError: SendspinError, Hashable {
     case negativeRequiredLeadTime(Int)
     /// Minimum buffer must be non-negative.
     case negativeMinBuffer(Int)
+    /// Minimum buffer duration must not exceed ``maxMinBufferMs``.
+    case minBufferOutOfRange(Int)
+    /// The client hello contains an invalid role identifier or exceeds a protocol limit.
+    case invalidClientHello
+    /// Pairing instructions must fit the protocol's UTF-8 byte limit.
+    case pairingMessageTooLong
 
     // MARK: - ArtworkConfiguration / ArtworkChannel
 
@@ -82,7 +88,8 @@ extension ConfigurationError: LocalizedError {
         case let .invalidChannelCount(v):
             "Channel count must be between 1 and \(AudioFormatSpec.maxChannels), got \(v)"
         case let .invalidSampleRate(v):
-            "Sample rate must be between 1 and \(AudioFormatSpec.maxSampleRate) Hz, got \(v)"
+            "Sample rate: 1...\(AudioFormatSpec.maxSampleRate) Hz; player minimum: " +
+                "\(PlayerConfiguration.minimumSupportedSampleRate) Hz (PlayerConfiguration.minimumSupportedSampleRate); got \(v)"
         case let .unsupportedBitDepth(v):
             "Bit depth must be one of \(AudioFormatSpec.supportedBitDepths.sorted()), got \(v)"
         case .nonPositiveBufferCapacity:
@@ -97,6 +104,12 @@ extension ConfigurationError: LocalizedError {
             "Required lead time must be non-negative, got \(v)"
         case let .negativeMinBuffer(v):
             "Minimum buffer must be non-negative, got \(v)"
+        case let .minBufferOutOfRange(v):
+            "Minimum buffer must be 0–5000 ms, got \(v)"
+        case .invalidClientHello:
+            "Client hello contains an invalid role identifier or exceeds a protocol size, depth, or display-string limit"
+        case .pairingMessageTooLong:
+            "Pairing instructions exceed the protocol UTF-8 byte limit"
         case .emptyArtworkChannels:
             "Must have at least one artwork channel"
         case let .tooManyArtworkChannels(v):

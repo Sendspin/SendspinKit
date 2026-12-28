@@ -50,9 +50,10 @@ for await servers in discovery.servers {
 - `setVisualizerPreference(_:)` publishes dynamic preferences, including empty visualizer `types` to request no data.
 - Controller commands require the latest controller state and its `supported_commands`, otherwise `controllerStateUnavailable` or `controllerCommandUnsupported` is thrown.
 - Parameterless `PairingPresentation.speaker` and `.displayAndSpeaker` use host-provided speech selected with `PairingCodeEmission.languages`.
-- `openPairingWindow(for:)` records operator consent and resets the device-wide emitted-round budget even while a window is open.
+- `openPairingWindow()` records an attempt-free operator gesture; device window state is published through independent `pairingEvents` subscriptions.
 - `ClientEvent.pairingAttemptSuperseded` clears the previous attempt's projection without reporting a client abort.
-- `cancelPairing(attemptID:)` accepts the published window identity as well as the active attempt identity.
+- `cancelPairing(attemptID:)` cancels only the active attempt; `cancelPairingWindow(_:)` closes device authorization by window ID.
+- Dynamic pairing remains unavailable until internal output barriers are implemented; host acknowledgement alone does not enable it.
 
 ## Topics
 

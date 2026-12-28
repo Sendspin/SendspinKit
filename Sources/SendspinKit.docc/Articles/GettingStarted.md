@@ -173,19 +173,21 @@ for await event in client.events() {
 }
 ```
 
-Call ``SendspinClient/openPairingWindow(for:)`` with the ID captured by the rendered snapshot when
-the app receives its physical-gesture or other operator-confirmation signal. It returns after
-recording operator consent and resetting the emitted-round budget, including an already-open window;
-it does not wait for the attempt. To cancel,
-call ``SendspinClient/cancelPairing(attemptID:)`` with that same captured ID. A stale ID throws
-``SendspinClientError/stalePairingAttempt(_:)`` and never retargets a newer attempt. The observable
-``SendspinClient/currentPairing`` retains the latest genuine terminal snapshot until a new attempt
-starts. A server activation that supersedes or abandons an attempt instead emits
-`ClientEvent.pairingAttemptSuperseded` with its ID and clears that attempt's projection.
-``SendspinClient/pairingWindow`` is connection-scoped and survives timed-out, cancelled, and
-superseded attempts. It becomes `nil` only when the window expires or closes; pass its published
-`attemptID` to ``SendspinClient/cancelPairing(attemptID:)`` to close a surviving window. Its
-`expiresAt` is not a trust assertion. The peer ID is unverified while
+Call `openPairingWindow()` on the device or standalone client only for an operator gesture.
+No attempt or connection is required. Subscribe to `pairingEvents` before opening and handle
+`windowChanged` and `outputHoldChanged` independently of session `ClientEvent` streams.
+Cancel a window with `cancelPairingWindow(_:)` and its published window ID; cancel only an
+attempt with `cancelPairing(attemptID:)`. A stale ID never retargets newer state.
+The async `pairingWindow` snapshot survives disconnect and timed-out or cancelled attempts.
+Five static attempts, each counted when its `server/pair-auth` arrives, or twenty dynamic rounds,
+each counted when it begins, leave an exhausted window open; a replacement gesture resets
+its runtime counters. Expiry does not abort an already committed attempt; its
+later dynamic rounds still count against the expired window's limit.
+
+Host acknowledgement promises that every server-driven surface and external queue has cleared.
+Internal output barriers are not yet implemented, so dynamic init remains fail-closed even after
+host acknowledgement. The hold snapshot alone is not proof that presentation is suppressed.
+Window expiry is not a trust assertion. The peer ID is unverified while
 ``PairingPeer/trustLevel`` is `.none`; the authorization window is not proof of server trust. Dynamic
 codes are six contiguous digits or a complete version-one `SP:1` token. If
 the presentation includes a speaker, the host app speaks single digits using its own bundled

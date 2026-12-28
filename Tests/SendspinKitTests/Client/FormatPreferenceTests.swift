@@ -10,6 +10,47 @@ struct FormatPreferenceTests {
     // swiftlint:disable:next force_try
     private let native = try! AudioFormatSpec(codec: .flac, channels: 2, sampleRate: 48_000, bitDepth: 24)
 
+    @Test("unsupported low rates cannot enter preferences or automatic route requests")
+    func lowRateInjectionCannotPublishPreference() async throws {
+        let provider = AudioOutputCapabilityService(initialSnapshot: output(44_100, "Initial"), platformMonitor: InertAudioOutputPlatformMonitor())
+        let client = try makeClient(formats: [fallback, native], provider: provider, settle: .zero)
+        let server = try await connect(client)
+        let low = try AudioFormatSpec(
+            codec: .pcm,
+            channels: 2,
+            sampleRate: PlayerConfiguration.minimumSupportedSampleRate - 1,
+            bitDepth: 16
+        )
+        do {
+            try await client.setPlayerFormatPreference(low)
+            Issue.record("unsupported direct preference was accepted")
+        } catch {
+            #expect(error as? ConfigurationError == .invalidSampleRate(low.sampleRate))
+        }
+        do {
+            try await client.setPlayerFormatPreference(sampleRate: low.sampleRate)
+            Issue.record("unsupported field preference was accepted")
+        } catch {
+            #expect(error as? ConfigurationError == .invalidSampleRate(low.sampleRate))
+        }
+        #expect(client.preferredPlayerFormat == nil)
+        #expect(await client.connection?.pendingOutputFormatRequest == nil)
+        await provider.update(output(low.sampleRate, "Low-rate route"))
+        try #require(await waitUntil { await client.connection?.outputSnapshot?.sampleRate == low.sampleRate })
+        #expect(await client.connection?.pendingOutputFormatRequest == nil)
+        #expect(await states(server).allSatisfy { $0.payload.player?.format?.sampleRate != low.sampleRate })
+        try await client.setPlayerFormatPreference(native)
+        #expect(await waitUntil { await states(server).last?.payload.player?.format == native })
+        // The low rate was never advertised, so a stream announcing it closes the connection.
+        let connection = try #require(client.connection)
+        try await server.injectText(streamStart(format: low))
+        try #require(await waitUntil { await connection.disconnectReason == .incompatibleServer })
+        #expect(await connection.announcedPlayerStream == nil)
+        #expect(await connection.audioEngineForTesting.appliedCommandKinds().contains(.streamStart) == false)
+        await client.disconnect()
+        await provider.stopMonitoring()
+    }
+
     @Test("Opus host preferences ignore bit depth when matching the catalog")
     func opusPreferenceIgnoresBitDepth() async throws {
         let opus = try AudioFormatSpec(codec: .opus, channels: 2, sampleRate: 48_000, bitDepth: 16)
@@ -237,10 +278,12 @@ struct FormatPreferenceTests {
     private func connect(_ client: SendspinClient) async throws -> MockNoiseServer {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
         try await accepted
         try await waitForState(client, expected: .connected, timeout: .seconds(3))
+        try await establishClockSync(client, via: server)
         return server
     }
 
@@ -261,7 +304,7 @@ struct FormatPreferenceTests {
                 sampleRate: format.sampleRate,
                 channels: format.channels,
                 bitDepth: format.bitDepth,
-                codecHeader: nil
+                codecHeader: FLACHeaderFixture.codecHeaderField(announcing: format)
             ),
             artwork: nil, visualizer: nil
         ))

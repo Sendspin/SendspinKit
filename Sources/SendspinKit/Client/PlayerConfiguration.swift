@@ -10,9 +10,11 @@ public let defaultRequiredLeadTimeMs: Int = 100
 /// Sent to the server in the `client/state` player object.
 public let defaultMinBufferMs: Int = 500
 
-/// Maximum output delay in milliseconds. Server-provided and local `setOutputDelay`
-/// values are clamped to `0...maxOutputDelayMs` rather than trusted blindly.
+/// Maximum output delay in milliseconds for local and remote configuration.
 public let maxOutputDelayMs: Int = 5_000
+
+/// Maximum requested minimum buffer duration in milliseconds.
+public let maxMinBufferMs: Int = 5_000
 
 /// Controls how the player's supported sample-rate formats are ordered against the
 /// current output route. The policy never invents formats or changes the application's
@@ -83,6 +85,8 @@ func effectiveSupportedFormats(
 /// The reported bit depth and description are diagnostic only and do not identify
 /// a route or guarantee the physical endpoint's representation.
 public struct AudioOutputSnapshot: Sendable, Hashable {
+    var routeIdentity: String?
+    var latencyMicroseconds: Int64?
     /// The output route's nominal sample rate in hertz, when trustworthy.
     public let sampleRate: Int?
 
@@ -166,6 +170,13 @@ let defaultHandshakeTimeout: Duration = .seconds(30)
 
 /// Configuration for player role
 public struct PlayerConfiguration: Sendable {
+    /// Lowest rate permitting one whole-frame correction within the sliding speed budget.
+    public static let minimumSupportedSampleRate = Int(ceil(1 / (CorrectionPlanner.defaultMaxSpeedCorrection * CorrectionPlanner.speedWindowSeconds)))
+
+    static func validateSampleRate(_ sampleRate: Int) throws(ConfigurationError) {
+        guard sampleRate >= minimumSupportedSampleRate else { throw .invalidSampleRate(sampleRate) }
+    }
+
     /// Buffer capacity in bytes
     public let bufferCapacity: Int
 
@@ -236,12 +247,16 @@ public struct PlayerConfiguration: Sendable {
     ) throws(ConfigurationError) {
         guard bufferCapacity > 0 else { throw .nonPositiveBufferCapacity }
         guard !supportedFormats.isEmpty else { throw .emptySupportedFormats }
+        for format in supportedFormats {
+            try Self.validateSampleRate(format.sampleRate)
+        }
         guard supportedFormats.contains(where: { $0.codec == .flac || $0.codec == .pcm }) else { throw .missingLosslessFormat }
         guard initialOutputDelayMs >= 0, initialOutputDelayMs <= maxOutputDelayMs else {
             throw .outputDelayOutOfRange(initialOutputDelayMs)
         }
         guard requiredLeadTimeMs >= 0 else { throw .negativeRequiredLeadTime(requiredLeadTimeMs) }
         guard minBufferMs >= 0 else { throw .negativeMinBuffer(minBufferMs) }
+        guard minBufferMs <= maxMinBufferMs else { throw .minBufferOutOfRange(minBufferMs) }
 
         self.bufferCapacity = bufferCapacity
         self.supportedFormats = supportedFormats

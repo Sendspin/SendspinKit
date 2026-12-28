@@ -296,6 +296,31 @@ final class VisualizerFrameMailbox: @unchecked Sendable {
         }
     }
 
+    func discardInvalid() {
+        lock.withLock {
+            var node = queueHead
+            var previous: QueueNode?
+            while let current = node {
+                let next = current.next
+                if current.value.isValid {
+                    previous = current
+                } else {
+                    if let previous {
+                        previous.next = next
+                    } else {
+                        queueHead = next
+                    }
+                    if queueTail === current {
+                        queueTail = previous
+                    }
+                    current.next = nil
+                    queuedBytes -= current.value.frameByteCount
+                }
+                node = next
+            }
+        }
+    }
+
     func finish() {
         let pending: CheckedContinuation<ReadResult, Never>? = lock.withLock {
             guard !finished else { return nil }

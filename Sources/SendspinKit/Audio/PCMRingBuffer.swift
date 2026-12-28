@@ -139,6 +139,20 @@ struct PCMRingBuffer: @unchecked Sendable {
         return toSkip
     }
 
+    mutating func compactBytes(from sourceOffset: Int, count: Int, to destinationOffset: Int) {
+        precondition(destinationOffset >= 0 && destinationOffset <= sourceOffset)
+        precondition(sourceOffset + count <= availableToRead)
+        // Forward copying is safe across wrap because the destination never overtakes unread bytes.
+        for index in 0 ..< count {
+            storage[(readPos + destinationOffset + index) & mask] = storage[(readPos + sourceOffset + index) & mask]
+        }
+    }
+
+    mutating func truncate(toByteCount count: Int) {
+        precondition(count >= 0 && count <= availableToRead)
+        writePos = readPos + count
+    }
+
     /// Reset read and write positions (effectively clearing the buffer).
     /// Does not zero memory — stale data beyond `writePos` is never accessible
     /// through the read/write API, and zeroing 512KB+ on the audio thread would

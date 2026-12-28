@@ -14,6 +14,8 @@ public enum SendspinDeviceError: Error, Sendable, Equatable {
     case storageExhausted
     case recordProtected
     case deviceAlreadyOwned
+    case stalePairingWindow(PairingWindowID)
+    case stalePairingOutputHold(PairingOutputHoldID)
     case invalidCapacity
     case invalidLease
     case namespaceAlreadyOpen
@@ -65,6 +67,60 @@ public final class SendspinDevice: @unchecked Sendable {
     public static let defaultCapacity = 16
     public static let minimumCapacity = 5
 
+    let pairingWindowRuntime = PairingWindowRuntime()
+    let pairingTrust = PairingTrustRuntime()
+
+    public var pairingEvents: AsyncStream<PairingDeviceEvent> {
+        pairingWindowRuntime.events
+    }
+
+    public var pairingWindow: PairingWindowSnapshot? {
+        get async { await pairingWindowRuntime.window }
+    }
+
+    public var pairingOutputHold: PairingOutputHoldSnapshot? {
+        get async { await pairingWindowRuntime.hold }
+    }
+
+    public func openPairingWindow() async throws -> PairingWindowID {
+        try await transactionMutex.withLock {
+            guard !stateLock.withLock({ invalidated || resetting }) else { throw SendspinDeviceError.deviceReset }
+            while true {
+                let snapshot = stateLock.withLock { (ownerLease, ownerPairingConfiguration) }
+                let authority: @Sendable () -> Bool = { [self] in
+                    stateLock.withLock {
+                        ownerLease == snapshot.0 && ownerPairingConfiguration === snapshot.1
+                    }
+                }
+                do {
+                    try await snapshot.1?.attachOutputRuntime(pairingWindowRuntime, authority: authority)
+                } catch {
+                    if !authority() {
+                        continue
+                    }
+                    throw error
+                }
+                guard authority() else { continue }
+                return try await pairingWindowRuntime.openWithOutputBarriers()
+            }
+        }
+    }
+
+    public func cancelPairingWindow(_ id: PairingWindowID) async throws {
+        try await pairingWindowRuntime.cancel(id)
+        try await pairingWindowRuntime.awaitOutputTransition()
+    }
+
+    public func acknowledgePairingOutputSuppressed(_ id: PairingOutputHoldID) async throws {
+        try await pairingWindowRuntime.acknowledge(id)
+    }
+
+    func attachPairingConfiguration(_ configuration: PairingConfigurationRuntime, lease: UUID) async throws {
+        try await configuration.attachOutputRuntime(pairingWindowRuntime, authority: { [self] in
+            stateLock.withLock { ownerLease == lease && ownerPairingConfiguration === configuration }
+        })
+    }
+
     private static let snapshotVersion = 1
 
     /// The immutable identity used to construct connection handshakes.
@@ -80,6 +136,15 @@ public final class SendspinDevice: @unchecked Sendable {
     private let stateLock = NSLock()
     private var state: DeviceState
     private var ownerLease: UUID?
+    private var ownerPairingConfiguration: PairingConfigurationRuntime?
+
+    func configureOwner(_ lease: UUID, pairing: PairingConfigurationRuntime?) throws {
+        try stateLock.withLock {
+            guard ownerLease == lease else { throw SendspinDeviceError.invalidLease }
+            ownerPairingConfiguration = pairing
+        }
+    }
+
     private var protectionLeases: [UUID: Set<String>] = [:]
     private var resetting = false
     private var invalidated = false
@@ -268,6 +333,7 @@ public final class SendspinDevice: @unchecked Sendable {
         defer { stateLock.unlock() }
         guard ownerLease == lease else { throw SendspinDeviceError.invalidLease }
         ownerLease = nil
+        ownerPairingConfiguration = nil
     }
 
     public func reset() async throws {
@@ -290,6 +356,7 @@ public final class SendspinDevice: @unchecked Sendable {
                 ownerLease = nil
                 protectionLeases.removeAll()
             }
+            await pairingWindowRuntime.shutdown()
             if let namespace, let namespaceReservation {
                 SendspinDeviceNamespaceRegistry.shared.release(namespace, token: namespaceReservation)
                 self.namespaceReservation = nil
@@ -423,8 +490,7 @@ public final class SendspinDevice: @unchecked Sendable {
         try await transactionMutex.withLock {
             guard !stateLock.withLock({ invalidated || resetting }) else { throw SendspinDeviceError.deviceReset }
             var next = stateLock.withLock { state }
-            guard let index = next.records.firstIndex(where: { $0.pskId == pskId }) else { return }
-            guard !next.records[index].used else { return }
+            guard let index = next.records.firstIndex(where: { $0.pskId == pskId }), !next.records[index].used else { return }
             next.records[index].used = true
             try await commit(next)
         }
@@ -475,11 +541,18 @@ public final class SendspinDevice: @unchecked Sendable {
 
     private func commit(_ next: DeviceState) async throws {
         let data = try encodedSnapshot(for: next)
-        if let storage {
-            try await storage.save(data)
-        }
-        stateLock.withLock {
-            state = next
+        let trustTicket = pairingTrust.beginMutation()
+        do {
+            if let storage {
+                try await storage.save(data)
+            }
+            stateLock.withLock {
+                state = next
+            }
+            pairingTrust.complete(trustTicket, records: next.records)
+        } catch {
+            pairingTrust.complete(trustTicket, records: stateLock.withLock { state.records })
+            throw error
         }
     }
 

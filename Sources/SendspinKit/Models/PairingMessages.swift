@@ -12,7 +12,25 @@ struct PairAbortMessage: SendspinMessage, Equatable {
 }
 
 struct PairAbortPayload: Codable, Equatable, Sendable {
+    let pairingIndex: UInt32
     let reason: PairAbortReason
+
+    enum CodingKeys: String, CodingKey {
+        case pairingIndex = "pairing_index"
+        case reason
+    }
+}
+
+struct ServerPairAbortMessage: SendspinMessage, Equatable {
+    static let typeString = PairAbortMessage.typeString
+    let type = Self.typeString
+    let payload: ServerPairAbortPayload
+
+    private enum CodingKeys: String, CodingKey { case type, payload }
+}
+
+struct ServerPairAbortPayload: Codable, Equatable, Sendable {
+    let reason: String
 }
 
 /// `client/pair-pending` reports that a gesture-gated attempt is waiting.
@@ -25,7 +43,11 @@ struct ClientPairPendingMessage: SendspinMessage, Equatable {
 
 struct ClientPairPendingPayload: Codable, Equatable, Sendable {
     let pairingIndex: UInt32
-    enum CodingKeys: String, CodingKey { case pairingIndex = "pairing_index" }
+    var message: String?
+    enum CodingKeys: String, CodingKey {
+        case pairingIndex = "pairing_index"
+        case message
+    }
 }
 
 /// `client/pair-init` starts a code-based pairing attempt.
@@ -148,8 +170,8 @@ struct ClientPairFinalizePayload: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        longTermPsk = try container.decodeIfPresent(String.self, forKey: .longTermPsk) ?? ""
-        wrappedPsk = try container.decodeIfPresent(String.self, forKey: .wrappedPsk)
+        longTermPsk = try container.decodeOptional(String.self, forKey: .longTermPsk) ?? ""
+        wrappedPsk = try container.decodeOptional(String.self, forKey: .wrappedPsk)
     }
 
     func encode(to encoder: Encoder) throws {
@@ -225,13 +247,13 @@ struct PairMethodDescriptor: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        outChannels = try container.decodeIfPresent([String].self, forKey: .outChannels)?.filter {
+        outChannels = try container.decodeOptional([String].self, forKey: .outChannels)?.filter {
             $0 == "display" || $0 == "speaker"
         }
-        formats = try container.decodeIfPresent([String].self, forKey: .formats)?.filter {
+        formats = try container.decodeOptional([String].self, forKey: .formats)?.filter {
             $0 == PairingCodeFormat.digits.rawValue || $0 == PairingCodeFormat.qrCode.rawValue
         }
-        locations = try container.decodeIfPresent([String].self, forKey: .locations)?.filter {
+        locations = try container.decodeOptional([String].self, forKey: .locations)?.filter {
             $0 == "device" || $0 == "leaflet" || $0 == "operator"
         }
     }

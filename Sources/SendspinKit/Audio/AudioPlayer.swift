@@ -82,6 +82,14 @@ actor AudioPlayer {
 
     /// Buffers held back for `startPrepared()` when pre-warm is disabled; empty otherwise.
     private var pendingStartBuffers: [AudioQueueBufferRef] = []
+    private var allocatedBuffers: [AudioQueueBufferRef] = []
+    private var outputSuppressed = false
+    private var suppressionGeneration: UInt64 = 0
+    nonisolated let outputSubmissionGate = AudioSubmissionGate()
+    private nonisolated var submissionGate: AudioSubmissionGate {
+        outputSubmissionGate
+    }
+
     private var outputDeviceLiveWaiter: OutputDeviceLiveWaiter?
 
     private var _isPlaying: Bool = false
@@ -130,14 +138,15 @@ actor AudioPlayer {
         volumeControl: VolumeControl = SoftwareVolumeControl(),
         processCallback: AudioProcessCallback? = nil,
         outputTransitionCallback: (@Sendable (AudioOutputTransition) -> Void)? = nil,
-        volumeRampSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) }
+        volumeRampSleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        nowMicroseconds: @escaping @Sendable () -> Int64 = { PresentationInstant.now.rawMicroseconds }
     ) {
         self.volumeRampSleep = volumeRampSleep
         self.volumeControl = volumeControl
         self.processCallback = processCallback
         self.outputTransitionCallback = outputTransitionCallback
         lockedState = OSAllocatedUnfairLock(
-            initialState: AudioRenderState(pcmRingBuffer: PCMRingBuffer(capacity: pcmBufferCapacity))
+            initialState: AudioRenderState(pcmRingBuffer: PCMRingBuffer(capacity: pcmBufferCapacity), nowMicroseconds: nowMicroseconds)
         )
     }
 
@@ -187,7 +196,7 @@ actor AudioPlayer {
         }
         let prepareLog = "prepare player=\(currentPlayerID) format=\(format.codec.rawValue) isPlaying=\(currentlyPlaying)"
         Log.audio.debug("\(prepareLog, privacy: .public)")
-        stop()
+        stop(preservingTimeline: preserveDecoder)
         if preserveDecoder {
             decoder = selectedDecoder
         }
@@ -267,7 +276,7 @@ actor AudioPlayer {
         Log.audio.info("output device: \(deviceDescription, privacy: .public) latency=\(deviceLatencyUs)us")
 
         lockedState.withLock { state in
-            state.deviceLatencyUs = deviceLatencyUs
+            state.updateDeviceLatency(deviceLatencyUs, now: PresentationInstant.now.rawMicroseconds)
             state.queueStartAbsoluteUs = 0
             state.spinUpUs = -1
             state.prewarming = true
@@ -279,12 +288,12 @@ actor AudioPlayer {
             state.drainTailBuffer = nil
             state.startupPadFrames = 0
             state.enqueueFailures = 0
-            state.startupOffsetUs = nil
+            state.prepareCorrectionStartup(preservingTimeline: preserveDecoder, sampleRate: format.sampleRate)
             state.frameSize = computedFrameSize
             state.processCallbackFormat = effectiveFormat
             state.lastFrameValid = false
             memset(state.lastFrameStorage.baseAddress!, 0, state.lastFrameStorage.count)
-            state.clearPCM()
+            state.clearPCM(markDisturbance: false)
             state.sampleRate = format.sampleRate
             state.cursorMicroseconds = 0
             state.cursorRemainder = 0
@@ -299,8 +308,6 @@ actor AudioPlayer {
             state.lastSyncErrorUs = 0
             state.reanchorRequested = false
             state.pendingReanchorServerTime = 0
-            // Suppress sync correction for ~1 second after rebuild.
-            state.correctionGraceFrames = Int64(format.sampleRate)
         }
 
         try allocateAndPrewarm(queue: queue, format: format)
@@ -332,6 +339,8 @@ actor AudioPlayer {
             allocated.append(buffer)
         }
 
+        allocatedBuffers = allocated
+        guard !outputSuppressed else { return }
         guard !audioQueuePrewarmDisabled else {
             pendingStartBuffers = allocated
             return
@@ -376,14 +385,25 @@ actor AudioPlayer {
     /// Correction reads the device; this conservative estimate is zero before `prepare()`.
     func pipelineLatencyMicroseconds() -> Int64 {
         guard let format = currentFormat else { return 0 }
+        return Self.modelledPipelineLatencyUs(format: format, deviceLatencyUs: lockedState.withLock { $0.deviceLatencyUs })
+    }
+
+    /// The buffers `prepare()` primes plus the device path beyond them.
+    static func modelledPipelineLatencyUs(format: AudioFormatSpec, deviceLatencyUs: Int64) -> Int64 {
         let bufferSize = audioQueueBufferSize(for: format)
         let queueDepthUs = Int64(audioQueueBufferCount) * Int64(bufferSize.frames) * 1_000_000
             / Int64(format.sampleRate)
-        return queueDepthUs + lockedState.withLock { $0.deviceLatencyUs }
+        return queueDepthUs + deviceLatencyUs
     }
 
     func setOutputDelayMicroseconds(_ delay: Int64) {
-        lockedState.withLock { $0.outputDelayUs = max(0, delay) }
+        lockedState.withLock { state in
+            let value = max(0, delay)
+            if state.outputDelayUs != value {
+                state.disturbance.mark(.outputDelay, now: PresentationInstant.now.rawMicroseconds)
+                state.outputDelayUs = value
+            }
+        }
     }
 
     /// PCM release waits for the first device callback so the ring does not accumulate stale audio.
@@ -425,6 +445,10 @@ actor AudioPlayer {
 
     /// Start a prepared queue after decoded PCM has been written to the ring.
     func startPrepared() throws {
+        guard !outputSuppressed else {
+            _isPlaying = true
+            return
+        }
         guard audioQueue != nil, let format = currentFormat else {
             throw AudioPlayerError.notStarted
         }
@@ -495,6 +519,10 @@ actor AudioPlayer {
 
     /// Stop playback and clean up
     func stop() {
+        stop(preservingTimeline: false)
+    }
+
+    private func stop(preservingTimeline: Bool) {
         let currentPlayerID = playerID
         let currentlyPlaying = _isPlaying
         Log.audio.debug("stop player=\(currentPlayerID, privacy: .public) isPlaying=\(currentlyPlaying, privacy: .public)")
@@ -527,13 +555,15 @@ actor AudioPlayer {
         }
 
         audioQueue = nil
+        allocatedBuffers.removeAll()
+        pendingStartBuffers.removeAll()
         queueIdentity &+= 1
         decoder = nil
         currentFormat = nil
         _isPlaying = false
 
         lockedState.withLock { state in
-            state.clearPCM()
+            state.clearPCM(markDisturbance: !preservingTimeline)
             state.enqueuedBufferCount = 0
             state.draining = false
             state.drainComplete = false
@@ -541,7 +571,9 @@ actor AudioPlayer {
             state.cursorMicroseconds = 0
             state.cursorRemainder = 0
             state.framesConsumed = 0
-            state.timeSnapshot = nil
+            if !preservingTimeline {
+                state.timeSnapshot = nil
+            }
         }
     }
 
@@ -565,6 +597,11 @@ actor AudioPlayer {
     /// after older scheduled chunks have been handed to the current queue; finite-drain the queue's
     /// existing buffers before disposing it so old PCM is not truncated or replaced with silence.
     func switchHardwareFormat(format: AudioFormatSpec) async throws {
+        if outputSuppressed {
+            try prepareHardwareQueue(format: format)
+            try startPrepared()
+            return
+        }
         guard audioQueue != nil, _isPlaying else {
             throw AudioPlayerError.notStarted
         }
@@ -605,7 +642,9 @@ actor AudioPlayer {
         guard queueIdentity == identity, audioQueue != nil, _isPlaying else {
             throw AudioPlayerError.notStarted
         }
+        let replacementFloor = lockedState.withLock { $0.replacementFloor }
         try prepareHardwareQueue(format: format)
+        lockedState.withLock { $0.replacementFloor = replacementFloor }
         try startPrepared()
         switched = true
     }
@@ -632,11 +671,26 @@ actor AudioPlayer {
         playTimeMicroseconds: Int64? = nil,
         timelineAdjustmentUs: Int64? = nil
     ) async throws {
+        try await playPCM(
+            pcmData,
+            serverTimestamp: serverTimestamp,
+            playTimeMicroseconds: playTimeMicroseconds,
+            timelineAdjustmentUs: timelineAdjustmentUs,
+            receiptSegment: nil
+        )
+    }
+
+    func playPCM(
+        _ pcmData: Data, serverTimestamp: Int64, playTimeMicroseconds: Int64?,
+        timelineAdjustmentUs: Int64?, receiptSegment: MediaReceiptSegment?
+    ) async throws {
+        guard !outputSuppressed else { return }
         guard audioQueue != nil, currentFormat != nil else {
             throw AudioPlayerError.notStarted
         }
 
         lockedState.withLock { state in
+            guard receiptSegment?.contains(serverTimestamp) ?? true else { return }
             state.prewarming = false
             let written = state.enqueuePCM(
                 pcmData, serverTimestamp: serverTimestamp, localPlayTime: playTimeMicroseconds,
@@ -702,11 +756,19 @@ actor AudioPlayer {
 
     // MARK: - Sync correction interface
 
-    /// Push a new time filter snapshot for use by the audio callback.
-    /// Called from the clock sync path whenever processServerTime updates the filter.
-    /// Cleared back to nil by `stop()`.
+    var playbackDisturbance: PlaybackDisturbance {
+        lockedState.withLock { $0.disturbance }
+    }
+
+    func updateOutputRoute(_ snapshot: AudioOutputSnapshot) {
+        lockedState.withLock { state in
+            state.updateOutputRoute(snapshot, now: PresentationInstant.now.rawMicroseconds)
+        }
+    }
+
     func updateTimeSnapshot(_ snapshot: TimeFilterSnapshot) {
-        lockedState.withLock { $0.timeSnapshot = snapshot }
+        let now = PresentationInstant.now.rawMicroseconds
+        lockedState.withLock { $0.updateTimeSnapshot(snapshot, now: now) }
     }
 
     /// Reanchor the playback cursor to a new server time position.
@@ -865,12 +927,75 @@ actor AudioPlayer {
         }
     }
 
+    func setOutputSuppressed(_ suppressed: Bool, authority: UInt64) async throws {
+        await submissionGate.acquireOperation()
+        defer { submissionGate.releaseOperation() }
+        guard suppressed || outputSuppressed else { return }
+        suppressionGeneration &+= 1
+        let generation = suppressionGeneration
+        if suppressed {
+            outputSuppressed = true
+            submissionGate.close()
+            lockedState.withLock { $0.clearPCM(markDisturbance: false) }
+            await submissionGate.waitUntilIdle()
+            guard suppressionGeneration == generation, outputSuppressed else { return }
+            if let queue = audioQueue {
+                let stopStatus = AudioQueueStop(queue, true)
+                guard stopStatus == noErr else { throw AudioPlayerError.queueStartFailed(stopStatus) }
+                let resetStatus = AudioQueueReset(queue)
+                guard resetStatus == noErr else { throw AudioPlayerError.queueStartFailed(resetStatus) }
+            }
+            lockedState.withLock { state in
+                state.clearPCM(markDisturbance: false)
+                state.totalFramesEnqueued = 0
+                state.enqueuedBufferCount = 0
+                state.draining = false
+                state.drainComplete = true
+                state.drainTailBuffer = nil
+                state.resetDepthTelemetry()
+            }
+        } else {
+            await submissionGate.waitUntilIdle()
+            guard submissionGate.hasAuthority(authority) else { throw CancellationError() }
+            lockedState.withLock { state in
+                state.clearPCM(markDisturbance: false)
+                state.draining = false
+                state.drainComplete = false
+                state.drainTailBuffer = nil
+                state.prewarming = true
+            }
+            guard submissionGate.reopen(ifAuthorized: authority),
+                  let releaseTicket = submissionGate.begin()
+            else { throw CancellationError() }
+            // A hold must drain native restart work before stopping and resetting the queue.
+            defer { submissionGate.end() }
+            guard submissionGate.isCurrent(releaseTicket) else { throw CancellationError() }
+            outputSuppressed = false
+            guard let queue = audioQueue else { return }
+            for buffer in allocatedBuffers {
+                fillBuffer(queue: queue, buffer: buffer)
+            }
+            pendingStartBuffers.removeAll(keepingCapacity: true)
+            guard submissionGate.isCurrent(releaseTicket) else { throw CancellationError() }
+            let status = AudioQueueStart(queue, nil)
+            guard status == noErr else {
+                submissionGate.close()
+                outputSuppressed = true
+                throw AudioPlayerError.queueStartFailed(status)
+            }
+        }
+    }
+
     /// Clear buffered PCM data (for seek/stream clear without stopping playback)
     func clearBuffer() {
         lockedState.withLock { state in
             state.flowDiagnostics.clearedFrames += Int64(state.pcmRingBuffer.availableToRead / max(1, state.frameSize))
             state.clearPCM()
         }
+    }
+
+    func clearBuffer(fromTimestamp: Int64) {
+        lockedState.withLock { $0.clearPCM(fromTimestamp: fromTimestamp) }
     }
 
     // MARK: - AudioQueue callback (runs on audio thread)
@@ -923,6 +1048,8 @@ actor AudioPlayer {
     }
 
     fileprivate nonisolated func fillBuffer(queue: AudioQueueRef, buffer: AudioQueueBufferRef) {
+        guard let submission = submissionGate.begin() else { return }
+        defer { submissionGate.end() }
         let capacity = Int(buffer.pointee.mAudioDataBytesCapacity)
         let dest = buffer.pointee.mAudioData.assumingMemoryBound(to: UInt8.self)
 
@@ -998,21 +1125,22 @@ actor AudioPlayer {
         }
 
         // --- Post-lock: silence fill, process callback, enqueue ---
-        guard result.enqueue else { return }
+        guard result.enqueue, submissionGate.isCurrent(submission) else { return }
         if result.outOffset < capacity {
             memset(dest + result.outOffset, 0, capacity - result.outOffset)
         }
 
-        // Invoke process callback with the fully assembled buffer (including silence).
-        if let cb = result.cb, let cbFormat = result.cbFormat {
-            let mutableBuffer = UnsafeMutableRawBufferPointer(
-                start: buffer.pointee.mAudioData,
-                count: capacity
-            )
-            cb(mutableBuffer, cbFormat)
+        submissionGate.submit(submission) {
+            if let cb = result.cb, let cbFormat = result.cbFormat {
+                let mutableBuffer = UnsafeMutableRawBufferPointer(
+                    start: buffer.pointee.mAudioData,
+                    count: capacity
+                )
+                cb(mutableBuffer, cbFormat)
+            }
+        } enqueue: {
+            enqueueFilledBuffer(queue: queue, buffer: buffer, capacity: capacity)
         }
-
-        enqueueFilledBuffer(queue: queue, buffer: buffer, capacity: capacity)
     }
 
     private nonisolated func scheduleOutputDeviceLiveResume() {

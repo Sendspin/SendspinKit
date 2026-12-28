@@ -27,6 +27,7 @@ struct ClientStateMessage: SendspinMessage, Equatable {
 struct ClientStatePayload: Codable, Equatable {
     /// Whether the client is available. This is required on every snapshot.
     let available: Bool
+    var client: ClientSettingsState?
     /// Role objects are omitted only when that role's state is unchanged or inactive.
     let player: PlayerStateObject?
     let artwork: ArtworkStateObject?
@@ -46,6 +47,7 @@ struct ClientStatePayload: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case available
+        case client
         case player
         case artwork
         case visualizer
@@ -67,6 +69,7 @@ struct PlayerStateObject: Codable, Equatable {
     let minBufferMs: Int
     /// Preferred format, if the host has selected one.
     let format: AudioFormatSpec?
+    var multichannelGroup: MultichannelGroup?
 
     enum CodingKeys: String, CodingKey {
         case volume
@@ -76,10 +79,11 @@ struct PlayerStateObject: Codable, Equatable {
         case requiredLeadTimeMs = "required_lead_time_ms"
         case minBufferMs = "min_buffer_ms"
         case format
+        case multichannelGroup = "multichannel_group"
     }
 
     /// Commands valid in the `client/state` player object.
-    static let validStateCommands: Set<PlayerCommand> = [.volume, .mute, .setOutputDelay]
+    static let validStateCommands: Set<PlayerCommand> = [.volume, .mute, .setOutputDelay, .setMultichannelGroup]
 
     init(
         volume: Int? = nil,
@@ -93,6 +97,9 @@ struct PlayerStateObject: Codable, Equatable {
         guard outputDelayMs >= 0, outputDelayMs <= maxOutputDelayMs else {
             throw .outputDelayOutOfRange(outputDelayMs)
         }
+        guard requiredLeadTimeMs >= 0 else { throw .negativeRequiredLeadTime(requiredLeadTimeMs) }
+        guard minBufferMs >= 0 else { throw .negativeMinBuffer(minBufferMs) }
+        guard minBufferMs <= maxMinBufferMs else { throw .minBufferOutOfRange(minBufferMs) }
         if let volume {
             guard volume >= 0, volume <= 100 else { throw .volumeOutOfRange(volume) }
         }
@@ -120,7 +127,11 @@ struct PlayerStateObject: Codable, Equatable {
         requiredLeadTimeMs = try container.decode(Int.self, forKey: .requiredLeadTimeMs)
         minBufferMs = try container.decode(Int.self, forKey: .minBufferMs)
         format = try container.decodeIfPresent(AudioFormatSpec.self, forKey: .format)
+        multichannelGroup = try container.decodeIfPresent(MultichannelGroup.self, forKey: .multichannelGroup)
         do {
+            guard requiredLeadTimeMs >= 0 else { throw ConfigurationError.negativeRequiredLeadTime(requiredLeadTimeMs) }
+            guard minBufferMs >= 0 else { throw ConfigurationError.negativeMinBuffer(minBufferMs) }
+            guard minBufferMs <= maxMinBufferMs else { throw ConfigurationError.minBufferOutOfRange(minBufferMs) }
             guard outputDelayMs >= 0, outputDelayMs <= maxOutputDelayMs else { throw ConfigurationError.outputDelayOutOfRange(outputDelayMs) }
             if supportedCommands.contains(.volume), volume == nil {
                 throw ConfigurationError.missingRequiredStateField("volume")
@@ -139,7 +150,7 @@ public struct ArtworkStateObject: Codable, Equatable, Sendable {
     public let channels: [ArtworkStateChannel]
     public init(channels: [ArtworkStateChannel]) throws(ConfigurationError) {
         guard !channels.isEmpty else { throw .emptyArtworkChannels }
-        guard channels.count <= 4 else { throw .tooManyArtworkChannels(channels.count) }
+        guard channels.count <= WireValidation.maximumArtworkChannels else { throw .tooManyArtworkChannels(channels.count) }
         self.channels = channels
     }
 }

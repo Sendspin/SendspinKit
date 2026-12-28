@@ -8,6 +8,8 @@ import Foundation
 ///
 /// The terminal event is `.disconnected(reason:)`, which completes the control stream.
 enum ConnectionEvent: Equatable {
+    case pairingPresentationRestored(SendspinConnection.ProjectionSnapshot)
+
     /// Server handshake completed, roles negotiated
     case serverConnected(ServerInfo)
 
@@ -57,7 +59,7 @@ enum ConnectionEvent: Equatable {
     case streamEnded(roles: [String]?)
 
     /// Audio stream cleared (buffers flushed without ending), roles optional
-    case streamCleared(roles: [String]?)
+    case streamCleared(roles: [String]?, fromTimestamp: Int64?)
 
     /// Output delay changed (command from server)
     case outputDelayChanged(milliseconds: Int)
@@ -80,7 +82,6 @@ enum ConnectionEvent: Equatable {
     case pairingCodeChanged(PairingAttemptSnapshot)
     case pairingAttemptEnded(PairingAttemptSnapshot)
     case pairingAttemptSuperseded(PairingAttemptID)
-    case pairingWindowChanged(PairingWindowSnapshot?)
 
     /// Server changed admitted activities or active roles.
     case serverActivated(activities: Set<Activity>, activeRoles: Set<VersionedRole>)
