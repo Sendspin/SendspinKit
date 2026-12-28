@@ -221,16 +221,17 @@ struct AudioStartupReleaseTests {
         await engine.start()
 
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
+        let firstTimestamp: Int64 = 500_000
         for index in 0 ..< 8 {
             await engine.commands.enqueue(
-                .chunk(Data(repeating: UInt8(index), count: 100), ts: 500_000 + Int64(index) * 100_000)
+                .chunk(Data(repeating: UInt8(index), count: 100), ts: firstTimestamp + Int64(index) * 100_000)
             )
         }
 
         #expect(await waitUntil(timeout: audioProcessingBudget) { await engine.appliedCommandKinds().count(where: { $0 == .chunk }) == 8 })
         await time.releaseSleeps()
         #expect(
-            await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") },
+            await time.waitUntil(advancingTo: firstTimestamp) { await output.recordedCalls.contains("startPrepared()") },
             "the stream must start"
         )
         let evaluations = await engine.startupReleaseEvaluations
@@ -289,7 +290,7 @@ struct AudioStartupReleaseTests {
         await time.releaseSleeps()
 
         #expect(
-            await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") },
+            await time.waitUntil(advancingTo: firstTimestamp) { await output.recordedCalls.contains("startPrepared()") },
             "the original release timer must still produce one startup commit"
         )
         let commits = await engine.startupReleaseCommits
@@ -369,10 +370,11 @@ struct AudioStartupReleaseTests {
         )
 
         // A viable, future-dated chunk arrives; appending it re-enters startup evaluation.
-        await engine.commands.enqueue(.chunk(Data(repeating: 0xAA, count: 100), ts: 1_500_000))
+        let viableTimestamp: Int64 = 1_500_000
+        await engine.commands.enqueue(.chunk(Data(repeating: 0xAA, count: 100), ts: viableTimestamp))
 
         #expect(
-            await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") },
+            await time.waitUntil(advancingTo: viableTimestamp) { await output.recordedCalls.contains("startPrepared()") },
             "the newly arrived viable chunk must start the stream"
         )
         await engine.shutdown()
@@ -422,9 +424,10 @@ struct AudioStartupReleaseTests {
         )
 
         // A single viable chunk arrival must restart the stalled release.
-        await engine.commands.enqueue(.chunk(Data(repeating: 0xAA, count: 100), ts: 1_500_000))
+        let viableTimestamp: Int64 = 1_500_000
+        await engine.commands.enqueue(.chunk(Data(repeating: 0xAA, count: 100), ts: viableTimestamp))
         #expect(
-            await waitUntil(timeout: audioProcessingBudget) { await engine.startupReleaseCommits == 1 },
+            await time.waitUntil(advancingTo: viableTimestamp) { await engine.startupReleaseCommits == 1 },
             "a fresh viable chunk must commit a release"
         )
         await engine.shutdown()
@@ -464,7 +467,7 @@ struct AudioStartupReleaseTests {
         )
         await output.releaseBlockedOutputDeviceProbe()
 
-        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") })
+        #expect(await time.waitUntil(advancingTo: firstTimestamp) { await output.recordedCalls.contains("startPrepared()") })
         #expect(
             await waitUntil(timeout: audioProcessingBudget) {
                 let played = await output.playedPCMTimestamps
@@ -560,7 +563,8 @@ struct AudioStartupReleaseTests {
 
         await engine.commands.enqueue(.streamStart(oldFormat, codecHeader: nil))
         await output.blockNextOutputDeviceProbe()
-        await engine.commands.enqueue(.chunk(Data(repeating: 0x01, count: 100), ts: 1_000_000))
+        let firstTimestamp: Int64 = 1_000_000
+        await engine.commands.enqueue(.chunk(Data(repeating: 0x01, count: 100), ts: firstTimestamp))
         #expect(await waitUntil(timeout: audioProcessingBudget) { await output.outputDeviceProbeCount == 1 })
 
         // The old release is suspended in the device probe when the format change lands.
@@ -573,7 +577,7 @@ struct AudioStartupReleaseTests {
                 .chunk(Data(repeating: UInt8(index), count: 100), ts: 1_500_000 + Int64(index) * 100_000)
             )
         }
-        let report = await awaitFirstReport(from: engine, timeoutMs: audioProcessingBudgetMilliseconds) { report in
+        let report = await awaitFirstReport(from: engine, advancing: time, to: firstTimestamp) { report in
             if case .started = report {
                 return true
             }
@@ -693,10 +697,11 @@ struct AudioStartupReleaseTests {
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
         await engine.start()
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
+        let firstTimestamp: Int64 = 500_000
         for index in 0 ..< 8 {
-            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: 500_000 + Int64(index) * 100_000))
+            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: firstTimestamp + Int64(index) * 100_000))
         }
-        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") })
+        #expect(await time.waitUntil(advancingTo: firstTimestamp) { await output.recordedCalls.contains("startPrepared()") })
 
         let calls = await output.recordedCalls
         await engine.shutdown()
@@ -747,7 +752,7 @@ struct AudioStartupReleaseTests {
         #expect(await output.recordedCalls.contains("startPrepared()") == false)
         await time.releaseSleeps()
 
-        let report = await awaitFirstReport(from: engine, timeoutMs: audioProcessingBudgetMilliseconds) { report in
+        let report = await awaitFirstReport(from: engine, advancing: time, to: leadUs) { report in
             if case .started = report {
                 return true
             }
@@ -976,10 +981,11 @@ struct AudioStartupReleaseTests {
         await engine.start()
 
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
+        let firstTimestamp: Int64 = 500_000
         for index in 0 ..< 8 {
-            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: 500_000 + Int64(index) * 100_000))
+            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: firstTimestamp + Int64(index) * 100_000))
         }
-        let firstTerminalReport = await awaitFirstReport(from: engine, timeoutMs: audioProcessingBudgetMilliseconds) { report in
+        let firstTerminalReport = await awaitFirstReport(from: engine, advancing: time, to: firstTimestamp) { report in
             if case .started = report {
                 return true
             }
@@ -1022,10 +1028,11 @@ struct AudioStartupReleaseTests {
         await engine.start()
 
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
+        let firstTimestamp: Int64 = 500_000
         for index in 0 ..< 8 {
-            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: 500_000 + Int64(index) * 100_000))
+            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: firstTimestamp + Int64(index) * 100_000))
         }
-        let firstTerminalReport = await awaitFirstReport(from: engine, timeoutMs: audioProcessingBudgetMilliseconds) { report in
+        let firstTerminalReport = await awaitFirstReport(from: engine, advancing: time, to: firstTimestamp) { report in
             if case .started = report {
                 return true
             }
@@ -1095,12 +1102,13 @@ struct AudioStartupReleaseTests {
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
         await engine.commands.enqueue(.chunk(Data(repeating: 0xAA, count: 100), ts: 500_000))
         engine.commands.enqueue(.streamClear(roles: ["player"]))
+        let postClearTimestamp: Int64 = 900_000
         for index in 0 ..< 8 {
-            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: 900_000 + Int64(index) * 100_000))
+            await engine.commands.enqueue(.chunk(Data(repeating: UInt8(index), count: 100), ts: postClearTimestamp + Int64(index) * 100_000))
         }
         #expect(await waitUntil(timeout: audioProcessingBudget) { await engine.appliedCommandKinds().count(where: { $0 == .chunk }) == 9 })
         await time.releaseSleeps()
-        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") })
+        #expect(await time.waitUntil(advancingTo: postClearTimestamp) { await output.recordedCalls.contains("startPrepared()") })
 
         let calls = await output.recordedCalls
         await engine.shutdown()
@@ -1128,5 +1136,35 @@ struct AudioStartupReleaseTests {
             }
         )
         return try? result?.get()
+    }
+
+    /// Wait for the first report matching `predicate` while virtual time walks to `timestamp`.
+    /// Shuts the engine down and returns nil when the walk stalls or ends without a match.
+    private func awaitFirstReport(
+        from engine: AudioEngine,
+        advancing time: VirtualStartupClock,
+        to timestamp: Int64,
+        where predicate: @escaping @Sendable (EngineReport) -> Bool
+    ) async -> EngineReport? {
+        let observation = TestBox<DeadlineObservation<EngineReport?>>(.timedOut)
+        let consumer = Task {
+            for await report in engine.reports where predicate(report) {
+                await observation.set(.completed(report))
+                return
+            }
+            await observation.set(.completed(nil))
+        }
+        _ = await time.waitUntil(advancingTo: timestamp) {
+            if case .completed = await observation.value {
+                return true
+            }
+            return false
+        }
+        guard case let .completed(report) = await observation.value else {
+            consumer.cancel()
+            await engine.shutdown()
+            return nil
+        }
+        return report
     }
 }
