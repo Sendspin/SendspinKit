@@ -221,7 +221,8 @@ struct PairingWindowRuntimeTests {
         let reservation = try #require(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: false))
         #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
         var code = PairingCodeEmission(format: .digits, payload: "123456")
-        code.receipt = try #require(await runtime.beginDynamicRound(reservation))
+        let receipt = try #require(await runtime.beginDynamicRound(reservation))
+        code.receipt = receipt
         let snapshot = PairingAttemptSnapshot(id: reservation.attempt, peer: PairingPeer(id: "peer", name: "peer"), phase: .codeReady, code: code)
         if replace {
             _ = await runtime.open()
