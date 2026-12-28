@@ -52,6 +52,33 @@ final class VirtualStartupClock: Sendable {
         await gate.release()
     }
 
+    /// Poll `condition` while released sleeps walk virtual time toward stream `timestamp`.
+    /// `audioProcessingBudget` bounds each stretch in which virtual time stands still, so the
+    /// wait is not charged at once for scheduling every re-check sleep along the way.
+    func waitUntil(
+        advancingTo timestamp: Int64,
+        pollInterval: Duration = .milliseconds(10),
+        _ condition: @Sendable () async -> Bool
+    ) async -> Bool {
+        let wallClock = ContinuousClock()
+        let target = anchor + timestamp
+        var observed = now()
+        var deadline = wallClock.now + audioProcessingBudget
+        while true {
+            if await condition() {
+                return true
+            }
+            let current = now()
+            if current > observed, observed < target {
+                deadline = wallClock.now + audioProcessingBudget
+            } else if wallClock.now >= deadline {
+                return false
+            }
+            observed = current
+            try? await Task.sleep(for: pollInterval)
+        }
+    }
+
     private actor SleepGate {
         private var released = false
         private var waiters: [UUID: CheckedContinuation<Void, Never>] = [:]

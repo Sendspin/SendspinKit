@@ -425,9 +425,10 @@ struct AudioEngineTests {
         await engine.setPlaybackActivityEnabled(false)
         await engine.setPlaybackActivityEnabled(true)
         await output.setDecodeOutput(fresh, pcm: fresh)
-        engine.enqueueAudioChunk(data: fresh, timestamp: 2_000_000)
+        let freshTimestamp: Int64 = 2_000_000
+        engine.enqueueAudioChunk(data: fresh, timestamp: freshTimestamp)
         await time.releaseSleeps()
-        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.playedPCMData.contains(fresh) })
+        #expect(await time.waitUntil(advancingTo: freshTimestamp) { await output.playedPCMData.contains(fresh) })
         #expect(await output.playedPCMData == [fresh])
         await engine.shutdown()
     }
@@ -901,10 +902,11 @@ struct AudioEngineTests {
         await engine.start()
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
         await output.setDecodeOutput(sentinel, pcm: pcm)
-        await engine.commands.enqueue(.chunk(sentinel, ts: 1_000_000))
+        let sentinelTimestamp: Int64 = 1_000_000
+        await engine.commands.enqueue(.chunk(sentinel, ts: sentinelTimestamp))
 
         #expect(
-            await waitUntil(timeout: audioProcessingBudget) { await output.playedPCMData.contains(pcm) },
+            await time.waitUntil(advancingTo: sentinelTimestamp) { await output.playedPCMData.contains(pcm) },
             "startup buffering must deliver the first primed chunk"
         )
         let calls = await output.recordedCalls
@@ -1042,8 +1044,9 @@ struct AudioEngineTests {
         await engine.start()
         await engine.commands.enqueue(.streamStart(format, codecHeader: nil))
         await output.setDecodeOutput(first, pcm: Data([0xB4, 0x04]))
-        await engine.commands.enqueue(.chunk(first, ts: 1_000_000))
-        #expect(await waitUntil(timeout: audioProcessingBudget) { await output.recordedCalls.contains("startPrepared()") })
+        let firstTimestamp: Int64 = 1_000_000
+        await engine.commands.enqueue(.chunk(first, ts: firstTimestamp))
+        #expect(await time.waitUntil(advancingTo: firstTimestamp) { await output.recordedCalls.contains("startPrepared()") })
         let callsBeforeClear = await output.recordedCalls
 
         engine.commands.enqueue(.streamClear(roles: ["player"]))
