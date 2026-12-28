@@ -81,6 +81,40 @@ struct RehandshakeTests {
         return Session(client: client, server: server, store: store, pairingPsk: pairingPsk, runtime: runtime)
     }
 
+    @Test("Voluntary goodbye is encrypted with new keys while activation is pending")
+    func voluntaryGoodbyeAfterKeySwap() async throws {
+        let session = try await makePairableSession()
+        try await rehandshake(session.server, to: .sentinel)
+        let connection = try #require(await session.client.connection)
+        #expect(await connection.awaitingRehandshakeActivation)
+        await session.client.disconnect(reason: .userRequest)
+        let messages = await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString)
+        let goodbye = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: #require(messages.last))
+        #expect(goodbye.payload.reason == .userRequest)
+        #expect(messages.count == 1)
+    }
+
+    @Test("Voluntary goodbye queued behind the parked handshake reply is encrypted with new keys")
+    func voluntaryGoodbyeQueuedBehindReply() async throws {
+        let session = try await makePairableSession()
+        let client = session.client
+        let connection = try #require(await client.connection)
+        try #require(await waitUntil { await !connection.outboundInFlight })
+        await session.server.parkNextOutboundFrame()
+        try await session.server.beginRehandshake(to: .sentinel, pskCategoryOverride: nil, mintStaleFrame: false)
+        try #require(await waitUntil { await session.server.isOutboundFrameParked })
+        #expect(await !session.server.rehandshakeComplete)
+        let disconnecting = Task { await client.disconnect(reason: .userRequest) }
+        try #require(await waitUntil { await connection.outboundWaiters.count == 1 })
+        await session.server.releaseOutboundFrame()
+        await disconnecting.value
+        #expect(await session.server.rehandshakeComplete)
+        try #require(await waitUntil { await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).count == 1 })
+        let messages = await session.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString)
+        let goodbye = try JSONDecoder().decode(ClientGoodbyeMessage.self, from: #require(messages.last))
+        #expect(goodbye.payload.reason == .userRequest)
+    }
+
     /// Drive one re-handshake to the new-key activation boundary.
     private func rehandshake(
         _ server: MockNoiseServer,
@@ -453,8 +487,8 @@ struct RehandshakeTests {
         await transport.parkNextOutboundFrame()
         let first = Task { () -> Result<Void, Error> in
             do {
-                try await connection.send(clientMessage:
-                    OutboundTestMessage(
+                try await connection.send(
+                    clientMessage: OutboundTestMessage(
                         type: OutboundTestMessageType.padded,
                         note: String(repeating: "g", count: NoiseChannel.maxSinglePayload + 2_000)
                     )
@@ -558,7 +592,8 @@ struct RehandshakeTests {
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
         await connection.seedRehandshakeStreamState(format: format)
         let engine = await connection.audioEngine
-        let artworkValidity = await connection.artworkDeliveryValidity
+        let artworkPendingValidity = await connection.artworkPendingValidity
+        let artworkStreamValidity = await connection.artworkStreamValidity
         let visualizerValidity = await connection.visualizerFrameValidity
         await connection.clock.processServerTime(clientTransmitted: 0, serverReceived: 100, serverTransmitted: 100, clientReceived: 200)
         let clockBefore = try #require(await connection.clock.diagnosticSnapshot())
@@ -568,7 +603,8 @@ struct RehandshakeTests {
         #expect(await connection.announcedPlayerStream?.format == format)
         #expect(await connection.artworkTransfer?.data == Data([BinaryMessageType.audioChunk.rawValue]))
         #expect(await connection.artworkTransfer?.received == 1)
-        #expect(await connection.artworkDeliveryValidity === artworkValidity)
+        #expect(await connection.artworkPendingValidity.elementsEqual(artworkPendingValidity, by: ===))
+        #expect(await connection.artworkStreamValidity === artworkStreamValidity)
         #expect(await connection.visualizerFrameValidity === visualizerValidity)
         #expect(await connection.audioEngine === engine)
         #expect(await connection.pairingActivateCounter == 0)

@@ -179,8 +179,10 @@ No attempt or connection is required. Subscribe to `pairingEvents` before openin
 Cancel a window with `cancelPairingWindow(_:)` and its published window ID; cancel only an
 attempt with `cancelPairing(attemptID:)`. A stale ID never retargets newer state.
 The async `pairingWindow` snapshot survives disconnect and timed-out or cancelled attempts.
-Five failed static confirmations leave an exhausted window open; a replacement gesture resets
-its runtime counters. Expiry does not abort an already committed attempt.
+Five static attempts, each counted when its `server/pair-auth` arrives, or twenty dynamic rounds,
+each counted when it begins, leave an exhausted window open; a replacement gesture resets
+its runtime counters. Expiry does not abort an already committed attempt; its
+later dynamic rounds still count against the expired window's limit.
 
 Host acknowledgement promises that every server-driven surface and external queue has cleared.
 Internal output barriers are not yet implemented, so dynamic init remains fail-closed even after

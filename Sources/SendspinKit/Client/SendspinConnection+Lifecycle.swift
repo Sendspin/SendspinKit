@@ -281,6 +281,8 @@ extension SendspinConnection {
         pairingAttemptTask?.cancel()
         pairingWindowObserver?.cancel()
         pairingWindowObserver = nil
+        settingsObserver?.cancel()
+        settingsObserver = nil
         if let pairingTrustObserver {
             pairingTrust?.removeObserver(pairingTrustObserver)
             self.pairingTrustObserver = nil

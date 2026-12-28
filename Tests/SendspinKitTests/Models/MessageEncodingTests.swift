@@ -161,8 +161,10 @@ struct MessageEncodingTests {
 
     @Test
     func serverCommandIgnoresStaleStaticDelayField() throws {
-        let data = Data(#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":250,"static_delay_ms":125}}}"#
-            .utf8)
+        let data = Data(
+            #"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":250,"static_delay_ms":125}}}"#
+                .utf8
+        )
         let message = try JSONDecoder().decode(ServerCommandMessage.self, from: data)
         #expect(message.payload.player?.command == .setOutputDelay)
         #expect(message.payload.player?.outputDelayMs == 250)
@@ -335,8 +337,7 @@ struct MessageEncodingTests {
     // MARK: - server/state
 
     @Test
-    func serverState_decodesMetadataWithNullFieldsAsNull() throws {
-        // When the server sends explicit null, it means "clear this field"
+    func serverState_rejectsMetadataNullFields() throws {
         let json = """
         {
             "type": "server/state",
@@ -344,27 +345,20 @@ struct MessageEncodingTests {
                 "metadata": {
                     "timestamp": 12345678,
                     "title": null, "artist": null, "album": null,
-                    "album_artist": null, "artwork_url": null, "year": null,
+                    "album_artist": null, "year": null,
                     "track": null, "progress": null
                 }
             }
         }
         """
         let data = try #require(json.data(using: .utf8))
-        let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
-
-        let metadata = try #require(message.payload.metadata)
-        #expect(metadata.timestamp == 12_345_678)
-        // Explicit null should decode as .null (clear), not .absent (keep previous)
-        #expect(metadata.title.merge(previous: "old") == nil)
-        #expect(metadata.artist.merge(previous: "old") == nil)
-        #expect(metadata.album.merge(previous: "old") == nil)
-        #expect(metadata.year.merge(previous: 2_024) == nil)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ServerStateMessage.self, from: data)
+        }
     }
 
     @Test
     func serverState_decodesMetadataWithAbsentFieldsAsAbsent() throws {
-        // When a field is absent from JSON, it means "no change" — keep previous value
         let json = """
         {"type": "server/state", "payload": {"metadata": {"timestamp": 12345678, "title": "New Song"}}}
         """
@@ -373,14 +367,11 @@ struct MessageEncodingTests {
 
         let metadata = try #require(message.payload.metadata)
         #expect(metadata.timestamp == 12_345_678)
-        // Present field should have the value
-        #expect(metadata.title.merge(previous: "old") == "New Song")
-        // Absent fields should preserve previous values
-        #expect(metadata.artist.merge(previous: "Previous Artist") == "Previous Artist")
-        #expect(metadata.album.merge(previous: "Previous Album") == "Previous Album")
-        #expect(metadata.year.merge(previous: 2_024) == 2_024)
-        // Absent with no previous should remain nil
-        #expect(metadata.track.merge(previous: nil) == nil)
+        #expect(metadata.title == "New Song")
+        #expect(metadata.artist == nil)
+        #expect(metadata.album == nil)
+        #expect(metadata.year == nil)
+        #expect(metadata.track == nil)
     }
 
     @Test
@@ -392,7 +383,6 @@ struct MessageEncodingTests {
                 "color": {
                     "timestamp": 12345678,
                     "background_dark": [12, 34, 56],
-                    "background_light": null,
                     "primary": [255, 128, 0]
                 }
             }
@@ -400,13 +390,13 @@ struct MessageEncodingTests {
         """
         let data = try #require(json.data(using: .utf8))
         let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
-        let color = try #require(message.payload.color.merge(previous: nil))
+        let color = try #require(message.payload.color)
 
         #expect(color.timestamp == 12_345_678)
-        #expect(color.backgroundDark.merge(previous: nil) == SendspinColor(red: 12, green: 34, blue: 56))
-        #expect(color.backgroundLight.merge(previous: SendspinColor(red: 1, green: 2, blue: 3)) == nil)
-        #expect(color.primary.merge(previous: nil) == SendspinColor(red: 255, green: 128, blue: 0))
-        #expect(color.accent.merge(previous: SendspinColor(red: 4, green: 5, blue: 6)) == SendspinColor(red: 4, green: 5, blue: 6))
+        #expect(color.backgroundDark == SendspinColor(red: 12, green: 34, blue: 56))
+        #expect(color.backgroundLight == nil)
+        #expect(color.primary == SendspinColor(red: 255, green: 128, blue: 0))
+        #expect(color.accent == nil)
     }
 
     @Test(arguments: [
@@ -437,8 +427,8 @@ struct MessageEncodingTests {
         """
         let data = try #require(json.data(using: .utf8))
         let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
-        let color = try #require(message.payload.color.merge(previous: nil))
-        #expect(color.primary.merge(previous: nil) == SendspinColor(red: 0, green: 0, blue: 0))
+        let color = try #require(message.payload.color)
+        #expect(color.primary == SendspinColor(red: 0, green: 0, blue: 0))
     }
 
     @Test
@@ -457,11 +447,10 @@ struct MessageEncodingTests {
         let message = ServerStateMessage(payload: ServerStatePayload(
             color: ServerColorState(
                 timestamp: 42,
-                backgroundLight: .value(SendspinColor(red: 4, green: 5, blue: 6)),
-                primary: .value(SendspinColor(red: 1, green: 2, blue: 3)),
-                accent: .null,
-                onDark: .value(SendspinColor(red: 7, green: 8, blue: 9)),
-                onLight: .value(SendspinColor(red: 10, green: 11, blue: 12))
+                backgroundLight: SendspinColor(red: 4, green: 5, blue: 6),
+                primary: SendspinColor(red: 1, green: 2, blue: 3),
+                onDark: SendspinColor(red: 7, green: 8, blue: 9),
+                onLight: SendspinColor(red: 10, green: 11, blue: 12)
             )
         ))
         let data = try JSONEncoder().encode(message)
@@ -470,7 +459,7 @@ struct MessageEncodingTests {
         #expect(json.contains("\"timestamp\":42"))
         #expect(json.contains("\"background_light\":[4,5,6]"))
         #expect(json.contains("\"primary\":[1,2,3]"))
-        #expect(json.contains("\"accent\":null"))
+        #expect(!json.contains("accent"))
         #expect(json.contains("\"on_dark\":[7,8,9]"))
         #expect(json.contains("\"on_light\":[10,11,12]"))
         #expect(!json.contains("background_dark"))
@@ -482,8 +471,9 @@ struct MessageEncodingTests {
         {"type": "server/state", "payload": {"color": null}}
         """
         let data = try #require(json.data(using: .utf8))
-        let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
-        #expect(message.payload.color == .null)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ServerStateMessage.self, from: data)
+        }
     }
 
     @Test
@@ -507,7 +497,7 @@ struct MessageEncodingTests {
         let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
 
         let metadata = try #require(message.payload.metadata)
-        let progress = try #require(metadata.progress.merge(previous: nil))
+        let progress = try #require(metadata.progress)
         #expect(progress.trackProgress == 12_000)
         #expect(progress.trackDuration == 180_000)
         #expect(progress.playbackSpeed == 1_000)
@@ -583,12 +573,12 @@ struct MessageEncodingTests {
         let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
 
         let controller = try #require(message.payload.controller)
-        #expect(controller.supportedCommands?.contains(.play) == true)
-        #expect(controller.supportedCommands?.contains(.pause) == true)
-        #expect(controller.supportedCommands?.contains(.previous) == true)
-        #expect(controller.supportedCommands?.contains(.next) == true)
-        #expect(controller.supportedCommands?.contains(.seekRelative) == true)
-        #expect(controller.supportedCommands?.contains(.seek) == true)
+        #expect(controller.supportedCommands.contains(.play) == true)
+        #expect(controller.supportedCommands.contains(.pause) == true)
+        #expect(controller.supportedCommands.contains(.previous) == true)
+        #expect(controller.supportedCommands.contains(.next) == true)
+        #expect(controller.supportedCommands.contains(.seekRelative) == true)
+        #expect(controller.supportedCommands.contains(.seek) == true)
         #expect(controller.seekMaxMs == 312_000)
     }
 
@@ -605,11 +595,9 @@ struct MessageEncodingTests {
         }
         """
         let data = try #require(json.data(using: .utf8))
-        let message = try JSONDecoder().decode(ServerStateMessage.self, from: data)
-
-        let controller = try #require(message.payload.controller)
-        #expect(controller.seekMaxMsDelta == .null)
-        #expect(controller.seekMaxMs == nil)
+        #expect(throws: DecodingError.self) {
+            try JSONDecoder().decode(ServerStateMessage.self, from: data)
+        }
     }
 
     @Test
@@ -752,7 +740,11 @@ struct MessageEncodingTests {
                     "future_metadata_field": null
                 },
                 "controller": {
+                    "supported_commands": [],
                     "volume": 50,
+                    "muted": false,
+                    "repeat": "off",
+                    "shuffle": false,
                     "future_controller_field": {"mode": "later"}
                 },
                 "future_state_field": "ignored"
@@ -762,8 +754,8 @@ struct MessageEncodingTests {
         let serverStateData = try #require(serverStateJSON.data(using: .utf8))
         let serverState = try decoder.decode(ServerStateMessage.self, from: serverStateData)
         let metadata = try #require(serverState.payload.metadata)
-        let progress = try #require(metadata.progress.merge(previous: nil))
-        #expect(metadata.title.merge(previous: nil) == "New Song")
+        let progress = try #require(metadata.progress)
+        #expect(metadata.title == "New Song")
         #expect(progress.trackProgress == 12_000)
         #expect(progress.trackDuration == 180_000)
         #expect(progress.playbackSpeed == 1_000)

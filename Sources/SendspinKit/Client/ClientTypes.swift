@@ -119,22 +119,21 @@ public struct AudioChunk: Sendable, Equatable {
     }
 }
 
-/// Artwork bytes received for one artwork stream channel.
+/// One encoded image, or a clear, for one artwork stream channel.
 public struct ArtworkData: Sendable, Equatable {
-    /// Artwork channel index from the binary message type.
+    /// Index of the artwork channel this image arrived on, or that this clear empties.
     public let channel: Int
-    /// Raw artwork payload bytes after the Sendspin binary header.
+    /// The complete encoded image, reassembled from the transfer's parts.
     ///
-    /// Per the Sendspin spec, an empty payload is an explicit clear signal for
-    /// ``channel``: the binary frame contains only the message type byte and
-    /// timestamp, with no image data.
+    /// Empty when the channel's image is cleared: the server announced an image of size 0,
+    /// or a `stream/start` stopped streaming ``channel``.
     public let data: Data
     /// Whether this payload clears the currently displayed artwork for ``channel``.
     public var clearsArtwork: Bool {
         data.isEmpty
     }
 
-    /// Local absolute display time in microseconds, or `nil` when clock sync is not ready.
+    /// Local absolute time in microseconds at which the image, or the clear, takes effect.
     public let localDisplayTime: Int64?
     var presentationValidity: SessionValidityToken?
 
@@ -380,7 +379,9 @@ public enum PairingAttemptPhase: Sendable, Equatable {
     case codeReady
     case authenticating
     case succeeded
-    case ended(PairAbortReason)
+    /// The `pair/abort` wire reason. A received reason may be one this client does not
+    /// recognise; it arrives with control characters removed.
+    case ended(String)
 }
 
 /// Immutable UI projection of a connection-owned pairing attempt.
@@ -413,9 +414,9 @@ public enum ClientEvent: Sendable, Equatable {
     case streamStarted(AudioFormatSpec)
     /// Format changed mid-stream after the server applies a client format preference.
     case streamFormatChanged(AudioFormatSpec)
-    /// One or more streams end through `stream/end` or active-role removal.
-    /// Consumers clear output for those roles. `roles` contains the ended roles, or
-    /// `nil` if all active streams ended (matching the wire format's semantics).
+    /// Streams ended by `stream/end` or active-role removal; `roles` is `nil` when every active stream
+    /// ended. Consumers clear output for those roles. The visualizer role also ends when its stream
+    /// configuration is discarded, and frames buffered before that stay valid and readable.
     case streamEnded(roles: [String]?)
     /// Server sent `stream/clear` — buffers have been flushed without ending
     /// the stream. Typically sent during a seek operation. Consumers should
@@ -535,7 +536,7 @@ public struct PlaybackProgress: Sendable, Hashable {
 /// via ``ClientEvent/metadataReceived(_:)``.
 public struct TrackMetadata: Sendable, Hashable {
     static let empty = TrackMetadata(
-        title: nil, artist: nil, album: nil, albumArtist: nil, track: nil, year: nil, artworkURL: nil, progress: nil
+        title: nil, artist: nil, album: nil, albumArtist: nil, track: nil, year: nil, progress: nil
     )
 
     public let title: String?
@@ -544,9 +545,6 @@ public struct TrackMetadata: Sendable, Hashable {
     public let albumArtist: String?
     public let track: Int?
     public let year: Int?
-    /// URL to artwork image as provided by the server. Useful for forwarding
-    /// metadata to external systems or for clients that fetch images themselves.
-    public let artworkURL: String?
     public let progress: PlaybackProgress?
 }
 
@@ -594,7 +592,8 @@ public struct SendspinColor: Codable, Sendable, Hashable {
 public struct ColorState: Sendable, Hashable {
     /// Raw server clock time in microseconds for when these colors are valid.
     public let serverTimestamp: Int64
-    /// Local absolute display time in microseconds, or `nil` when clock sync was not ready.
+    /// `serverTimestamp` on the local clock in microseconds, from the current clock estimate. The first
+    /// state after the role becomes active applies on receipt, so this can lie in the future.
     public let localDisplayTime: Int64?
     public let backgroundDark: SendspinColor?
     public let backgroundLight: SendspinColor?

@@ -188,7 +188,8 @@ enum NoiseSessionEstablisher {
         } catch let error as NoiseError {
             throw HandshakeError.noise(error)
         }
-        guard let inner = try? JSONDecoder().decode(NoiseMessage1Payload.self, from: message1Payload) else {
+        guard (try? JSONWireStructure.validate(message1Payload)) != nil,
+              let inner = try? JSONDecoder().decode(NoiseMessage1Payload.self, from: message1Payload) else {
             throw HandshakeError.malformed
         }
 

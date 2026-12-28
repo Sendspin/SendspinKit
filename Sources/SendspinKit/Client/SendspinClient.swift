@@ -8,7 +8,8 @@ import os
 public final class SendspinClient {
     // Configuration
     let identity: SendspinIdentity
-    let name: String
+    public var name: String { settingsRuntime.snapshot.name }
+    let settingsRuntime: ClientSettingsRuntime
     var unpairedAccessEnabled: Bool
     @ObservationIgnored var ownedDevice: SendspinDevice?
     @ObservationIgnored var pairingWindowRuntime = PairingWindowRuntime()
@@ -109,8 +110,9 @@ public final class SendspinClient {
         PlaybackStatus(group: currentGroup, metadata: currentMetadata, isPlayerStreamActive: playerStreamActive)
     }
 
-    /// Codec header for the current stream (e.g. FLAC streaminfo), if any.
-    /// Set when `stream/start` carries a `codec_header` field; cleared on `stream/end`.
+    /// The current FLAC stream's header as the decoder receives it: the validated `codec_header`
+    /// with its last-metadata-block flag set, which can differ from the bytes the server sent.
+    /// `nil` for other codecs and after `stream/end`.
     public private(set) var currentCodecHeader: Data?
 
     /// Most recently observed audio-output capability.
@@ -240,8 +242,31 @@ public final class SendspinClient {
     let artworkContinuation: AsyncStream<ArtworkData>.Continuation
     /// Artwork bytes from the artwork data stream.
     public let artwork: AsyncStream<ArtworkData>
-    /// Most recent artwork payload received from the artwork data stream.
+    /// Most recent image from the artwork data stream, on whichever channel delivered it.
+    /// Clearing a channel empties this only while it holds that channel's image.
     public private(set) var currentArtwork: ArtworkData?
+    /// The session and artwork stream that delivered `currentArtwork`.
+    @ObservationIgnored private var currentArtworkSource: (session: SessionValidityToken, stream: SessionValidityToken)?
+
+    private func applyDeliveredArtwork(_ delivery: ArtworkDelivery, order: ArtworkDeliveryOrder, session: SessionValidityToken) {
+        switch order.change(for: delivery, shownChannel: currentArtwork?.channel) {
+        case .show:
+            currentArtwork = delivery.artwork
+            currentArtworkSource = (session: session, stream: delivery.streamValidity)
+        case .clear:
+            currentArtwork = nil
+        case .none:
+            break
+        }
+    }
+
+    /// Applies the primary session's artwork stream end or role removal. An image stays only when
+    /// that session's newer stream delivered it; a parked session's tokens stay valid, so the
+    /// session is matched by identity.
+    private func clearArtworkOfEndedStream() {
+        if let source = currentArtworkSource, source.session === sessionValidity, source.stream.isValid { return }
+        currentArtwork = nil
+    }
 
     let visualizerFrameMailbox: VisualizerFrameMailbox
     /// Acquire the single app-facing visualizer frame subscription.
@@ -326,7 +351,7 @@ public final class SendspinClient {
         self.identity = identity
         try WireValidation.localDisplay(name: name, deviceInfo: deviceInfo)
         guard orderedRoles.allSatisfy(\.isValid) else { throw .invalidClientHello }
-        self.name = name
+        settingsRuntime = ClientSettingsRuntime(name: name)
         self.unpairedAccessEnabled = pairing?.unpairedAccessEnabled ?? unpairedAccessEnabled
         self.roles = orderedRoles
         self.roleSet = roleSet
@@ -376,6 +401,7 @@ public final class SendspinClient {
     }
 
     isolated deinit {
+        settingsRuntime.finish()
         audioOutputCapabilityTask?.cancel()
         let capabilityProvider = audioOutputCapabilityProvider
         Task { await capabilityProvider.stopMonitoring() }
@@ -624,6 +650,7 @@ public final class SendspinClient {
                     clientHello: hello,
                     supportedRoles: roleSet,
                     unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
+                    settingsRuntime: settingsRuntime,
                     pairingStore: pairingConfiguration?.store
                 ),
                 phaseTimeout: handshakeTimeout, activationSleep: activationSleep
@@ -714,6 +741,7 @@ public final class SendspinClient {
                         clientHello: hello,
                         supportedRoles: roleSet,
                         unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
+                        settingsRuntime: settingsRuntime,
                         pairingStore: pairingConfiguration?.store
                     ),
                     phaseTimeout: handshakeTimeout, activationSleep: activationSleep
@@ -863,14 +891,16 @@ public final class SendspinClient {
         let observerWillApply = artworkObserverWillApply
         let observerDidApply = artworkObserverDidApply
         let observerWillLockSession = artworkObserverWillLockSession
-        let deliveryArtworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void) = { [weak self] artwork, deliveryValidity in
+        // One per connection, so a promoted connection's delivery numbering never meets another's.
+        let artworkOrder = ArtworkDeliveryOrder()
+        let deliveryArtworkObserver: (@Sendable (ArtworkDelivery) -> Void) = { [weak self] delivery in
             Task { @MainActor [weak self] in
                 await observerWillApply?()
-                deliveryValidity.performIfValid {
-                    observerWillLockSession?(artwork)
+                delivery.streamValidity.performIfValid {
+                    observerWillLockSession?(delivery.artwork)
                     validity.performIfValid {
-                        artwork.presentationValidity?.performIfValid {
-                            self?.currentArtwork = artwork.clearsArtwork ? nil : artwork
+                        delivery.artwork.presentationValidity?.performIfValid {
+                            self?.applyDeliveredArtwork(delivery, order: artworkOrder, session: validity)
                         }
                     }
                 }
@@ -946,6 +976,7 @@ public final class SendspinClient {
 
         let outcomeServerId = outcome.serverId
         let outcomeActivities = outcome.activities
+        let outcomePairingActivationCount = outcome.pairingActivationCount
         let outcomePairing = outcome.pairing
         let outcomeServerName = outcome.serverName
         let outcomeServerLanguages = outcome.serverLanguages
@@ -975,9 +1006,11 @@ public final class SendspinClient {
             serverLanguages: outcomeServerLanguages,
             activities: outcomeActivities,
             activeRoles: outcomeActiveRoles,
+            pairingActivationCount: outcomePairingActivationCount,
             pskCategory: outcomeCategory,
             matchedPskId: outcomePskId,
             pairingStore: pairingConfiguration?.store,
+            settingsRuntime: settingsRuntime,
             pairingProtectionLease: outcomeProtectionLease,
             pairingConfigurationRuntime: pairingConfiguration?.runtime,
             pairingAttemptTimeout: pairingAttemptTimeout,
@@ -1299,6 +1332,7 @@ public final class SendspinClient {
     }
 
     private func finishClose() {
+        settingsRuntime.finish()
         if let ownedDevice, let deviceLease {
             try? ownedDevice.release(deviceLease)
         }
@@ -1537,7 +1571,7 @@ public final class SendspinClient {
             }
             if roles == nil || roles?.contains(StreamRole.artwork.rawValue) == true {
                 artworkStreamActive = false
-                currentArtwork = nil
+                clearArtworkOfEndedStream()
             }
             if roles == nil || roles?.contains(StreamRole.visualizer.rawValue) == true {
                 currentVisualizerStreamConfiguration = nil
@@ -1556,7 +1590,7 @@ public final class SendspinClient {
 
         case let .serverActivated(activities, activeRoles):
             if !activeRoles.contains(.artworkV1) {
-                currentArtwork = nil
+                clearArtworkOfEndedStream()
             }
             currentActivities = activities
 

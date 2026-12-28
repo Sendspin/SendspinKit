@@ -55,8 +55,9 @@ struct ServerActivatePayload: Codable, Equatable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         activities = try container.decode([Activity].self, forKey: .activities)
-        activeRoles = try container.decodeIfPresent([VersionedRole].self, forKey: .activeRoles)
-        pairing = try container.decodeIfPresent(PairingDirective.self, forKey: .pairing)
+        activeRoles = try container.decodeOptional([VersionedRole].self, forKey: .activeRoles)
+        pairing = activities.contains(.pairing)
+            ? try container.decodeOptional(PairingDirective.self, forKey: .pairing) : nil
     }
 }
 

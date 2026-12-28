@@ -13,12 +13,12 @@ struct SessionStateResetTests {
     }
 
     private func serverStateMetadataJSON(
-        title: Nullable<String> = .absent,
-        album: Nullable<String> = .absent,
-        progress: Nullable<MetadataProgress> = .absent
+        title: String? = nil,
+        album: String? = nil,
+        progress: MetadataProgress? = nil
     ) throws -> String {
         let message = ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(title: title, album: album, progress: progress)
+            metadata: ServerMetadataState(timestamp: 0, title: title, album: album, progress: progress)
         ))
         return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
     }
@@ -31,11 +31,11 @@ struct SessionStateResetTests {
         shuffle: Bool? = nil
     ) throws -> String {
         let controller = ServerControllerState(
-            supportedCommands: supportedCommands,
-            volume: volume,
-            muted: muted,
-            repeat: repeatMode,
-            shuffle: shuffle
+            supportedCommands: supportedCommands ?? [],
+            volume: volume ?? 100,
+            muted: muted ?? false,
+            repeat: repeatMode ?? .off,
+            shuffle: shuffle ?? false
         )
         let message = ServerStateMessage(payload: ServerStatePayload(controller: controller))
         return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
@@ -88,8 +88,8 @@ struct SessionStateResetTests {
 
         let initialColorJSON = try serverStateColorJSON(ServerColorState(
             timestamp: 1,
-            backgroundDark: .value(initial),
-            primary: .value(accent)
+            backgroundDark: initial,
+            primary: accent
         ))
         await mock.injectText(initialColorJSON)
         #expect(await waitUntil { await MainActor.run { client.currentColorState?.serverTimestamp == 1 } })
@@ -97,8 +97,8 @@ struct SessionStateResetTests {
 
         let deltaColorJSON = try serverStateColorJSON(ServerColorState(
             timestamp: 2,
-            backgroundDark: .absent,
-            primary: .null
+            backgroundDark: nil,
+            primary: nil
         ))
         await mock.injectText(deltaColorJSON)
         let result = await observeTask(observed, timeout: .seconds(3))
@@ -125,12 +125,12 @@ struct SessionStateResetTests {
 
         try await mock1.injectText(serverStateColorJSON(ServerColorState(
             timestamp: 1,
-            backgroundDark: .value(oldColor),
-            backgroundLight: .value(oldColor),
-            primary: .value(oldColor),
-            accent: .value(oldColor),
-            onDark: .value(oldColor),
-            onLight: .value(oldColor)
+            backgroundDark: oldColor,
+            backgroundLight: oldColor,
+            primary: oldColor,
+            accent: oldColor,
+            onDark: oldColor,
+            onLight: oldColor
         )))
         let gotOld = await waitUntil {
             await MainActor.run {
@@ -151,12 +151,12 @@ struct SessionStateResetTests {
         let newColor = SendspinColor(red: 1, green: 2, blue: 3)
         try await mock2.injectText(serverStateColorJSON(ServerColorState(
             timestamp: 2,
-            backgroundDark: .absent,
-            backgroundLight: .absent,
-            primary: .value(newColor),
-            accent: .absent,
-            onDark: .absent,
-            onLight: .absent
+            backgroundDark: nil,
+            backgroundLight: nil,
+            primary: newColor,
+            accent: nil,
+            onDark: nil,
+            onLight: nil
         )))
         let gotNew = await waitUntil {
             await MainActor.run { client.currentColorState?.primary == newColor }
@@ -175,11 +175,11 @@ struct SessionStateResetTests {
 
         try await mock.injectText(serverStateColorJSON(ServerColorState(
             timestamp: 1,
-            primary: .value(color)
+            primary: color
         )))
         #expect(await waitUntil { await MainActor.run { client.currentColorState?.primary == color } })
 
-        try await mock.injectText(serverStateMetadataJSON(title: .value("Track")))
+        try await mock.injectText(serverStateMetadataJSON(title: "Track"))
         #expect(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Track" } })
         #expect(client.currentColorState?.primary == color)
 
@@ -187,22 +187,19 @@ struct SessionStateResetTests {
     }
 
     @Test
-    func colorStateClearsWhenServerSendsWholeRoleNull() async throws {
+    func colorRoleNullDisconnects() async throws {
         let client = try makeTestClient(roles: [.colorV1])
         let mock = try await connectClient(client, activeRoles: [.colorV1])
         let color = SendspinColor(red: 10, green: 20, blue: 30)
 
         try await mock.injectText(serverStateColorJSON(ServerColorState(
             timestamp: 1,
-            primary: .value(color)
+            primary: color
         )))
         #expect(await waitUntil { await MainActor.run { client.currentColorState?.primary == color } })
 
-        let clear = ServerStateMessage(payload: ServerStatePayload(colorDelta: .null))
-        let clearJSON = try #require(String(data: JSONEncoder().encode(clear), encoding: .utf8))
-        await mock.injectText(clearJSON)
-
-        #expect(await waitUntil { await MainActor.run { client.currentColorState == nil } })
+        await mock.injectText(#"{"type":"server/state","payload":{"color":null}}"#)
+        #expect(await waitUntil { await MainActor.run { client.connectionState == .disconnected } })
         await client.disconnect()
     }
 
@@ -211,7 +208,7 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock1 = try await connectClient(client)
 
-        try await mock1.injectText(serverStateMetadataJSON(title: .value("Old Track")))
+        try await mock1.injectText(serverStateMetadataJSON(title: "Old Track"))
         let gotOld = await waitUntil { await MainActor.run { client.currentMetadata?.title == "Old Track" } }
         #expect(gotOld)
 
@@ -220,7 +217,7 @@ struct SessionStateResetTests {
         // Reconnect to a server whose first delta omits the title (absent = keep
         // previous). On a clean session there is no previous, so title stays nil.
         let mock2 = try await connectClient(client)
-        try await mock2.injectText(serverStateMetadataJSON(album: .value("New Album")))
+        try await mock2.injectText(serverStateMetadataJSON(album: "New Album"))
         let gotNew = await waitUntil { await MainActor.run { client.currentMetadata?.album == "New Album" } }
         #expect(gotNew)
 
@@ -243,14 +240,14 @@ struct SessionStateResetTests {
 
         await loseConnection(client, mock1)
 
-        // New server sends only a repeat-mode delta; volume and commands are absent.
+        // The new server supplies a fresh complete controller snapshot.
         let mock2 = try await connectClient(client)
         try await mock2.injectText(serverStateControllerJSON(repeat: .all))
         let gotNew = await waitUntil { await MainActor.run { client.currentControllerState?.repeatMode == .all } }
         #expect(gotNew)
 
         let state = try #require(client.currentControllerState)
-        #expect(state.volume == 0, "Stale controller volume must not survive a reconnect")
+        #expect(state.volume == 100, "Stale controller volume must not survive a reconnect")
         #expect(state.supportedCommands.isEmpty, "Stale supported commands must not survive a reconnect")
 
         await client.disconnect()
@@ -264,8 +261,8 @@ struct SessionStateResetTests {
         let mock = try await connectClient(client)
 
         try await mock.injectText(serverStateMetadataJSON(
-            title: .value("Song A"),
-            album: .value("Album A")
+            title: "Song A",
+            album: "Album A"
         ))
         let gotInitial = await waitUntil {
             await MainActor.run {
@@ -274,7 +271,7 @@ struct SessionStateResetTests {
         }
         #expect(gotInitial)
 
-        try await mock.injectText(serverStateMetadataJSON(title: .value("Song B")))
+        try await mock.injectText(serverStateMetadataJSON(title: "Song B"))
         let replaced = await waitUntil {
             await MainActor.run {
                 client.currentMetadata?.title == "Song B" && client.currentMetadata?.album == nil
@@ -282,11 +279,11 @@ struct SessionStateResetTests {
         }
         #expect(replaced, "A present metadata object replaces omitted fields")
 
-        try await mock.injectText(serverStateMetadataJSON(progress: .value(MetadataProgress(
+        try await mock.injectText(serverStateMetadataJSON(progress: MetadataProgress(
             trackProgress: 32_000, trackDuration: 312_000, playbackSpeed: 1_000
-        ))))
+        )))
         #expect(await waitUntil { await MainActor.run { client.currentMetadata?.progress != nil } })
-        try await mock.injectText(serverStateMetadataJSON(title: .value("Song C")))
+        try await mock.injectText(serverStateMetadataJSON(title: "Song C"))
         let clearedProgress = await waitUntil {
             await MainActor.run {
                 client.currentMetadata?.title == "Song C" && client.currentMetadata?.progress == nil
@@ -294,7 +291,7 @@ struct SessionStateResetTests {
         }
         #expect(clearedProgress, "Omitting progress in a present metadata object clears position")
 
-        try await mock.injectText(serverStateMetadataJSON(album: .null))
+        try await mock.injectText(serverStateMetadataJSON(album: nil))
         let clearedAlbum = await waitUntil {
             await MainActor.run {
                 client.currentMetadata?.title == nil && client.currentMetadata?.album == nil
@@ -385,7 +382,7 @@ struct SessionStateResetTests {
         #expect(gotPlaying)
 
         try await mock.injectText(serverStateMetadataJSON(
-            progress: .value(MetadataProgress(trackProgress: 10_000, trackDuration: 120_000, playbackSpeed: 0))
+            progress: MetadataProgress(trackProgress: 10_000, trackDuration: 120_000, playbackSpeed: 0)
         ))
         let gotPaused = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .paused } }
         #expect(gotPaused)
@@ -412,7 +409,7 @@ struct SessionStateResetTests {
             playbackState: .stopped
         ))
         try await mock.injectText(serverStateMetadataJSON(
-            progress: .value(MetadataProgress(trackProgress: 32_000, trackDuration: 312_000, playbackSpeed: 0))
+            progress: MetadataProgress(trackProgress: 32_000, trackDuration: 312_000, playbackSpeed: 0)
         ))
         let gotStopped = await waitUntil { await MainActor.run { client.currentPlaybackStatus == .stopped } }
         #expect(gotStopped)
@@ -437,7 +434,7 @@ struct SessionStateResetTests {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
 
-        try await mock.injectText(serverStateMetadataJSON(title: .value("Now Playing")))
+        try await mock.injectText(serverStateMetadataJSON(title: "Now Playing"))
         let got = await waitUntil { await MainActor.run { client.currentMetadata?.title == "Now Playing" } }
         #expect(got)
 
@@ -461,7 +458,7 @@ struct SessionStateResetTests {
         let mockA = try await connectClient(client)
 
         // Start playback on connection A to set up state
-        try await mockA.injectText(serverStateMetadataJSON(title: .value("Track A")))
+        try await mockA.injectText(serverStateMetadataJSON(title: "Track A"))
         let gotA = await waitUntil { await MainActor.run { client.currentMetadata?.title == "Track A" } }
         #expect(gotA, "Metadata should be received on connection A")
 
@@ -482,7 +479,7 @@ struct SessionStateResetTests {
         #expect(client.currentServerId == admittedServerId, "Must be connected to server B")
 
         // Inject new metadata on B (this proves B is the active connection)
-        try await mockB.injectText(serverStateMetadataJSON(title: .value("Track B")))
+        try await mockB.injectText(serverStateMetadataJSON(title: "Track B"))
         let gotB = await waitUntil { await MainActor.run { client.currentMetadata?.title == "Track B" } }
         #expect(gotB, "Track B metadata should be received on new connection")
 

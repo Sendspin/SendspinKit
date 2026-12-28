@@ -6,10 +6,6 @@ import Foundation
 /// like calling methods while disconnected. ``StreamingError`` represents conditions
 /// where the connection is alive but playback cannot proceed.
 public enum StreamingError: SendspinError, Hashable, LocalizedError, CustomDebugStringConvertible {
-    /// Server sent a codec this client doesn't support
-    case unsupportedCodec(String)
-    /// Server sent audio format parameters that don't pass validation
-    case invalidFormat(String)
     /// AudioQueue failed to start (e.g. no audio device available)
     case audioStartFailed(String)
     /// The server-selected format violates the session's output-format policy.
@@ -17,10 +13,6 @@ public enum StreamingError: SendspinError, Hashable, LocalizedError, CustomDebug
 
     public var errorDescription: String? {
         switch self {
-        case let .unsupportedCodec(codec):
-            "Unsupported codec: \(codec)"
-        case let .invalidFormat(reason):
-            "Invalid audio format: \(reason)"
         case let .audioStartFailed(reason):
             "Failed to start audio: \(reason)"
         case let .outputFormat(error):
@@ -30,10 +22,6 @@ public enum StreamingError: SendspinError, Hashable, LocalizedError, CustomDebug
 
     public var debugDescription: String {
         switch self {
-        case let .unsupportedCodec(codec):
-            "StreamingError.unsupportedCodec(\(codec))"
-        case let .invalidFormat(reason):
-            "StreamingError.invalidFormat(\(reason))"
         case let .audioStartFailed(reason):
             "StreamingError.audioStartFailed(\(reason))"
         case let .outputFormat(error):

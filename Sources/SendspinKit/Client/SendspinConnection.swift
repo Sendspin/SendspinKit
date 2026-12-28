@@ -112,7 +112,10 @@ actor SendspinConnection {
     var visualizerTimestampFloor: Int64?
     var artworkStateSent = false
     var artworkStreamChannels: [StreamArtworkChannelConfig] = []
-    var artworkDeliveryValidity = SessionValidityToken()
+    /// One token per artwork channel; replacing a channel's token discards only that channel's undelivered image.
+    var artworkPendingValidity = (0 ..< WireValidation.maximumArtworkChannels).map { _ in SessionValidityToken() }
+    /// Travels with every delivered image and clear; replaced only when the artwork stream ends or the role is removed.
+    var artworkStreamValidity = SessionValidityToken()
     var artworkTransfer: ArtworkTransfer?
     var artworkPending: [Int: ScheduledArtwork] = [:]
     var artworkScheduleTasks: [Int: Task<Void, Never>] = [:]
@@ -208,8 +211,12 @@ actor SendspinConnection {
     /// Set synchronously when an admitted pairing activation starts setup. It
     /// covers the suspension before a concrete PSK/code attempt is installed.
     var pairingAttemptActive = false
-    /// Identity is created at pairing admission, before any awaited setup work.
+    /// Identity exists before any awaited setup work: created at pairing admission, or
+    /// preallocated at construction for a session that can begin pairing.
     var pairingAttemptID: PairingAttemptID?
+    /// The admitting activation's pairing index, non-nil for every admitted attempt. Its client
+    /// messages carry this value; `pairingActivateCounter` may already count a later activation.
+    var pairingAttemptIndex: UInt32?
     var pairingAttemptPeer: PairingPeer?
     var initialPairingActivation: PairingDirective?
     var pendingPairingPsk: Psk?
@@ -224,8 +231,8 @@ actor SendspinConnection {
         var prs: Data?
         var emission: PairingCodeEmission?
         /// The attempt-local round fed into the CPace sid: 1 on the first validated
-        /// server/pair-init, incremented once per round. The device store owns the
-        /// 20-round budget and charges each valid round immediately before emission.
+        /// server/pair-init, incremented once per round. The authorizing pairing
+        /// window owns the round limit and counts each round when it begins.
         var round: UInt32
         var sid: Data?
         var pairInitSent: Bool
@@ -251,12 +258,14 @@ actor SendspinConnection {
     var discardingPairingMessages = false
 
     /// Last metadata state applied from the current complete server/state role object.
+    /// `nil` until the first object since the role became active, which applies whatever its timestamp.
     var currentMetadata: TrackMetadata?
 
     /// Last controller state applied from the current complete server/state role object.
     var currentControllerState: ControllerState?
 
     /// Last color state applied from the current complete server/state role object.
+    /// `nil` until the first object since the role became active, which applies whatever its timestamp.
     var currentColorState: ColorState?
 
     /// Last group state, retained so partial group/update messages merge rather
@@ -290,6 +299,9 @@ actor SendspinConnection {
     /// Advertised player commands (gate in handleServerCommand)
     var advertisedCommands: Set<PlayerCommand>
     let pairingTrust: PairingTrustRuntime?
+    let settingsRuntime: ClientSettingsRuntime
+    var settingsObserver: Task<Void, Never>?
+    var initialClientStateSent = false
     var pairingTrustObserver: UUID?
     var beforeOutputDelayApplication: (@Sendable () async -> Void)?
 
@@ -297,12 +309,23 @@ actor SendspinConnection {
         beforeOutputDelayApplication = hook
     }
 
+    var settingsTrustAllowed: Bool {
+        pairingTrust?.allows(category: pskCategory, pskId: matchedPskId, serverId: currentServerId ?? "") ?? true
+    }
+
+    var remoteNamingAllowed: Bool {
+        initialClientStateSent && !activeRoles.isEmpty && settingsRuntime.snapshot.remoteNamingEnabled && settingsTrustAllowed
+    }
+
     var effectivePlayerCommands: Set<PlayerCommand> {
-        guard let pairingTrust else { return advertisedCommands }
-        guard pairingTrust.allows(category: pskCategory, pskId: matchedPskId, serverId: currentServerId ?? "") else {
-            return advertisedCommands.subtracting([.setOutputDelay])
+        var commands = advertisedCommands.subtracting([.setMultichannelGroup])
+        if settingsRuntime.snapshot.remoteMultichannelGroupEnabled {
+            commands.insert(.setMultichannelGroup)
         }
-        return advertisedCommands
+        if !settingsTrustAllowed {
+            commands.subtract([.setOutputDelay, .setMultichannelGroup])
+        }
+        return commands
     }
 
     /// Create a connection with the given transport and engine.
@@ -327,10 +350,12 @@ actor SendspinConnection {
         serverLanguages: [String] = [],
         activities: Set<Activity>,
         activeRoles: Set<VersionedRole>,
+        pairingActivationCount: UInt32,
         pskCategory: PskCategory,
         matchedPskId: String = "",
         pairingStore: (any PairingRecordStore)? = nil,
         pairingTrust: PairingTrustRuntime? = nil,
+        settingsRuntime: ClientSettingsRuntime? = nil,
         pairingProtectionLease: PairingRecordProtectionLease? = nil,
         pairingConfigurationRuntime: PairingConfigurationRuntime? = nil,
         pairingAttemptTimeout: Duration = .seconds(120),
@@ -393,7 +418,10 @@ actor SendspinConnection {
         self.activeRoles = activeRoles
         let preallocatedPairing = pairingConfigurationRuntime != nil
             && (activities.isEmpty || activities.contains(.pairing))
+        precondition(pairingActivationCount > 0 || !activities.contains(.pairing), "An admitted pairing activation is counted")
         pairingAttemptActive = activities.contains(.pairing)
+        pairingActivateCounter = pairingActivationCount
+        pairingAttemptIndex = activities.contains(.pairing) ? pairingActivationCount : nil
         pairingAttemptID = preallocatedPairing ? PairingAttemptID() : nil
         pairingAttemptPeer = preallocatedPairing
             ? PairingPeer(id: serverId, name: serverName)
@@ -404,6 +432,7 @@ actor SendspinConnection {
         self.pskCategory = pskCategory
         self.matchedPskId = matchedPskId
         self.pairingStore = pairingStore
+        self.settingsRuntime = settingsRuntime ?? ClientSettingsRuntime(name: clientHelloPayload.name)
         self.pairingTrust = pairingTrust ?? (pairingStore as? TrustAwarePairingRecordStore)?.trust
         self.pairingProtectionLease = pairingProtectionLease
         self.pairingConfigurationRuntime = pairingConfigurationRuntime
@@ -585,6 +614,12 @@ actor SendspinConnection {
         initialPairingActivation = pairing
     }
 
+    func settingsChanged() async {
+        clientStateDirty = true
+        guard lifecycle == .running, !activeRoles.isEmpty else { return }
+        try? await publishClientState()
+    }
+
     func pairingTrustChanged() async {
         guard lifecycle == .running else { return }
         try? await publishClientState()
@@ -601,6 +636,15 @@ actor SendspinConnection {
         }
         guard supervisorTask == nil, lifecycle == .idle || lifecycle == .running else { return }
         lifecycle = .running
+        let settingsVersion = settingsRuntime.snapshot.version
+        let settingsEvents = settingsRuntime.changes()
+        settingsObserver = Task { [weak self] in
+            for await snapshot in settingsEvents {
+                guard !Task.isCancelled else { return }
+                guard snapshot.version > settingsVersion else { continue }
+                await self?.settingsChanged()
+            }
+        }
         let windowEvents = pairingWindowRuntime.events
         pairingWindowObserver = Task { [weak self] in
             for await _ in windowEvents {
@@ -695,7 +739,7 @@ actor SendspinConnection {
         // Send exactly one goodbye (best-effort; ignore send failures)
         let goodbyeStartedAt = MonotonicClock.absoluteMicroseconds()
         do {
-            try await sendWrapped(ClientGoodbyeMessage(payload: GoodbyePayload(reason: reason)))
+            try await sendWrapped(ClientGoodbyeMessage(payload: GoodbyePayload(reason: reason)), bypassRehandshakeGate: true)
         } catch {
             Log.client.warning("Failed to send goodbye: \(error)")
         }

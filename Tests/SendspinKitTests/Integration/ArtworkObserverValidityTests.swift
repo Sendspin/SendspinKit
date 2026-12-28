@@ -70,7 +70,7 @@ struct ArtworkObserverValidityTests {
             }
         }
         let artwork = ArtworkData(channel: 0, data: Data([2]), localDisplayTime: nil)
-        delivery.yieldArtworkIfValid(artwork, validity: validity, deliveryValidity: SessionValidityToken())
+        delivery.yieldArtworkIfValid(artwork, validity: validity, streamValidity: SessionValidityToken())
         try #require(await waitUntil { await observer.entered })
         await observer.release()
         try #require(await waitUntil { await observer.completed })

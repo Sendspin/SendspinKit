@@ -33,7 +33,6 @@ final class PairingInitAuthorization: @unchecked Sendable {
     private var committed: Set<Reservation> = []
     private var revoked: Set<Reservation> = []
     private var rounds: [Reservation: UUID] = [:]
-    private var emitted: Set<Reservation> = []
 
     struct Receipt: Sendable, Equatable {
         let authorization: PairingInitAuthorization
@@ -51,7 +50,6 @@ final class PairingInitAuthorization: @unchecked Sendable {
         func deliver(_ body: () -> Void) {
             authorization.lock.withLock {
                 guard authorization.valid(self) else { return }
-                authorization.emitted.insert(reservation)
                 body()
             }
         }
@@ -61,9 +59,10 @@ final class PairingInitAuthorization: @unchecked Sendable {
         committed.contains(receipt.reservation) && rounds[receipt.reservation] == receipt.generation
     }
 
+    /// `PairingWindowRuntime.beginDynamicRound` decides whether the round may begin before calling this.
     func prepareRound(_ reservation: Reservation) -> Receipt? {
         lock.withLock {
-            guard committed.contains(reservation), window?.state != .exhausted else { return nil }
+            guard committed.contains(reservation) else { return nil }
             let generation = UUID()
             rounds[reservation] = generation
             return Receipt(authorization: self, reservation: reservation, generation: generation)
@@ -74,20 +73,12 @@ final class PairingInitAuthorization: @unchecked Sendable {
         lock.withLock { _ = rounds.removeValue(forKey: reservation) }
     }
 
-    func consumeEmittedRound(_ reservation: Reservation) -> Bool {
-        lock.withLock {
-            rounds.removeValue(forKey: reservation)
-            return emitted.remove(reservation) != nil
-        }
-    }
-
     func revokeAll() {
         lock.withLock {
             revoked.formUnion(committed)
             committed.removeAll()
             reservations.removeAll()
             rounds.removeAll()
-            emitted.removeAll()
             owner = nil
         }
     }
@@ -137,6 +128,10 @@ final class PairingInitAuthorization: @unchecked Sendable {
 
     var hasCommittedAttempts: Bool {
         lock.withLock { !committed.isEmpty }
+    }
+
+    func hasCommittedAttempts(in window: PairingWindowID) -> Bool {
+        lock.withLock { committed.contains { $0.window == window } }
     }
 
     func isCommitted(_ reservation: Reservation) -> Bool {

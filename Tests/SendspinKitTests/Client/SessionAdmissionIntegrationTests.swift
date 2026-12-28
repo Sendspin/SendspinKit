@@ -41,9 +41,39 @@ struct SessionAdmissionIntegrationTests {
         #expect(await incumbent.transport.disconnectCalled == false)
         #expect(await incumbent.connection.activities == [.playback, .pairing])
         let aborts = await candidate.server.clientJSONMessages(ofType: PairAbortMessage.typeString)
-        #expect(try JSONDecoder().decode(PairAbortMessage.self, from: #require(aborts.last)).payload.reason == .concurrentAttempt)
+        let abort = try JSONDecoder().decode(PairAbortMessage.self, from: #require(aborts.last)).payload
+        #expect(abort.reason == .concurrentAttempt)
+        let rejectedActivationIndex: UInt32 = 1
+        #expect(abort.pairingIndex == rejectedActivationIndex)
         await incumbent.connection.shutdown()
         await candidate.connection.shutdown()
+    }
+
+    @Test("A provisional connection from its own server displaces a protected pairing holder with goodbye, not abort")
+    func sameServerReplacesProtectedHolder() async throws {
+        let coordinator = SessionAdmissionCoordinator()
+        let holder = try await makeEstablishedConnection(
+            admissionCoordinator: coordinator, activities: [], activeRoles: [],
+            pairingConfigurationRuntime: runtime(), roles: []
+        )
+        try #require(await waitUntil { coordinator.contains(id: holder.connection.admissionID) })
+        try await holder.server.sendJSON(activation([.pairing], pairing: true))
+        try #require(await waitUntil { await holder.connection.pairingAttemptSnapshot() != nil })
+        let attempt = try #require(await holder.connection.pairingAttemptSnapshot()?.id)
+        try await holder.connection.openAuthorizedPairingWindowForTesting(attemptID: attempt)
+        try #require(await waitUntil { await holder.connection.admissionSnapshot().isPairingAttempt })
+        #expect(coordinator.admit(id: UUID(), serverId: "another-server", activities: [.pairing]) == .reject)
+
+        let holderServerId = await holder.connection.admissionSnapshot().serverId
+        let displaced: Set<UUID> = [holder.connection.admissionID]
+        #expect(coordinator.admit(id: UUID(), serverId: holderServerId, activities: []) == .admit(displacing: displaced))
+        await coordinator.disconnectRetired(displaced)
+        try #require(await waitUntil { await holder.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString).count == 1 })
+        let goodbyes = await holder.server.clientJSONMessages(ofType: ClientGoodbyeMessage.typeString)
+        #expect(try JSONDecoder().decode(ClientGoodbyeMessage.self, from: #require(goodbyes.last)).payload.reason == .anotherServer)
+        #expect(await holder.server.clientJSONMessages(ofType: PairAbortMessage.typeString).isEmpty)
+        try #require(await waitUntil { await holder.transport.disconnectCalled })
+        await holder.connection.shutdown()
     }
 
     @Test("Pending static pairing is displaceable but sent init protects the holder", arguments: [false, true])
@@ -173,7 +203,7 @@ struct SessionAdmissionIntegrationTests {
         })
         await holder.connection.clearPairingAttempt()
         if completion == .superseded {
-            await holder.connection.admitPairingAttempt()
+            await holder.connection.admitCountedPairingAttemptForTesting()
         }
         let newerAttempt = await holder.connection.pairingAttemptSnapshot()?.id
         let rival = UUID()

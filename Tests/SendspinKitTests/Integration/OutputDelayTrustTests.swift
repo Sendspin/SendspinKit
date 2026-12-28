@@ -33,7 +33,7 @@ struct OutputDelayTrustTests {
         try #require(await waitUntil { await supportsDelay(paired.server) == true })
         await unpaired.server.injectText(#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":999999}}}"#)
         await unpaired.server.injectText(#"{"type":"server/command","payload":{"player":{"command":"set_output_delay","output_delay_ms":123}}}"#)
-        await unpaired.server.injectText(#"{"type":"server/state","payload":{"metadata":{"title":"after ignored commands"}}}"#)
+        await unpaired.server.injectText(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"after ignored commands"}}}"#)
         try #require(await waitUntil { await unpaired.connection.currentMetadata?.title == "after ignored commands" })
         #expect(await unpaired.connection.currentOutputDelayMs == 0)
         #expect(await unpaired.connection.lifecycle == .running)
@@ -139,7 +139,7 @@ struct OutputDelayTrustTests {
             trust.complete(ticket, records: [PairingRecord(psk: .generate(), serverId: nil)])
         }
         await pause.resume()
-        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"title":"after parked delay"}}}"#)
+        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"after parked delay"}}}"#)
         try #require(await waitUntil { await fixture.connection.currentMetadata?.title == "after parked delay" })
         #expect(await fixture.connection.currentOutputDelayMs == 0)
         #expect(await eventCheck.value == 0)
@@ -194,7 +194,7 @@ struct OutputDelayTrustTests {
     }
 }
 
-private actor OutputDelayApplicationPause {
+actor OutputDelayApplicationPause {
     var continuation: CheckedContinuation<Void, Never>?
     var parked: Bool {
         continuation != nil

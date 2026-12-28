@@ -162,7 +162,7 @@ struct NoiseHandshakeTests {
     }
 
     @Test("Exhausted nonce counter refuses further traffic instead of wrapping")
-    func nonceExhaustion() throws {
+    func nonceExhaustion() {
         let key = SymmetricKey(size: .bits256)
         var sender = NoiseCipherState(suite: .chaChaPoly, key: key, counter: .max)
         #expect(throws: NoiseError.nonceExhausted) {

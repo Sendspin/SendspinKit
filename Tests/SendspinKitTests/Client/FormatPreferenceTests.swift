@@ -39,13 +39,14 @@ struct FormatPreferenceTests {
         try #require(await waitUntil { await client.connection?.outputSnapshot?.sampleRate == low.sampleRate })
         #expect(await client.connection?.pendingOutputFormatRequest == nil)
         #expect(await states(server).allSatisfy { $0.payload.player?.format?.sampleRate != low.sampleRate })
-        let connection = try #require(client.connection)
-        try await server.injectText(streamStart(format: low))
-        try #require(await waitUntil { await connection.clientOperationalState == .error })
-        #expect(await connection.announcedPlayerStream == nil)
-        #expect(await connection.audioEngineForTesting.appliedCommandKinds().contains(.streamStart) == false)
         try await client.setPlayerFormatPreference(native)
         #expect(await waitUntil { await states(server).last?.payload.player?.format == native })
+        // The low rate was never advertised, so a stream announcing it closes the connection.
+        let connection = try #require(client.connection)
+        try await server.injectText(streamStart(format: low))
+        try #require(await waitUntil { await connection.disconnectReason == .incompatibleServer })
+        #expect(await connection.announcedPlayerStream == nil)
+        #expect(await connection.audioEngineForTesting.appliedCommandKinds().contains(.streamStart) == false)
         await client.disconnect()
         await provider.stopMonitoring()
     }
@@ -303,7 +304,7 @@ struct FormatPreferenceTests {
                 sampleRate: format.sampleRate,
                 channels: format.channels,
                 bitDepth: format.bitDepth,
-                codecHeader: nil
+                codecHeader: FLACHeaderFixture.codecHeaderField(announcing: format)
             ),
             artwork: nil, visualizer: nil
         ))

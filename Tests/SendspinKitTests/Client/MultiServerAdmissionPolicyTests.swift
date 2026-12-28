@@ -201,7 +201,14 @@ struct MultiServerAdmissionPolicyTests {
             == .admit(displacing: [Self.firstID]))
         let emptyIncoming = session(Self.incomingID, server: "same", activities: [])
         let empties = [Self.firstID, Self.secondID].map { session($0, server: "same", activities: []) }
-        #expect(Policy.evaluate(incoming: emptyIncoming, admitted: empties, isProvisional: true, lastPlaybackServerId: "same") == .reject)
+        #expect(Policy.evaluate(incoming: emptyIncoming, admitted: empties, isProvisional: true, lastPlaybackServerId: "same")
+            == .admit(displacing: [Self.firstID, Self.secondID]))
+        let protected = session(Self.firstID, server: "same", activities: [.pairing], protected: true)
+        let playback = session(Self.secondID, server: "other", activities: [.playback])
+        #expect(Policy.evaluate(incoming: emptyIncoming, admitted: [protected, playback], isProvisional: true, lastPlaybackServerId: nil)
+            == .admit(displacing: [Self.firstID]))
+        #expect(Policy.evaluate(incoming: emptyIncoming, admitted: [protected, playback], isProvisional: false, lastPlaybackServerId: nil)
+            == .admit(displacing: []))
     }
 
     private func session(_ id: UUID, server: String, activities: Set<Activity>, protected: Bool = false) -> Policy.Session {

@@ -33,7 +33,8 @@ struct BinaryGateIntegrationTests {
         let artworkValues = BinaryGateValues<ArtworkData>()
         let roles: Set<VersionedRole> = [.playerV1, .visualizerV1, .artworkV1]
         let fixture = try await makeEstablishedConnection(
-            clock: StubClock(), activeRoles: roles, audioSink: audio.1, artworkSink: artwork.1, visualizerSink: visualizer.1,
+            clock: StubClock(), activeRoles: roles, playerFormats: [stereoPCMFixtureFormat()],
+            audioSink: audio.1, artworkSink: artwork.1, visualizerSink: visualizer.1,
             roles: roles,
             initialArtworkState: ArtworkStateObject(channels: [ArtworkStateChannel(source: .album, format: .jpeg, width: 64, height: 64)]),
             initialVisualizerState: VisualizerStateObject(types: [.loudness], rateMax: 30)
@@ -45,7 +46,7 @@ struct BinaryGateIntegrationTests {
         let visualizerConsumer = Task { for await value in visualizer.0 {
             await visualizerValues.append(value)
         } }
-        await connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: StreamStartArtwork(channels: [StreamArtworkChannelConfig(source: .album, format: .jpeg, width: 64, height: 64)]),
             visualizer: StreamStartVisualizer(types: [.loudness], rateMax: 30)
@@ -97,14 +98,16 @@ struct BinaryGateIntegrationTests {
     @Test("player binary requires the player state send")
     func playerBinaryIsDroppedBeforeStateAndDeliveredAfter() async throws {
         let audio = AsyncStream<AudioChunk>.makeStream()
-        let fixture = try await makeEstablishedConnection(clock: StubClock(), audioSink: audio.1)
+        let fixture = try await makeEstablishedConnection(
+            clock: StubClock(), playerFormats: [stereoPCMFixtureFormat()], audioSink: audio.1
+        )
         let values = BinaryGateValues<AudioChunk>()
         let consumer = Task {
             for await value in audio.0 {
                 await values.append(value)
             }
         }
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: nil, visualizer: nil
         )))
@@ -129,6 +132,7 @@ struct BinaryGateIntegrationTests {
         let visualizerState = try VisualizerStateObject(types: [.loudness], rateMax: 30)
         let fixture = try await makeEstablishedConnection(
             clock: StubClock(), activeRoles: [.playerV1, .visualizerV1],
+            playerFormats: [stereoPCMFixtureFormat()],
             audioSink: audio.1,
             visualizerSink: visualizer.1,
             roles: [.playerV1, .visualizerV1],
@@ -147,7 +151,7 @@ struct BinaryGateIntegrationTests {
                 await visualizerValues.append(value)
             }
         }
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(
                 codec: AudioCodec.pcm.rawValue,
                 sampleRate: 44_100,
@@ -197,7 +201,7 @@ struct BinaryGateIntegrationTests {
                 await values.append(value)
             }
         }
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil,
             artwork: nil,
             visualizer: StreamStartVisualizer()
@@ -243,7 +247,7 @@ struct BinaryGateIntegrationTests {
             }
         }
 
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil,
             artwork: nil,
             visualizer: StreamStartVisualizer(
@@ -290,7 +294,7 @@ struct BinaryGateIntegrationTests {
             roles: [.visualizerV1],
             initialVisualizerState: state
         )
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil,
             artwork: nil,
             visualizer: StreamStartVisualizer()
@@ -331,7 +335,7 @@ struct BinaryGateIntegrationTests {
                 await values.append(value)
             }
         }
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil, artwork: nil, visualizer: StreamStartVisualizer()
         )))
         try await fixture.connection.publishClientState()
@@ -363,7 +367,7 @@ struct BinaryGateIntegrationTests {
             clock: clock, activeRoles: [.visualizerV1], visualizerSink: visualizer.1, roles: [.visualizerV1],
             initialVisualizerState: state
         )
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil, artwork: nil, visualizer: StreamStartVisualizer()
         )))
         try await fixture.connection.publishClientState()
@@ -391,7 +395,7 @@ struct BinaryGateIntegrationTests {
         await fixture.connection.handleStreamEnd(StreamEndMessage(payload: StreamEndPayload(roles: ["visualizer"])))
         #expect(afterClear.isValid == false)
 
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: nil, artwork: nil, visualizer: StreamStartVisualizer()
         )))
         try await fixture.connection.publishClientState()
@@ -404,7 +408,9 @@ struct BinaryGateIntegrationTests {
     @Test("role-changing activation resets the player binary gate")
     func roleChangingActivationRequiresFreshPlayerState() async throws {
         let audio = AsyncStream<AudioChunk>.makeStream()
-        let fixture = try await makeEstablishedConnection(clock: StubClock(), audioSink: audio.1)
+        let fixture = try await makeEstablishedConnection(
+            clock: StubClock(), playerFormats: [stereoPCMFixtureFormat()], audioSink: audio.1
+        )
         let values = BinaryGateValues<AudioChunk>()
         let consumer = Task {
             for await value in audio.0 {
@@ -412,7 +418,7 @@ struct BinaryGateIntegrationTests {
             }
         }
         try await fixture.connection.publishClientState()
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: nil, visualizer: nil
         )))
@@ -425,7 +431,7 @@ struct BinaryGateIntegrationTests {
         await fixture.connection.handleServerActivate(roleChange)
         #expect(await fixture.connection.playerStateSent == false)
         // The role is inactive, so even a stream-start-like frame cannot pass the reset gate.
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: nil, visualizer: nil
         )))
@@ -437,7 +443,7 @@ struct BinaryGateIntegrationTests {
         await fixture.connection.handleServerActivate(reactivate)
         // The activation's fresh full state send reopens the binary gate.
         #expect(await fixture.connection.playerStateSent)
-        await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
+        try await fixture.connection.handleStreamStart(StreamStartMessage(payload: StreamStartPayload(
             player: StreamStartPlayer(codec: AudioCodec.pcm.rawValue, sampleRate: 44_100, channels: 2, bitDepth: 16, codecHeader: nil),
             artwork: nil, visualizer: nil
         )))

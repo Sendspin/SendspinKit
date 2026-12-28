@@ -46,7 +46,7 @@ authoritative. Do not interpret peer text as Markdown, HTML, attributed markup o
 When embedding in HTML/XML or another structured format, escape for that context.
 In SwiftUI use `Text(verbatim:)` or a String-valued plain-text initializer; never build
 `LocalizedStringKey`, `AttributedString(markdown:)`, `Link` or `openURL` from a peer name
-or track field. Artwork URLs remain URL fields with their separate size/handling policy.
+or track field.
 
 Current console examples print strings without markup or link parsing. The visualizer's
 peer description is explicitly verbatim; its other dynamic String text is not parsed

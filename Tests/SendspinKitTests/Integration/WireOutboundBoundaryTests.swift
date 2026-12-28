@@ -175,7 +175,7 @@ struct WireOutboundBoundaryTests {
 
     @MainActor
     @Test(arguments: ["product_name", "manufacturer", "software_version", "mac_address"])
-    func localDeviceInfoUTF8ValidatedAtInitialization(_ field: String) throws {
+    func localDeviceInfoUTF8ValidatedAtInitialization(_ field: String) {
         let value = String(repeating: "é", count: WireValidation.nameBytes / "é".utf8.count) + "a"
         let info = DeviceInfo(
             productName: field == "product_name" ? value : nil,

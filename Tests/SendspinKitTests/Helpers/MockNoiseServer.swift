@@ -154,7 +154,8 @@ actor MockNoiseServer {
     func respondToHandshake(
         serverInitVersion: Int = sendspinCoreVersion,
         pskIdOverride: String? = nil,
-        pskCategoryOverride: PskCategory? = nil
+        pskCategoryOverride: PskCategory? = nil,
+        innerPayloadOverride: Data? = nil
     ) async throws {
         // client/init — learn the client's static key (KK pre-known via client_id).
         guard case let .text(clientInitText, _) = await transport.nextSentFrame() else {
@@ -201,7 +202,7 @@ actor MockNoiseServer {
         )
 
         // Noise message 1 declares both the referenced PSK and its category.
-        let message1Payload = try JSONEncoder().encode(
+        let message1Payload = try innerPayloadOverride ?? JSONEncoder().encode(
             NoiseMessage1Payload(
                 pskId: pskIdOverride ?? psk.pskId,
                 pskCategory: pskCategoryOverride ?? defaultCategory(for: psk)
@@ -247,7 +248,8 @@ actor MockNoiseServer {
         to newPsk: Psk,
         pskIdOverride: String? = nil,
         pskCategoryOverride: PskCategory? = nil,
-        mintStaleFrame: Bool = false
+        mintStaleFrame: Bool = false,
+        innerPayloadOverride: Data? = nil
     ) async throws {
         guard let clientStaticKey, let priorHash = channel?.handshakeHash else {
             throw Failure.unexpectedFrame
@@ -259,7 +261,7 @@ actor MockNoiseServer {
             remoteStaticPublicKey: clientStaticKey,
             prologue: priorHash
         )
-        let payload = try JSONEncoder().encode(
+        let payload = try innerPayloadOverride ?? JSONEncoder().encode(
             NoiseMessage1Payload(
                 pskId: pskIdOverride ?? newPsk.pskId,
                 pskCategory: pskCategoryOverride ?? defaultRehandshakeCategory(for: newPsk)
@@ -309,7 +311,8 @@ actor MockNoiseServer {
     /// for the caller so tests can queue encrypted frames behind the handshake.
     func beginAdmission(name: String = "Test Server", pskCategory: PskCategory? = nil) async throws {
         try await respondToHandshake(pskCategoryOverride: pskCategory)
-        try await sendJSON(#"{"type":"server/hello","payload":{"name":"\#(name)"}}"#)
+        let helloBytes = try JSONEncoder().encode(ServerHelloMessage(payload: ServerHelloPayload(name: name)))
+        try await sendJSON(#require(String(data: helloBytes, encoding: .utf8)))
         let hello = try await nextClientJSON()
         let object = try #require(JSONSerialization.jsonObject(with: hello) as? [String: Any])
         let payload = try #require(object["payload"] as? [String: Any])

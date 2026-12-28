@@ -17,6 +17,7 @@ struct ActivationAdmissibilityTests {
             activities: activities,
             activeRoles: roles,
             pairing: pairing,
+            supportedRoles: [.playerV1, .artworkV1, .visualizerV1, .controllerV1, .metadataV1],
             session: ActivationAdmissibility.SessionContext(
                 category: category,
                 unpairedAccessEnabled: unpairedAccess,
@@ -24,6 +25,19 @@ struct ActivationAdmissibilityTests {
                 offeredDynamicFormats: offered.contains(PairMethod.dynamicPairingCode) ? [PairingCodeFormat.digits.rawValue] : []
             )
         )
+    }
+
+    @Test("Unlisted roles are unauthorized even when unpaired access is disabled")
+    func unlistedRolePrecedesPairingRequired() {
+        let unlisted: VersionedRole = "future_role@v1"
+        for category in [PskCategory.sentinel, .pairing, .longTerm] {
+            let result = ActivationAdmissibility.evaluate(
+                activities: [.playback], activeRoles: [unlisted], pairing: nil,
+                supportedRoles: [.metadataV1],
+                session: .init(category: category, unpairedAccessEnabled: false, offeredPairMethods: [])
+            )
+            #expect(result == .close(.unauthorized))
+        }
     }
 
     @Test("Long-term PSK allows exactly empty or playback activity")
@@ -213,6 +227,7 @@ struct ActivationAdmissibilityTests {
                 activities: [.pairing],
                 activeRoles: [],
                 pairing: PairingDirective(method: PairMethod.dynamicPairingCode, format: "digits"),
+                supportedRoles: [],
                 session: ActivationAdmissibility.SessionContext(
                     category: .sentinel,
                     unpairedAccessEnabled: true,

@@ -6,7 +6,7 @@ enum WireValidation {
     static let maximumLanguages = 8
     static let languageTagBytes = 35
     static let metadataBytes = 255
-    static let artworkURLBytes = 2_048
+    static let maximumArtworkChannels = 4
     static let pendingMessageBytes = 200
     static let groupIDBytes = 43
     static let helloBytes = 16_384
@@ -21,6 +21,7 @@ enum WireValidation {
     static func validate(_ data: Data, messageType: String, commands: Set<PlayerCommand> = []) throws {
         guard let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let payload = envelope["payload"] as? [String: Any] else { throw Failure.invalidField }
+        try rejectNullFields(payload, messageType: messageType)
         switch messageType {
         case ServerHelloMessage.typeString:
             try text(payload, "name", maximum: nameBytes)
@@ -43,22 +44,82 @@ enum WireValidation {
                 for key in ["title", "artist", "album_artist", "album"] {
                     try text(metadata, key, maximum: metadataBytes)
                 }
-                try text(metadata, "artwork_url", maximum: artworkURLBytes)
                 try number(metadata, "track", minimum: 1)
+                try number(metadata, "year", minimum: 0)
+                if let progress = metadata["progress"] as? [String: Any] {
+                    for key in ["track_progress", "track_duration", "playback_speed"] {
+                        try number(progress, key, minimum: 0)
+                    }
+                }
             }
             if let controller = payload["controller"] as? [String: Any] {
                 try number(controller, "volume", minimum: 0, maximum: 100)
+                try number(controller, "seek_max_ms", minimum: 0)
             }
         case ServerCommandMessage.typeString:
+            if let client = payload["client"] as? [String: Any], client["command"] as? String == "set_name" {
+                guard let name = client["name"] as? String, name.utf8.count <= nameBytes else { throw Failure.invalidField }
+            }
             if let player = payload["player"] as? [String: Any],
                let command = player["command"] as? String,
                let known = PlayerCommand(rawValue: command), commands.contains(known) {
                 try number(player, "volume", minimum: 0, maximum: 100)
                 try number(player, "output_delay_ms", minimum: 0, maximum: maxOutputDelayMs)
+                if known == .setMultichannelGroup, let group = player["multichannel_group"] {
+                    do {
+                        let data = try JSONSerialization.data(withJSONObject: group, options: [.fragmentsAllowed])
+                        _ = try JSONDecoder().decode(MultichannelGroup.self, from: data)
+                    } catch { throw Failure.invalidField }
+                }
             }
         default:
             break
         }
+    }
+
+    private static func rejectNullFields(_ payload: [String: Any], messageType: String) throws {
+        let fields: [String] = switch messageType {
+        case ServerHelloMessage.typeString: ["name", "languages"]
+        case ServerActivateMessage.typeString: ["activities", "active_roles"]
+        case ServerStateMessage.typeString: ["metadata", "controller", "color"]
+        case StreamStartMessage.typeString: ["player", "artwork", "visualizer"]
+        case StreamEndMessage.typeString: ["roles"]
+        case StreamClearMessage.typeString: ["roles", "server_transmitted", "from_timestamp"]
+        case ServerCommandMessage.typeString: ["player", "client"]
+        default: []
+        }
+        try rejectNull(payload, keys: fields)
+        switch messageType {
+        case ServerActivateMessage.typeString:
+            if (payload["activities"] as? [String])?.contains(Activity.pairing.rawValue) == true {
+                try rejectNull(payload, keys: ["pairing"])
+                if let pairing = payload["pairing"] as? [String: Any] {
+                    try rejectNull(pairing, keys: ["method", "format"])
+                }
+            }
+        case StreamStartMessage.typeString:
+            for (role, keys) in [
+                "player": ["codec", "sample_rate", "channels", "bit_depth", "codec_header"],
+                "artwork": ["channels"],
+                "visualizer": ["types", "rate_max", "tracks_downbeats", "spectrum"]
+            ] {
+                if let object = payload[role] as? [String: Any] {
+                    try rejectNull(object, keys: keys)
+                }
+            }
+        case ServerCommandMessage.typeString:
+            if let player = payload["player"] as? [String: Any] {
+                try rejectNull(player, keys: ["command", "volume", "mute", "output_delay_ms", "multichannel_group"])
+            }
+            if let client = payload["client"] as? [String: Any] {
+                try rejectNull(client, keys: ["command", "name"])
+            }
+        default: break
+        }
+    }
+
+    private static func rejectNull(_ object: [String: Any], keys: [String]) throws {
+        guard !keys.contains(where: { object[$0] is NSNull }) else { throw Failure.invalidField }
     }
 
     static func localDisplay(name: String, deviceInfo: DeviceInfo?) throws(ConfigurationError) {
@@ -75,7 +136,8 @@ enum WireValidation {
     }
 
     static func outbound(_ data: Data) throws {
-        if SendspinEncoding.messageType(of: data) == ClientHelloMessage.typeString {
+        let envelope = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        if envelope?["type"] as? String == ClientHelloMessage.typeString {
             try clientHello(data)
         }
         if SendspinEncoding.messageType(of: data) == ClientPairPendingMessage.typeString,

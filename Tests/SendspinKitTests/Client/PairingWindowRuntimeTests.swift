@@ -4,6 +4,16 @@ import Testing
 
 @Suite("Device pairing window runtime")
 struct PairingWindowRuntimeTests {
+    private func commitInit(
+        _ runtime: PairingWindowRuntime, connection: UUID = UUID()
+    ) async throws -> PairingInitAuthorization.Reservation {
+        let reservation = try #require(await runtime.reserveInit(
+            connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false
+        ))
+        #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
+        return reservation
+    }
+
     @Test("hold precedes window and acknowledgement never substitutes for internal barriers")
     func holdOrderingAndReadiness() async throws {
         let runtime = PairingWindowRuntime()
@@ -13,35 +23,39 @@ struct PairingWindowRuntimeTests {
         let hold = try #require(await runtime.hold)
         #expect(await events.next() == .outputHoldChanged(hold))
         #expect(await events.next() == .windowChanged(runtime.window))
-        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: true) == nil)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
         try await runtime.acknowledge(hold.id)
         try await runtime.acknowledge(hold.id)
         #expect(await runtime.hold?.acknowledged == true)
-        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: true) == nil)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: true) == nil)
         try await runtime.cancel(id)
         #expect(await runtime.window == nil)
         #expect(await runtime.hold == nil)
     }
 
-    @Test("static fifth and dynamic twentieth failure exhaust without closing", arguments: [false, true])
-    func failureLimits(dynamic: Bool) async throws {
+    @Test("fifth static attempt and twentieth dynamic round exhaust without closing", arguments: [false, true])
+    func countLimits(dynamic: Bool) async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         let id = await runtime.open()
         let connection = UUID()
-        let limit = dynamic ? Int(dynamicPairingRoundLimit) : staticPairingWindowFailureLimit
+        let limit = dynamic ? Int(dynamicPairingRoundLimit) : staticPairingAttemptLimit
         for count in 1 ... limit {
-            let lease = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
-            await runtime.failed(lease, flow: dynamic ? .dynamicCode : .staticCode)
-            await runtime.end(lease, reason: .cancelled)
+            if dynamic {
+                let reservation = try await commitInit(runtime, connection: connection)
+                #expect(await runtime.beginDynamicRound(reservation) != nil)
+                await runtime.finishInit(reservation)
+            } else {
+                #expect(await runtime.countStaticAttemptForTesting(connection: connection))
+            }
             let window = try #require(await runtime.window)
             #expect(window.id == id)
             #expect(window.state == (count == limit ? .exhausted : .open))
-            #expect(dynamic ? window.failedDynamicRounds == count : window.failedStaticAttempts == count)
+            #expect(dynamic ? window.dynamicRounds == count : window.staticAttempts == count)
         }
         await runtime.disconnect(connection)
         #expect(await runtime.window?.state == .exhausted)
-        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: false) == nil)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: false) == nil)
         #expect(await runtime.hold != nil)
         try await runtime.cancel(id)
     }
@@ -81,20 +95,22 @@ struct PairingWindowRuntimeTests {
         await runtime.finishInit(reservation)
     }
 
-    @Test("committed static fifth failure exhausts and survives disconnect")
-    func committedStaticFailureLimit() async throws {
+    @Test("committed static fifth attempt exhausts and survives disconnect")
+    func committedStaticAttemptLimit() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         let id = await runtime.open()
         let connection = UUID()
-        for count in 1 ... staticPairingWindowFailureLimit {
+        for count in 1 ... staticPairingAttemptLimit {
             let reservation = try #require(await runtime.reserveInit(
                 connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false
             ))
             #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
-            await runtime.finishInit(reservation, failedStatic: true)
-            await runtime.finishInit(reservation, failedStatic: true)
-            #expect(await runtime.window?.failedStaticAttempts == count)
+            await runtime.receivedStaticAuth(reservation)
+            await runtime.receivedStaticAuth(reservation)
+            await runtime.finishInit(reservation)
+            await runtime.finishInit(reservation)
+            #expect(await runtime.window?.staticAttempts == count)
         }
         await runtime.disconnect(connection)
         #expect(await runtime.window?.id == id)
@@ -112,7 +128,7 @@ struct PairingWindowRuntimeTests {
         #expect(runtime.initAuthorization.commit(cancelled, admission: { true }))
         await runtime.finishInit(cancelled)
         #expect(await runtime.window?.id == first)
-        #expect(await runtime.window?.failedStaticAttempts == 0)
+        #expect(await runtime.window?.staticAttempts == 0)
         let old = try #require(await runtime.reserveInit(connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false))
         #expect(runtime.initAuthorization.commit(old, admission: { true }))
         let replacement = await runtime.open()
@@ -125,54 +141,75 @@ struct PairingWindowRuntimeTests {
         #expect(await runtime.hold == nil)
     }
 
-    @Test("committed dynamic rounds count failures rather than emissions and exhaust at twenty")
-    func committedDynamicFailureLimit() async throws {
+    @Test("committed dynamic rounds count when they begin, without host delivery, and exhaust at twenty")
+    func committedDynamicRoundLimit() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         _ = await runtime.open()
         let connection = UUID()
-        let reservation = try #require(await runtime.reserveInit(connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false))
-        #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
-        for count in 1 ... Int(dynamicPairingRoundLimit) {
-            #expect(await runtime.beginDynamicRound(reservation))
-            let receipt = try #require(runtime.initAuthorization.prepareRound(reservation))
-            receipt.deliver {}
-            #expect(await runtime.window?.failedDynamicRounds == count - 1)
-            #expect(await runtime.failDynamicRound(reservation) == (count < Int(dynamicPairingRoundLimit)))
-            #expect(await runtime.window?.failedDynamicRounds == count)
+        let limit = Int(dynamicPairingRoundLimit)
+        let reservation = try await commitInit(runtime, connection: connection)
+        for count in 1 ... limit {
+            #expect(await runtime.window?.dynamicRounds == count - 1)
+            let receipt = try #require(await runtime.beginDynamicRound(reservation))
+            #expect(await runtime.window?.dynamicRounds == count)
+            #expect(await runtime.window?.state == (count < limit ? .open : .exhausted))
+            #expect(receipt.isValid)
+            #expect(await runtime.failDynamicRound(reservation) == (count < limit))
+            #expect(!receipt.isValid)
+            #expect(await runtime.window?.dynamicRounds == count)
         }
+        #expect(await runtime.beginDynamicRound(reservation) == nil)
+        #expect(await runtime.window?.dynamicRounds == limit)
         await runtime.finishInit(reservation)
         await runtime.disconnect(connection)
         #expect(await runtime.window?.state == .exhausted)
-        #expect(await runtime.window?.failedDynamicRounds == Int(dynamicPairingRoundLimit))
+        #expect(await runtime.window?.dynamicRounds == limit)
     }
 
-    @Test("only an outstanding emitted dynamic round counts when an attempt ends")
-    func committedDynamicCancellation() async throws {
+    @Test("the round that exhausts the window still delivers its code and can succeed")
+    func exhaustingRoundCompletes() async throws {
+        let runtime = PairingWindowRuntime()
+        try await runtime.setDynamicOffered(true)
+        _ = await runtime.open()
+        let reservation = try await commitInit(runtime)
+        for _ in 1 ..< Int(dynamicPairingRoundLimit) {
+            #expect(await runtime.beginDynamicRound(reservation) != nil)
+            #expect(await runtime.failDynamicRound(reservation))
+        }
+        let receipt = try #require(await runtime.beginDynamicRound(reservation))
+        #expect(await runtime.window?.state == .exhausted)
+        var delivered = false
+        receipt.deliver { delivered = true }
+        #expect(delivered)
+        await runtime.finishInit(reservation, success: true)
+        #expect(await runtime.window == nil)
+    }
+
+    @Test("a begun round stays counted once whether its code is withheld, delivered or abandoned")
+    func begunRoundCountsOnceAcrossAbandonment() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         _ = await runtime.open()
         let connection = UUID()
-        let pending = try #require(await runtime.reserveInit(connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false))
-        #expect(runtime.initAuthorization.commit(pending, admission: { true }))
-        #expect(await runtime.beginDynamicRound(pending))
-        let queued = try #require(runtime.initAuthorization.prepareRound(pending))
-        runtime.initAuthorization.invalidateDelivery(pending)
+        let withheld = try await commitInit(runtime, connection: connection)
+        let queued = try #require(await runtime.beginDynamicRound(withheld))
+        #expect(await runtime.window?.dynamicRounds == 1)
+        runtime.initAuthorization.invalidateDelivery(withheld)
         var delivered = false
         queued.deliver { delivered = true }
-        await runtime.finishInit(pending)
+        await runtime.finishInit(withheld)
         #expect(!delivered)
         #expect(!queued.isValid)
-        #expect(await runtime.window?.failedDynamicRounds == 0)
-        let emitting = try #require(await runtime.reserveInit(connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false))
-        #expect(runtime.initAuthorization.commit(emitting, admission: { true }))
-        #expect(await runtime.beginDynamicRound(emitting))
-        let receipt = try #require(runtime.initAuthorization.prepareRound(emitting))
+        #expect(await runtime.window?.dynamicRounds == 1)
+        let emitting = try await commitInit(runtime, connection: connection)
+        let receipt = try #require(await runtime.beginDynamicRound(emitting))
         receipt.deliver {}
+        #expect(await runtime.window?.dynamicRounds == 2)
         await runtime.disconnect(connection)
-        #expect(await runtime.window?.failedDynamicRounds == 1)
+        #expect(await runtime.window?.dynamicRounds == 2)
         await runtime.finishInit(emitting)
-        #expect(await runtime.window?.failedDynamicRounds == 1)
+        #expect(await runtime.window?.dynamicRounds == 2)
     }
 
     @Test("queued code is fenced at facade delivery after cancellation or replacement", arguments: [false, true])
@@ -183,9 +220,8 @@ struct PairingWindowRuntimeTests {
         let window = await runtime.open()
         let reservation = try #require(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: false))
         #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
-        #expect(await runtime.beginDynamicRound(reservation))
         var code = PairingCodeEmission(format: .digits, payload: "123456")
-        code.receipt = runtime.initAuthorization.prepareRound(reservation)
+        code.receipt = try #require(await runtime.beginDynamicRound(reservation))
         let snapshot = PairingAttemptSnapshot(id: reservation.attempt, peer: PairingPeer(id: "peer", name: "peer"), phase: .codeReady, code: code)
         if replace {
             _ = await runtime.open()
@@ -196,7 +232,7 @@ struct PairingWindowRuntimeTests {
         client.applyConnectionEvent(.pairingCodeChanged(snapshot))
         #expect(client.currentPairing == nil)
         #expect(!code.isValid)
-        #expect(await runtime.window?.failedDynamicRounds ?? 0 == 0)
+        #expect(await runtime.window?.dynamicRounds ?? 0 == 0)
     }
 
     @Test("new gesture revokes code from an expired active attempt")
@@ -206,8 +242,7 @@ struct PairingWindowRuntimeTests {
         let window = await runtime.open()
         let reservation = try #require(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: false))
         #expect(runtime.initAuthorization.commit(reservation, admission: { true }))
-        #expect(await runtime.beginDynamicRound(reservation))
-        let receipt = try #require(runtime.initAuthorization.prepareRound(reservation))
+        let receipt = try #require(await runtime.beginDynamicRound(reservation))
         await runtime.expire(window)
         #expect(receipt.isValid)
         _ = await runtime.open()
@@ -218,29 +253,29 @@ struct PairingWindowRuntimeTests {
         #expect(runtime.initAuthorization.isRevoked(reservation))
     }
 
-    @Test("disconnect transfers ownership without resetting failure budget")
+    @Test("disconnect transfers ownership without resetting counts")
     func disconnectReleasesOnlyOwnership() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         let id = await runtime.open()
         let first = UUID()
         let second = UUID()
-        let lease = try #require(await runtime.admit(connection: first, requiresOutputHold: false))
-        await runtime.failed(lease, flow: .staticCode)
-        #expect(await runtime.admit(connection: second, requiresOutputHold: false) == nil)
+        let dropped = try await commitInit(runtime, connection: first)
+        await runtime.receivedStaticAuth(dropped)
+        #expect(await runtime.reserveInit(connection: second, attempt: PairingAttemptID(), requiresOutputHold: false) == nil)
         await runtime.disconnect(first)
-        let replacement = try #require(await runtime.admit(connection: second, requiresOutputHold: false))
-        #expect(await runtime.window?.failedStaticAttempts == 1)
-        await runtime.failed(lease, flow: .staticCode)
-        await runtime.end(lease, reason: .success)
+        let replacement = try await commitInit(runtime, connection: second)
+        #expect(await runtime.window?.staticAttempts == 1)
+        await runtime.receivedStaticAuth(dropped)
+        await runtime.finishInit(dropped, success: true)
         #expect(await runtime.window?.id == id)
-        #expect(await runtime.window?.failedStaticAttempts == 1)
-        await runtime.end(replacement, reason: .timeout)
+        #expect(await runtime.window?.staticAttempts == 1)
+        await runtime.finishInit(replacement)
         #expect(await runtime.window?.id == id)
         try await runtime.cancel(id)
     }
 
-    @Test("virtual lifetime expiry preserves admitted attempt and hold until completion")
+    @Test("virtual lifetime expiry preserves committed attempt and hold until completion")
     func virtualExpiryPreservesAttempt() async throws {
         let clock = ManualClockSyncTime()
         let runtime = PairingWindowRuntime(time: PairingWindowTime(
@@ -249,33 +284,147 @@ struct PairingWindowRuntimeTests {
         ))
         try await runtime.setDynamicOffered(true)
         _ = await runtime.open()
-        let lease = try #require(await runtime.admit(connection: UUID(), requiresOutputHold: false))
+        let committed = try await commitInit(runtime)
         let deadline = try #require(await runtime.window?.expiresAt)
         #expect(await waitUntil { clock.waiterCount == 1 })
         clock.advance(to: deadline.rawMicroseconds)
         #expect(await waitUntil { await runtime.window == nil })
-        #expect(await runtime.contains(lease))
+        #expect(runtime.initAuthorization.isCommitted(committed))
         #expect(await runtime.hold != nil)
-        #expect(await runtime.admit(connection: UUID(), requiresOutputHold: false) == nil)
-        await runtime.end(lease, reason: .timeout)
+        #expect(await runtime.reserveInit(connection: UUID(), attempt: PairingAttemptID(), requiresOutputHold: false) == nil)
+        await runtime.finishInit(committed)
         #expect(await runtime.hold == nil)
         #expect(clock.waiterCount == 0)
     }
 
-    @Test("replacement fences old expiry, success, failures and acknowledgements")
+    private func makeVirtualTimeRuntime() -> (runtime: PairingWindowRuntime, clock: ManualClockSyncTime) {
+        let clock = ManualClockSyncTime()
+        let runtime = PairingWindowRuntime(time: PairingWindowTime(
+            now: { PresentationInstant(rawMicroseconds: clock.now) },
+            sleepUntil: { try await clock.sleep(until: $0.rawMicroseconds) }
+        ))
+        return (runtime, clock)
+    }
+
+    private func expireByVirtualTime(_ runtime: PairingWindowRuntime, clock: ManualClockSyncTime) async throws {
+        let deadline = try #require(await runtime.window?.expiresAt)
+        try #require(await waitUntil { clock.waiterCount == 1 })
+        clock.advance(to: deadline.rawMicroseconds)
+        try #require(await waitUntil { await runtime.window == nil })
+    }
+
+    @Test("an expired window keeps counting its committed attempt's rounds against the same limit", arguments: [false, true])
+    func expiredWindowKeepsRoundLimit(twentiethSucceeds: Bool) async throws {
+        let (runtime, clock) = makeVirtualTimeRuntime()
+        try await runtime.setDynamicOffered(true)
+        _ = await runtime.open()
+        let limit = Int(dynamicPairingRoundLimit)
+        let roundsBeforeExpiry = 3
+        let reservation = try await commitInit(runtime)
+        for _ in 1 ... roundsBeforeExpiry {
+            #expect(await runtime.beginDynamicRound(reservation) != nil)
+            #expect(await runtime.failDynamicRound(reservation))
+        }
+        try await expireByVirtualTime(runtime, clock: clock)
+        #expect(runtime.initAuthorization.isCommitted(reservation))
+        #expect(await runtime.closedWindow?.id == reservation.window)
+        #expect(await runtime.closedWindow?.dynamicRounds == roundsBeforeExpiry)
+
+        for count in roundsBeforeExpiry + 1 ..< limit {
+            let receipt = try #require(await runtime.beginDynamicRound(reservation))
+            #expect(receipt.isValid)
+            #expect(await runtime.closedWindow?.dynamicRounds == count)
+            #expect(await runtime.closedWindow?.state == .open)
+            #expect(await runtime.failDynamicRound(reservation))
+        }
+        let twentieth = try #require(await runtime.beginDynamicRound(reservation))
+        #expect(await runtime.closedWindow?.dynamicRounds == limit)
+        #expect(await runtime.closedWindow?.state == .exhausted)
+        var delivered = false
+        twentieth.deliver { delivered = true }
+        #expect(delivered)
+        if !twentiethSucceeds {
+            #expect(await runtime.failDynamicRound(reservation) == false)
+            #expect(await runtime.beginDynamicRound(reservation) == nil)
+            #expect(await runtime.closedWindow?.dynamicRounds == limit)
+        }
+        #expect(await runtime.hold != nil)
+        await runtime.finishInit(reservation, success: twentiethSucceeds)
+        #expect(await runtime.closedWindow == nil)
+        #expect(await runtime.window == nil)
+        #expect(await runtime.hold == nil)
+    }
+
+    @Test("a new window neither lends its count to an expired attempt nor inherits that attempt's rounds")
+    func newWindowIsIndependentOfExpiredAttempt() async throws {
+        let (runtime, clock) = makeVirtualTimeRuntime()
+        try await runtime.setDynamicOffered(true)
+        _ = await runtime.open()
+        let connection = UUID()
+        let old = try await commitInit(runtime, connection: connection)
+        #expect(await runtime.beginDynamicRound(old) != nil)
+        try await expireByVirtualTime(runtime, clock: clock)
+        #expect(await runtime.beginDynamicRound(old) != nil)
+        #expect(await runtime.closedWindow?.dynamicRounds == 2)
+
+        let newID = await runtime.open()
+        #expect(await runtime.closedWindow == nil)
+        #expect(runtime.initAuthorization.isRevoked(old))
+        #expect(await runtime.beginDynamicRound(old) == nil)
+        #expect(await runtime.failDynamicRound(old) == false)
+        #expect(await runtime.window?.id == newID)
+        #expect(await runtime.window?.dynamicRounds == 0)
+        #expect(await runtime.window?.state == .open)
+
+        let current = try await commitInit(runtime, connection: connection)
+        #expect(await runtime.beginDynamicRound(current) != nil)
+        await runtime.finishInit(old, success: true)
+        #expect(await runtime.window?.id == newID)
+        #expect(await runtime.window?.dynamicRounds == 1)
+        #expect(await runtime.closedWindow == nil)
+        try await runtime.cancel(newID)
+    }
+
+    @Test("a closed window's count is kept only for an attempt it committed that is still in progress")
+    func closedWindowCountEndsWithItsAttempt() async throws {
+        let (runtime, clock) = makeVirtualTimeRuntime()
+        _ = await runtime.open()
+        try await expireByVirtualTime(runtime, clock: clock)
+        #expect(await runtime.closedWindow == nil)
+
+        let cancelledID = await runtime.open()
+        let cancelled = try await commitInit(runtime)
+        #expect(await runtime.beginDynamicRound(cancelled) != nil)
+        try await runtime.cancel(cancelledID)
+        #expect(await runtime.closedWindow == nil)
+        #expect(await runtime.beginDynamicRound(cancelled) == nil)
+        #expect(await runtime.failDynamicRound(cancelled) == false)
+
+        _ = await runtime.open()
+        let connection = UUID()
+        let dropped = try await commitInit(runtime, connection: connection)
+        #expect(await runtime.beginDynamicRound(dropped) != nil)
+        try await expireByVirtualTime(runtime, clock: clock)
+        #expect(await runtime.closedWindow?.dynamicRounds == 1)
+        await runtime.disconnect(connection)
+        #expect(await runtime.closedWindow == nil)
+        #expect(await runtime.beginDynamicRound(dropped) == nil)
+    }
+
+    @Test("replacement fences old expiry, success, rounds and acknowledgements")
     func staleCallbacksCannotChangeReplacement() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         let oldID = await runtime.open()
         let oldHold = try #require(await runtime.hold)
-        let oldLease = try #require(await runtime.admit(connection: UUID(), requiresOutputHold: false))
+        let old = try await commitInit(runtime)
         let newID = await runtime.open()
         let newHold = try #require(await runtime.hold)
         await runtime.expire(oldID)
-        await runtime.failed(oldLease, flow: .dynamicCode)
-        await runtime.end(oldLease, reason: .success)
+        #expect(await runtime.beginDynamicRound(old) == nil)
+        await runtime.finishInit(old, success: true)
         #expect(await runtime.window?.id == newID)
-        #expect(await runtime.window?.failedDynamicRounds == 0)
+        #expect(await runtime.window?.dynamicRounds == 0)
         #expect(await runtime.hold == newHold)
         await #expect(throws: SendspinDeviceError.stalePairingWindow(oldID)) { try await runtime.cancel(oldID) }
         await #expect(throws: SendspinDeviceError.stalePairingOutputHold(oldHold.id)) { try await runtime.acknowledge(oldHold.id) }
@@ -283,24 +432,24 @@ struct PairingWindowRuntimeTests {
         #expect(await runtime.hold == nil)
     }
 
-    @Test("cancelled pending rounds consume no failures and success closes authorization")
+    @Test("an attempt that begins no round counts nothing and success closes authorization")
     func cancellationAndSuccess() async throws {
         let runtime = PairingWindowRuntime()
         try await runtime.setDynamicOffered(true)
         _ = await runtime.open()
         let connection = UUID()
-        let cancelled = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
-        await runtime.end(cancelled, reason: .cancelled)
-        #expect(await runtime.window?.failedStaticAttempts == 0)
-        #expect(await runtime.window?.failedDynamicRounds == 0)
-        let emitting = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
-        await runtime.beganEmittingRound(emitting)
-        await runtime.end(emitting, reason: .cancelled)
-        #expect(await runtime.window?.failedDynamicRounds == 1)
-        await runtime.end(emitting, reason: .cancelled)
-        #expect(await runtime.window?.failedDynamicRounds == 1)
-        let success = try #require(await runtime.admit(connection: connection, requiresOutputHold: false))
-        await runtime.end(success, reason: .success)
+        let cancelled = try await commitInit(runtime, connection: connection)
+        await runtime.finishInit(cancelled)
+        #expect(await runtime.window?.staticAttempts == 0)
+        #expect(await runtime.window?.dynamicRounds == 0)
+        let begun = try await commitInit(runtime, connection: connection)
+        #expect(await runtime.beginDynamicRound(begun) != nil)
+        await runtime.finishInit(begun)
+        #expect(await runtime.window?.dynamicRounds == 1)
+        await runtime.finishInit(begun)
+        #expect(await runtime.window?.dynamicRounds == 1)
+        let success = try await commitInit(runtime, connection: connection)
+        await runtime.finishInit(success, success: true)
         #expect(await runtime.window == nil)
         #expect(await runtime.hold == nil)
     }
@@ -385,16 +534,15 @@ struct PairingWindowRuntimeTests {
             _ = try SendspinClient(device: device, name: "Rejected", roles: [], pairing: .display, access: .pairedOnly)
         }
         let connection = UUID()
-        let lease = try #require(await device.pairingWindowRuntime.admit(connection: connection, requiresOutputHold: false))
-        for _ in 0 ..< staticPairingWindowFailureLimit {
-            await device.pairingWindowRuntime.failed(lease, flow: .staticCode)
+        for _ in 0 ..< staticPairingAttemptLimit {
+            #expect(await device.pairingWindowRuntime.countStaticAttemptForTesting(connection: connection))
         }
         await device.pairingWindowRuntime.disconnect(connection)
         await first.close()
         let second = try SendspinClient(device: device, name: "Second", roles: [], pairing: .display, access: .pairedOnly)
         #expect(await second.pairingWindow?.id == id)
         #expect(await second.pairingWindow?.state == .exhausted)
-        #expect(await second.pairingWindow?.failedStaticAttempts == staticPairingWindowFailureLimit)
+        #expect(await second.pairingWindow?.staticAttempts == staticPairingAttemptLimit)
         #expect(await second.pairingOutputHold?.acknowledged == false)
         try await second.cancelPairingWindow(id)
         #expect(await device.pairingWindow == nil)

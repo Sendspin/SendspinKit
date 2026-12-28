@@ -18,6 +18,7 @@ actor HeldDiagnosticClock: ClockSyncProtocol {
         nil
     }
 
+    /// Holds the read until `release()`, then reports one accepted sample.
     func diagnosticSnapshot() async -> ClockSynchronizer.DiagnosticSnapshot? {
         do {
             try await withTaskCancellationHandler {
@@ -29,8 +30,10 @@ actor HeldDiagnosticClock: ClockSyncProtocol {
             } onCancel: {
                 Task { await self.cancel() }
             }
-        } catch {}
-        return nil
+        } catch {
+            return nil
+        }
+        return .oneAcceptedSample
     }
 
     func release() {

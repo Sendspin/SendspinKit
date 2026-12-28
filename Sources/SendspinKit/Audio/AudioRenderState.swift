@@ -174,8 +174,10 @@ struct AudioRenderState: @unchecked Sendable {
 
     private func waitFrames(_ span: PCMTimestampSpan, remaining: Int) -> Int {
         guard let now = renderLocalTime, let snapshot = timeSnapshot else { return 0 }
-        let target = snapshot.localTimeToServer(now.saturatingAdding(outputDelayUs)
-            .saturatingSubtracting(span.timelineAdjustmentUs ?? 0))
+        let target = snapshot.localTimeToServer(
+            now.saturatingAdding(outputDelayUs)
+                .saturatingSubtracting(span.timelineAdjustmentUs ?? 0)
+        )
         let drift = snapshot.useDrift ? snapshot.drift : 0
         let scale = 1 + drift
         guard scale.isFinite, scale > 0 else { return 0 }
@@ -370,8 +372,10 @@ struct AudioRenderState: @unchecked Sendable {
             outputDelayUs: outputDelayUs
         )
         let targetServerTime = timestampSpans.first.map { span in
-            snapshot.localTimeToServer(localNow.saturatingAdding(pipelineLatencyUs)
-                .saturatingAdding(outputDelayUs).saturatingSubtracting(span.timelineAdjustmentUs ?? 0))
+            snapshot.localTimeToServer(
+                localNow.saturatingAdding(pipelineLatencyUs)
+                    .saturatingAdding(outputDelayUs).saturatingSubtracting(span.timelineAdjustmentUs ?? 0)
+            )
         } ?? equilibriumServerTime
         let syncErrorUs = targetServerTime.saturatingSubtracting(cursorMicroseconds)
         lastSyncErrorUs = syncErrorUs

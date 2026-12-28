@@ -61,15 +61,39 @@ for SwiftUI.
   ownerless facade exactly once
   without clearing a newer owner.
   Competing handshakes use one provisional slot; the first activation has an absolute deadline of
-  the smaller of the configured timeout and thirty seconds. Unsupported-method retries after the
-  first activation use the ordinary phase timeout. Device-owned pairing windows outlive disconnect
+  the smaller of the configured timeout and thirty seconds, lasting until the first admissible
+  activation even after method rejection. Device-owned pairing windows outlive disconnect
   and sequential client leases; they are separate from client-owned admission lifetime.
 - **Activation admission:** long-term PSKs admit empty or playback activities; pairing PSKs and
   Sentinel also admit pairing and combined playback/pairing, with playback requiring unpaired access.
   Adding pairing does not quiesce playback; omitted roles persist subject to the session's rules.
 - **Role removal:** versioned-role differences clear metadata/color/controller state and scheduled
   updates, stop player/artwork/visualizer output, and discard their buffers; unchanged roles retain state.
-  Artwork end/removal/configuration changes invalidate pending image delivery and clear current artwork.
+  Artwork `stream/end` and role removal clear every channel's current image and discard pending ones.
+- **First metadata/color object:** the connection's `currentMetadata`/`currentColorState` stay `nil`
+  until the first object since the role became active. That object applies whatever its timestamp;
+  later future-timestamped ones become the pending update. The facade's copies are not the key,
+  because pairing holds and promotion rewrite them.
+- **Artwork channels:** `artworkPendingValidity` holds one token per channel and never leaves the
+  connection. A `stream/start` that changes a channel's streamed configuration replaces that token,
+  discarding only the channel's undelivered image and in-flight transfer; an image already delivered
+  stays current. `none` and omitted are the same configuration. A channel that stops being streamed
+  is also cleared by an empty `ArtworkData`. Outside an active artwork stream, well-formed artwork
+  messages are discarded and malformed ones still close.
+- **Artwork delivery order:** each delivery carries `artworkStreamValidity`, replaced only at artwork
+  `stream/end` and role removal, and a sequence number assigned under the lock that orders the public
+  `artwork` stream. Facade applications run as separate main-actor tasks, so `ArtworkDeliveryOrder`
+  (one per connection) makes `currentArtwork` match in-order application. A `stream/end` or role
+  removal reaching the control drain late leaves an image only when the current primary session's
+  still-open stream delivered it. The session is matched by token identity, not validity: a parked
+  session's tokens stay valid, and another session's image is always cleared.
+- **Artwork and visualizer `stream/start` objects are validated with the player's.** More artwork
+  channels than `WireValidation.maximumArtworkChannels`, a `width`/`height` below 1, or a visualizer
+  object missing `spectrum`/`tracks_downbeats` for its `types` throws before any role applies the
+  message. A visualizer configuration outside the current request is discarded without closing and
+  ends the facade's visualizer stream; a conditional field sent without its type is treated as absent.
+  The server's stream stays open across that discard: buffered frames are kept, later frames are
+  dropped, and the next usable `stream/start` updates the same stream.
 - **Re-handshake:** only keys change; roles, streams, buffers, clock filter, and unchanged artwork
   transfers persist, neither hello repeats, and only `server/activate` is admitted under new keys first.
 - **Lifetime = owned objects.** A supervisor task (`runLoop`), run-once teardown, an identity guard,
@@ -80,9 +104,16 @@ for SwiftUI.
   pre-adoption cleanup through it; adoption removes the pending candidate and installs its original transport.
 - **Lifecycle events are render-applied, async.** The first successful engine outcome per announced player stream emits `.streamStarted`; later outcomes emit `.streamFormatChanged`.
   Binary delivery is not wire-ordered against these events; `playerStreamActive` gates receipt, and tests assert within-class order and counts.
+- **A player `stream/start` is validated before any role applies it.** A format outside
+  `effectivePlayerFormats`, or a FLAC `codec_header` that `FLACStreamHeader.normalized` rejects,
+  throws and closes the connection; a session with no catalog accepts no player format.
 - **Stream classification uses wire identity.** `announcedPlayerStream` stores format and codec header
   in `handleStreamStart`; identical active announcements preserve the timeline, changed configurations
   preserve buffered audio, and failed starts retry; render-applied `currentStreamFormat` is not the key.
+  A FLAC header is stored with its last-metadata-block flag set, so that flag never changes identity;
+  the same stored value is what the engine receives. A `codec_header` on PCM or Opus is ignored unread.
+- **Initial `client/state` waits for one accepted clock sample for every role.** `publishClientState`
+  leaves `clientStateDirty` set until then, and `applyClockSample` publishes it.
 - **Start identity guards sibling tasks.** Engine start/format reports carry the start generation;
   the connection applies only the report matching its pending generation because the message loop
   and report drain are sibling tasks.
@@ -104,8 +135,10 @@ for SwiftUI.
 - **Device pairing authorization:** `PairingWindowRuntime` owns window lifetime and counters across
   sequential device client leases, or within a standalone client. Independent device subscriptions
   publish hold before window; session events never mutate window state. FIFO init commitment checks
-  runtime authorization synchronously. Static fifth failure exhausts without closing; disconnect frees
-  ownership without resetting counters; expiry preserves committed attempts; success closes its own window.
+  runtime authorization synchronously. The fifth static authentication receipt or twentieth dynamic round start
+  exhausts without closing, and that attempt or round may still complete; disconnect frees
+  ownership without resetting counters; expiry preserves committed attempts and keeps
+  counting their rounds against the closed window (`closedWindow`); success closes its own window.
 - **Pairing output transactions:** close registered data/facade gates before publishing a dynamic hold; opening awaits engine/backend suppression, native submission leases and queue stop/reset. Static-only windows expose no hold.
   Device attachment validates lease/configuration identity across suspension; configuration snapshots serialize with barriers. Failed updates throw and retain prior configuration behind closed gates.
   FIFO init checks current generation, internal readiness and host acknowledgement under authorization lock; cancellation revokes delivery and active attempts. See `docs/api-migration-pairing-windows.md`.
@@ -134,7 +167,8 @@ for SwiftUI.
 - `SendspinConnection+MessageHandling.swift` — activation cleanup, re-handshake, pairing lifecycle, and stream configuration.
 - `SendspinConnection+RequestFormat.swift` — output-route negotiation, preference snapshots, and fallback status.
 - `ActivationAdmissibility.swift` / `SendspinPersistenceProvider.swift` — activity admission and shared pairing policy runtime.
-- `SendspinConnection.artworkDeliveryValidity` — `SessionValidityToken` for pending artwork delivery invalidation.
+- `SendspinConnection.artworkPendingValidity` / `artworkStreamValidity` — per-channel undelivered-image tokens and the stream token deliveries carry.
+- `ArtworkDeliveryOrder.swift` — per-connection ordering of facade artwork applications.
 - `../../../Tests/SendspinKitTests/Client/PlayerStreamConfigurationTests.swift` — active-stream identity and retry coverage.
 - `ConnectionEvent.swift` — control-plane event enum + `ConnectionLifecycle`.
 - `SessionValidityToken.swift` — atomic check-and-yield guard for stale binary events.

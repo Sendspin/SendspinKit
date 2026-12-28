@@ -211,7 +211,10 @@ struct AudioPlayerTests {
     /// The pipeline latency used by both the engine and sync corrector includes the buffers
     /// `prepare()` primes and the device path beyond them. Omitting the device path understates
     /// how far ahead of the speaker the cursor runs.
-    @Test("pipeline latency counts the device path, not just our buffers")
+    @Test(
+        "pipeline latency counts the device path, not just our buffers",
+        .enabled(if: RealAudioTestGate.enabled, RealAudioTestGate.reason)
+    )
     func pipelineLatencyIncludesDeviceLatency() async throws {
         let player = AudioPlayer(pcmBufferCapacity: 1 << 18)
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)

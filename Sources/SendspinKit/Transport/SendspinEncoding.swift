@@ -20,7 +20,8 @@ enum SendspinEncoding {
     /// and payloads are all-optional, so any frame decodes "successfully" as the wrong
     /// type. The wire tag is the only reliable discriminator.
     static func messageType(of data: Data) -> String? {
-        guard String(data: data, encoding: .utf8) != nil,
+        guard (try? JSONWireStructure.validate(data)) != nil,
+              String(data: data, encoding: .utf8) != nil,
               let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               envelope["payload"] is [String: Any] else { return nil }
         return envelope["type"] as? String

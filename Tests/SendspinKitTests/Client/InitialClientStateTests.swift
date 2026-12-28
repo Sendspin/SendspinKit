@@ -118,36 +118,6 @@ struct InitialClientStateTests {
     }
 
     @Test
-    func latePlayerActivationCannotUseQueuedMetadataReadiness() async throws {
-        let fixture = try await makeEstablishedConnection(
-            clock: ClockSynchronizer(), activeRoles: [.metadataV1], roles: [.metadataV1, .playerV1]
-        )
-        let connection = fixture.connection
-        let transport = fixture.transport
-        let server = fixture.server
-        try #require(await waitUntil { await connection.clockSyncTask != nil })
-        await connection.clockSyncTask?.cancel()
-        await connection.clockSyncTask?.value
-        await transport.parkNextOutboundFrame()
-        let blocker = Task { try await connection.sendWrapped(ClientTimeMessage(payload: ClientTimePayload(clientTransmitted: -1))) }
-        try #require(await waitUntil { await transport.isOutboundFrameParked })
-        let publication = Task { try await connection.sendClientState() }
-        try #require(await waitUntil { await connection.outboundWaiters.count == 1 })
-        let activation = Task { await connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
-            activities: [.playback], activeRoles: [.metadataV1, .playerV1]
-        ))) }
-        try #require(await waitUntil { await connection.activeRoles.contains(.playerV1) })
-        await transport.releaseOutboundFrame()
-        try await blocker.value
-        try await publication.value
-        await activation.value
-        #expect(await states(server).isEmpty)
-        #expect(await connection.clientStateDirty)
-        #expect(await connection.playerStateSent == false)
-        await connection.shutdown()
-    }
-
-    @Test
     func fifoPublicationBuildsLatestSnapshotAfterWaiting() async throws {
         let fixture = try await makeEstablishedConnection()
         let connection = fixture.connection
@@ -208,27 +178,54 @@ struct InitialClientStateTests {
         try #require(published)
         let snapshots = await states(server)
         #expect(snapshots.allSatisfy { $0.payload.player == nil && $0.payload.available })
-        #expect(await connection.clientStateClockReady == false)
+        #expect(await connection.clientStateClockReady)
         #expect(await connection.clientStateDirty == false)
         await connection.shutdown()
     }
 
-    @Test(arguments: [VersionedRole.metadataV1, .artworkV1])
-    func nonPlayerStateDoesNotWaitForClock(role: VersionedRole) async throws {
+    @Test(arguments: [VersionedRole.metadataV1, .artworkV1, .controllerV1, .colorV1])
+    func nonPlayerStateWaitsForFirstAcceptedSample(role: VersionedRole) async throws {
         let clock = ClockSynchronizer()
         let artwork = try ArtworkStateObject(channels: [ArtworkStateChannel(source: .none)])
         let fixture = try await makeEstablishedConnection(
             clock: clock, activeRoles: [role], roles: [role],
             initialArtworkState: role == .artworkV1 ? artwork : nil
         )
-        #expect(await clock.totalSamplesAccepted == 0)
-        try await fixture.connection.sendClientState()
+        let connection = fixture.connection
         let server = fixture.server
-        let published = await waitUntil { await states(server).count == 1 }
-        try #require(published)
-        let state = try #require(await states(fixture.server).first)
+        try #require(await waitUntil { await connection.clockSyncTask != nil })
+        await connection.clockSyncTask?.cancel()
+        await connection.clockSyncTask?.value
+        #expect(await clock.totalSamplesAccepted == 0)
+        try await connection.sendClientState()
+        #expect(await states(server).isEmpty)
+        #expect(await connection.clientStateDirty)
+        #expect(await connection.initialClientStateSent == false)
+
+        // A rejected measurement leaves the filter empty and the state pending.
+        await connection.applyClockSample(ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: 100, serverReceived: 100, serverTransmitted: 120
+        )), clientReceived: 110)
+        #expect(await clock.totalSamplesAccepted == 0)
+        #expect(await states(server).isEmpty)
+        #expect(await connection.clientStateDirty)
+
+        await connection.applyClockSample(ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: 200, serverReceived: 250, serverTransmitted: 250
+        )), clientReceived: 220)
+        #expect(await clock.totalSamplesAccepted == 1)
+        #expect(await connection.clientStateDirty == false)
+        #expect(await connection.initialClientStateSent)
+        try #require(await waitUntil { await states(server).count == 1 })
+        let state = try #require(await states(server).first)
         #expect(state.payload.available)
         #expect(state.payload.player == nil)
-        await fixture.connection.shutdown()
+
+        // Later samples republish nothing once the pending state is delivered.
+        await connection.applyClockSample(ServerTimeMessage(payload: ServerTimePayload(
+            clientTransmitted: 300, serverReceived: 350, serverTransmitted: 350
+        )), clientReceived: 320)
+        #expect(await states(server).count == 1)
+        await connection.shutdown()
     }
 }

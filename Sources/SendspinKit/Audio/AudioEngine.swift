@@ -1379,6 +1379,8 @@ actor AudioEngine {
             if let pendingBoundary {
                 formatBoundaries[streamGeneration] = pendingBoundary
             }
+            // A full clear starts a new timeline, so later chunks play at their own timestamps.
+            playbackTimeline = AudioChunkPlaybackTimeline()
             signalStartupCoordinator(.stateChanged)
             if !outputHasStarted, let format = startupFormat {
                 startupBuffer = StartupBuffer(

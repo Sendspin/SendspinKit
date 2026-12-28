@@ -4,6 +4,7 @@ struct RoleDecodeContext {
     let activeRoles: Set<VersionedRole>
     let activities: Set<Activity>
     var supportedCommands: Set<PlayerCommand>?
+    var remoteNamingAllowed = false
 
     func filtering(_ data: Data, messageType: String) throws -> Data {
         let candidates: [(String, VersionedRole)]
@@ -31,6 +32,11 @@ struct RoleDecodeContext {
            let rawCommand = player["command"] as? String,
            !supportedCommands.contains(where: { $0.rawValue == rawCommand }) {
             payload.removeValue(forKey: "player")
+        }
+        if messageType == ServerCommandMessage.typeString {
+            if !remoteNamingAllowed || (payload["client"] as? [String: Any])?["command"] as? String != "set_name" {
+                payload.removeValue(forKey: "client")
+            }
         }
         envelope["payload"] = payload
         return try JSONSerialization.data(withJSONObject: envelope)

@@ -17,12 +17,8 @@ struct StreamStartPayload: Codable, Equatable {
     let visualizer: StreamStartVisualizer?
 }
 
-/// Player stream configuration within stream/start.
-///
-/// `codec` is `String` rather than `AudioCodec` because this is a server-provided
-/// type — the server may support codecs the client doesn't know about yet. The client
-/// validates the codec when building `AudioFormatSpec` and surfaces a structured
-/// `.unsupportedCodec` error if it's unrecognized.
+/// Player stream configuration within stream/start. `codec` is a `String` so any value
+/// decodes; the connection closes unless the format is one the session advertised.
 struct StreamStartPlayer: Codable, Equatable {
     let codec: String
     let sampleRate: Int

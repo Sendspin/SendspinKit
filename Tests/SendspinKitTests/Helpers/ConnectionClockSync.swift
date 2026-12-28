@@ -1,5 +1,12 @@
 @testable import SendspinKit
 
+extension ClockSynchronizer.DiagnosticSnapshot {
+    /// Diagnostics for a clock double that models one accepted measurement.
+    static var oneAcceptedSample: Self {
+        Self(offset: 0, rtt: 0, rawRtt: 0, rawRttWasRejected: false, drift: 0, estimatedError: 0, sampleCount: 1)
+    }
+}
+
 extension SendspinConnection {
     func completeTestClockBurst() async {
         for _ in 0 ..< ClockSyncBurstStateMachine.requestCount {

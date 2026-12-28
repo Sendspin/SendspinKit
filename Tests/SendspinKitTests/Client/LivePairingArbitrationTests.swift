@@ -125,7 +125,7 @@ struct LivePairingArbitrationTests {
         try await server.sendJSON(#require(String(data: data, encoding: .utf8)))
         let goodbyeData = try await waitForLivePairingMessage(server, type: ClientGoodbyeMessage.typeString)
         #expect(try JSONDecoder().decode(ClientGoodbyeMessage.self, from: goodbyeData).payload.reason == .pairingRequired)
-        #expect(await connection.pairingActivateCounter == previousCounter)
+        #expect(await connection.pairingActivateCounter == previousCounter + 1)
         #expect(await server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).isEmpty)
         #expect(await server.clientJSONMessages(ofType: ClientPairPendingMessage.typeString).isEmpty)
         await client.disconnect()

@@ -193,8 +193,7 @@ final class CLIPlayer {
             await display.updateMetadata(
                 title: metadata.title,
                 artist: metadata.artist,
-                album: metadata.album,
-                artworkUrl: metadata.artworkURL
+                album: metadata.album
             )
 
         // Explicit cases keep this example current as events evolve; apps may use `default: break` to ignore other events.
@@ -268,9 +267,6 @@ final class CLIPlayer {
             print("[METADATA] Track: \(metadata.title ?? "unknown")")
             print("[METADATA] Artist: \(metadata.artist ?? "unknown")")
             print("[METADATA] Album: \(metadata.album ?? "unknown")")
-            if let artworkUrl = metadata.artworkURL {
-                print("[METADATA] Artwork URL: \(artworkUrl)")
-            }
 
         case let .controllerStateUpdated(state):
             let cmds = state.supportedCommands.map(\.rawValue).joined(separator: ",")
@@ -556,7 +552,6 @@ actor StatusDisplay {
     private var trackTitle: String?
     private var trackArtist: String?
     private var trackAlbum: String?
-    private var trackArtworkUrl: String?
     private var clockOffset: Int64 = 0
     private var clockRTT: Int64 = 0
     private var clockSamples: Int64 = 0
@@ -629,11 +624,10 @@ actor StatusDisplay {
         isMuted = muted
     }
 
-    func updateMetadata(title: String?, artist: String?, album: String?, artworkUrl: String?) {
+    func updateMetadata(title: String?, artist: String?, album: String?) {
         trackTitle = title
         trackArtist = artist
         trackAlbum = album
-        trackArtworkUrl = artworkUrl
     }
 
     private func render() {
@@ -666,9 +660,6 @@ actor StatusDisplay {
         }
         if let album = trackAlbum {
             output += "  Album:   \(album)\n"
-        }
-        if let artworkUrl = trackArtworkUrl {
-            output += "  Artwork: \(ANSI.dim)\(artworkUrl)\(ANSI.reset)\n"
         }
         output += "\n"
 

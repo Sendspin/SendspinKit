@@ -4,6 +4,134 @@ import Testing
 
 @Suite(.serialized)
 struct ScheduledPresentationTests {
+    private static let establishedTitle = "established"
+    private static let establishedColor = SendspinColor(red: 9, green: 9, blue: 9)
+
+    /// Gives the role a current state, so a later future-timestamped object is scheduled instead of applied as the first.
+    private func establishCurrentState(
+        on connection: SendspinConnection, at timestamp: Int64, metadata: Bool = false, color: Bool = false
+    ) async {
+        await connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
+            metadata: metadata ? ServerMetadataState(timestamp: timestamp, title: Self.establishedTitle) : nil,
+            color: color ? ServerColorState(timestamp: timestamp, primary: Self.establishedColor) : nil
+        )))
+    }
+
+    private func futureState(timestamp: Int64, title: String, color: SendspinColor) -> ServerStateMessage {
+        ServerStateMessage(payload: ServerStatePayload(
+            metadata: ServerMetadataState(timestamp: timestamp, title: title),
+            color: ServerColorState(timestamp: timestamp, primary: color)
+        ))
+    }
+
+    private func metadataAndColorConnection(
+        schedule: ManualTestClock, sleeper: ScheduledTestSleeper
+    ) async throws -> EstablishedConnectionFixture {
+        try await makeEstablishedConnection(
+            clock: ScheduledTestClock(), activeRoles: [.metadataV1, .colorV1], roles: [.metadataV1, .colorV1],
+            scheduleNow: { schedule.now }, scheduleSleep: { duration in try await sleeper.sleep(duration) }
+        )
+    }
+
+    @Test("the first metadata and color objects apply at once on the wire; later future ones are scheduled")
+    func firstObjectAppliesImmediatelyAndLaterFutureObjectsAreScheduled() async throws {
+        let schedule = ManualTestClock(now: 0)
+        let sleeper = ScheduledTestSleeper()
+        let fixture = try await metadataAndColorConnection(schedule: schedule, sleeper: sleeper)
+        let connection = fixture.connection
+        let first = SendspinColor(red: 1, green: 1, blue: 1)
+        let later = SendspinColor(red: 2, green: 2, blue: 2)
+        let firstState = futureState(timestamp: 200, title: "first", color: first)
+        try await fixture.server.injectText(#require(String(data: JSONEncoder().encode(firstState), encoding: .utf8)))
+
+        #expect(await waitUntil { await connection.currentMetadata?.title == "first" })
+        #expect(await waitUntil { await connection.currentColorState?.primary == first })
+        #expect(await connection.metadataPending == nil)
+        #expect(await connection.colorPending == nil)
+        #expect(await sleeper.waitingCount == 0)
+
+        await connection.handleServerState(futureState(timestamp: 300, title: "later", color: later))
+        #expect(await waitUntil { await sleeper.waitingCount == 2 })
+        #expect(await connection.metadataPending?.metadata.title == "later")
+        #expect(await connection.colorPending?.color.primary == later)
+        #expect(await connection.currentMetadata?.title == "first")
+        #expect(await connection.currentColorState?.primary == first)
+        await connection.shutdown()
+    }
+
+    @Test("a re-added role applies its first object at once")
+    func reAddedRoleAppliesItsFirstObjectImmediately() async throws {
+        let schedule = ManualTestClock(now: 0)
+        let sleeper = ScheduledTestSleeper()
+        let fixture = try await metadataAndColorConnection(schedule: schedule, sleeper: sleeper)
+        let connection = fixture.connection
+        await establishCurrentState(on: connection, at: 0, metadata: true, color: true)
+        await connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback], activeRoles: []
+        )))
+        await connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback], activeRoles: [.metadataV1, .colorV1]
+        )))
+        let readded = SendspinColor(red: 3, green: 3, blue: 3)
+
+        await connection.handleServerState(futureState(timestamp: 200, title: "re-added", color: readded))
+
+        #expect(await connection.currentMetadata?.title == "re-added")
+        #expect(await connection.currentColorState?.primary == readded)
+        #expect(await connection.metadataPending == nil)
+        #expect(await connection.colorPending == nil)
+        #expect(await sleeper.waitingCount == 0)
+        await connection.shutdown()
+    }
+
+    @Test("an activation that leaves a role active does not make its next object a first one")
+    func unchangedRoleStillSchedulesAfterActivation() async throws {
+        let schedule = ManualTestClock(now: 0)
+        let sleeper = ScheduledTestSleeper()
+        let fixture = try await metadataAndColorConnection(schedule: schedule, sleeper: sleeper)
+        let connection = fixture.connection
+        await establishCurrentState(on: connection, at: 0, metadata: true, color: true)
+        await connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback], activeRoles: [.metadataV1, .colorV1]
+        )))
+        let scheduled = SendspinColor(red: 4, green: 4, blue: 4)
+
+        await connection.handleServerState(futureState(timestamp: 200, title: "scheduled", color: scheduled))
+
+        #expect(await waitUntil { await sleeper.waitingCount == 2 })
+        #expect(await connection.metadataPending?.metadata.title == "scheduled")
+        #expect(await connection.colorPending?.color.primary == scheduled)
+        #expect(await connection.currentMetadata?.title == Self.establishedTitle)
+        #expect(await connection.currentColorState?.primary == Self.establishedColor)
+        await connection.shutdown()
+    }
+
+    @Test("a re-handshake that leaves a role active does not make its next object a first one")
+    func unchangedRoleStillSchedulesAfterRehandshake() async throws {
+        let schedule = ManualTestClock(now: 0)
+        let sleeper = ScheduledTestSleeper()
+        let fixture = try await metadataAndColorConnection(schedule: schedule, sleeper: sleeper)
+        let connection = fixture.connection
+        let server = fixture.server
+        await establishCurrentState(on: connection, at: 0, metadata: true, color: true)
+        try await server.beginRehandshake(to: .sentinel)
+        try #require(await waitUntil { await server.rehandshakeComplete })
+        try #require(await waitUntil { await connection.awaitingRehandshakeActivation })
+        try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1, .colorV1])
+        try #require(await waitUntil { await connection.isRehandshakeInProgress == false })
+        let scheduled = SendspinColor(red: 5, green: 5, blue: 5)
+        let state = futureState(timestamp: 200, title: "scheduled", color: scheduled)
+
+        try await server.sendJSON(#require(String(data: JSONEncoder().encode(state), encoding: .utf8)))
+
+        #expect(await waitUntil { await sleeper.waitingCount == 2 })
+        #expect(await connection.metadataPending?.metadata.title == "scheduled")
+        #expect(await connection.colorPending?.color.primary == scheduled)
+        #expect(await connection.currentMetadata?.title == Self.establishedTitle)
+        #expect(await connection.currentColorState?.primary == Self.establishedColor)
+        await connection.shutdown()
+    }
+
     @Test("metadata removal discards an update even when its canceled sleeper fires")
     func metadataRemovalDiscardsScheduledUpdate() async throws {
         let schedule = ManualTestClock(now: 0)
@@ -12,8 +140,9 @@ struct ScheduledPresentationTests {
             clock: ScheduledTestClock(), activeRoles: [.metadataV1], roles: [.metadataV1],
             scheduleNow: { schedule.now }, scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
+        await establishCurrentState(on: fixture.connection, at: 0, metadata: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(timestamp: 200, title: .value("scheduled"))
+            metadata: ServerMetadataState(timestamp: 200, title: "scheduled")
         )))
         #expect(await waitUntil { await sleeper.waitingCount == 1 })
         await fixture.connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
@@ -35,6 +164,7 @@ struct ScheduledPresentationTests {
             scheduleNow: { schedule.now }, scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
         let due: Int64 = 200
+        await establishCurrentState(on: fixture.connection, at: 0, color: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
             color: ServerColorState(timestamp: due)
         )))
@@ -59,14 +189,15 @@ struct ScheduledPresentationTests {
             scheduleNow: { schedule.now },
             scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
-        let metadata = ServerMetadataState(timestamp: 200, title: .value("future"))
+        await establishCurrentState(on: fixture.connection, at: schedule.now, metadata: true)
+        let metadata = ServerMetadataState(timestamp: 200, title: "future")
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: metadata)))
         #expect(
             await waitUntil(timeout: .seconds(2)) { await sleeper.waitingCount == 1 },
             "The future metadata update must park in the injected sleeper"
         )
         #expect(await fixture.connection.metadataPending != nil)
-        #expect(await fixture.connection.currentMetadata == nil)
+        #expect(await fixture.connection.currentMetadata?.title == Self.establishedTitle)
 
         schedule.now = 200
         await sleeper.fireNext()
@@ -82,13 +213,14 @@ struct ScheduledPresentationTests {
     func futureMetadataReplacementIsUnconditional() async throws {
         let schedule = ManualTestClock(now: 0)
         let fixture = try await makeEstablishedConnection(clock: ScheduledTestClock(), scheduleNow: { schedule.now }, scheduleSleep: { _ in })
+        await establishCurrentState(on: fixture.connection, at: schedule.now, metadata: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 200,
-            title: .value("newer")
+            title: "newer"
         ))))
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 100,
-            title: .value("older")
+            title: "older"
         ))))
         #expect(await fixture.connection.metadataPending?.metadata.title == "older")
         _ = schedule
@@ -99,13 +231,15 @@ struct ScheduledPresentationTests {
     func presentMetadataDiscardsPending() async throws {
         let schedule = ManualTestClock(now: 100)
         let fixture = try await makeEstablishedConnection(clock: ScheduledTestClock(), scheduleNow: { schedule.now }, scheduleSleep: { _ in })
+        await establishCurrentState(on: fixture.connection, at: schedule.now, metadata: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 200,
-            title: .value("pending")
+            title: "pending"
         ))))
+        #expect(await fixture.connection.metadataPending?.metadata.title == "pending")
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 100,
-            title: .value("now")
+            title: "now"
         ))))
         let connection = fixture.connection
         #expect(await waitUntil(timeout: .seconds(2)) { await connection.metadataPending == nil })
@@ -113,51 +247,30 @@ struct ScheduledPresentationTests {
         await fixture.connection.shutdown()
     }
 
-    @Test("null metadata and color role objects clear state and pending values")
-    func nullRolesClearStateAndPending() async throws {
-        let schedule = ManualTestClock(now: 0)
-        let fixture = try await makeEstablishedConnection(clock: ScheduledTestClock(), scheduleNow: { schedule.now }, scheduleSleep: { _ in })
-        let color = ServerColorState(timestamp: 100, primary: .value(SendspinColor(red: 1, green: 2, blue: 3)))
-        await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(timestamp: 100, title: .value("old")),
-            color: color
-        )))
-        await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            metadataDelta: .null,
-            colorDelta: .null
-        )))
-        for _ in 0 ..< 4 {
-            await Task.yield()
+    @Test("null metadata and color role objects are invalid")
+    func nullRolesAreInvalid() {
+        for role in ["metadata", "color"] {
+            let data = Data("{\"type\":\"server/state\",\"payload\":{\"\(role)\":null}}".utf8)
+            #expect(throws: (any Error).self) {
+                try JSONDecoder().decode(ServerStateMessage.self, from: data)
+            }
         }
-        #expect(await fixture.connection.currentMetadata == nil)
-        #expect(await fixture.connection.metadataPending == nil)
-        #expect(await fixture.connection.currentColorState == nil)
-        #expect(await fixture.connection.colorPending == nil)
-        let events = await connectionEvents(fixture.connection)
-        #expect(events.contains {
-            if case .metadataCleared = $0 {
-                return true
-            }; return false
-        })
-        #expect(events.contains {
-            if case .colorStateCleared = $0 {
-                return true
-            }; return false
-        })
-        await fixture.connection.shutdown()
     }
 
-    @Test("null clears established metadata and color immediately")
-    func nullClearsEstablishedMetadataAndColor() async throws {
-        let fixture = try await makeEstablishedConnection(clock: ScheduledTestClock(), scheduleNow: { 100 })
+    @Test("role removal clears established metadata and color immediately")
+    func removalClearsEstablishedMetadataAndColor() async throws {
+        let fixture = try await makeEstablishedConnection(
+            clock: ScheduledTestClock(), activeRoles: [.metadataV1, .colorV1],
+            roles: [.metadataV1, .colorV1], scheduleNow: { 100 }
+        )
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(timestamp: 50, title: .value("current")),
-            color: ServerColorState(timestamp: 50, primary: .value(SendspinColor(red: 1, green: 2, blue: 3)))
+            metadata: ServerMetadataState(timestamp: 50, title: "current"),
+            color: ServerColorState(timestamp: 50, primary: SendspinColor(red: 1, green: 2, blue: 3))
         )))
         #expect(await fixture.connection.currentMetadata?.title == "current")
         #expect(await fixture.connection.currentColorState?.primary?.red == 1)
-        await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            metadataDelta: .null, colorDelta: .null
+        await fixture.connection.handleServerActivate(ServerActivateMessage(payload: ServerActivatePayload(
+            activities: [.playback], activeRoles: []
         )))
         #expect(await fixture.connection.currentMetadata == nil)
         #expect(await fixture.connection.currentColorState == nil)
@@ -178,8 +291,9 @@ struct ScheduledPresentationTests {
             )]),
             scheduleNow: { schedule.now }, scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
-        let metadata = ServerMetadataState(timestamp: 100, title: .value("metadata"))
-        let color = ServerColorState(timestamp: 100, primary: .value(SendspinColor(red: 1, green: 1, blue: 1)))
+        await establishCurrentState(on: fixture.connection, at: schedule.now, metadata: true, color: true)
+        let metadata = ServerMetadataState(timestamp: 100, title: "metadata")
+        let color = ServerColorState(timestamp: 100, primary: SendspinColor(red: 1, green: 1, blue: 1))
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: metadata, color: color)))
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.sendClientState()
@@ -188,7 +302,7 @@ struct ScheduledPresentationTests {
             artwork: StreamStartArtwork(channels: [StreamArtworkChannelConfig(source: .album, format: .jpeg, width: 8, height: 8)]),
             visualizer: nil
         ))
-        await fixture.connection.handleStreamStart(streamStart)
+        try await fixture.connection.handleStreamStart(streamStart)
         try await fixture.connection.handleArtworkBinary(announce(timestamp: 100, totalSize: 1))
         try await fixture.connection.handleArtworkBinary(part(data: Data([8])))
         #expect(
@@ -217,12 +331,13 @@ struct ScheduledPresentationTests {
             clock: ScheduledTestClock(), scheduleNow: { schedule.now },
             scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
+        await establishCurrentState(on: fixture.connection, at: schedule.now, color: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            color: ServerColorState(timestamp: 200, primary: .value(SendspinColor(red: 2, green: 2, blue: 2)))
+            color: ServerColorState(timestamp: 200, primary: SendspinColor(red: 2, green: 2, blue: 2))
         )))
         #expect(await waitUntil(timeout: .seconds(2)) { await sleeper.waitingCount == 1 })
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(
-            color: ServerColorState(timestamp: 100, primary: .value(SendspinColor(red: 1, green: 1, blue: 1)))
+            color: ServerColorState(timestamp: 100, primary: SendspinColor(red: 1, green: 1, blue: 1))
         )))
         #expect(await fixture.connection.colorPending?.color.primary?.red == 1)
         schedule.now = 100
@@ -241,9 +356,10 @@ struct ScheduledPresentationTests {
             scheduleNow: { schedule.now },
             scheduleSleep: { duration in try await sleeper.sleep(duration) }
         )
+        await establishCurrentState(on: fixture.connection, at: schedule.now, metadata: true)
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 100,
-            title: .value("stale")
+            title: "stale"
         ))))
         #expect(
             await waitUntil(timeout: .seconds(2)) { await sleeper.waitingCount == 1 },
@@ -251,7 +367,7 @@ struct ScheduledPresentationTests {
         )
         await fixture.connection.handleServerState(ServerStateMessage(payload: ServerStatePayload(metadata: ServerMetadataState(
             timestamp: 200,
-            title: .value("current")
+            title: "current"
         ))))
         #expect(
             await waitUntil(timeout: .seconds(2)) { await sleeper.waitingCount == 2 },
@@ -264,7 +380,10 @@ struct ScheduledPresentationTests {
         await sleeper.fireNext()
         await Task.yield()
         let connection = fixture.connection
-        #expect(await connection.currentMetadata == nil, "A late replaced sleeper must re-check the current pending due time")
+        #expect(
+            await connection.currentMetadata?.title == Self.establishedTitle,
+            "A late replaced sleeper must re-check the current pending due time"
+        )
 
         schedule.now = 200
         await sleeper.fireNext()

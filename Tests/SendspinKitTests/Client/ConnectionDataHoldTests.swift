@@ -16,7 +16,7 @@ struct ConnectionDataHoldTests {
             delivery.yieldArtworkIfValid(
                 ArtworkData(channel: channel, data: Data([1]), localDisplayTime: nil),
                 validity: validity,
-                deliveryValidity: SessionValidityToken()
+                streamValidity: SessionValidityToken()
             )
         }
         delivery.setOutputHold(PairingOutputHoldID())
@@ -25,7 +25,7 @@ struct ConnectionDataHoldTests {
             delivery.yieldArtworkIfValid(
                 ArtworkData(channel: channel, data: Data([2]), localDisplayTime: nil),
                 validity: validity,
-                deliveryValidity: SessionValidityToken()
+                streamValidity: SessionValidityToken()
             )
         }
         delivery.setOutputHold(nil)
@@ -82,13 +82,13 @@ struct ConnectionDataHoldTests {
                 types: [],
                 rateMax: 1
             ).bufferCapacity),
-            artworkObserver: { value, _ in Task { await captured.set(value) } }
+            artworkObserver: { delivery in Task { await captured.set(delivery.artwork) } }
         )
         delivery.promoteToPrimary()
         delivery.yieldArtworkIfValid(
             ArtworkData(channel: 0, data: Data([1]), localDisplayTime: nil),
             validity: validity,
-            deliveryValidity: SessionValidityToken()
+            streamValidity: SessionValidityToken()
         )
         #expect(await waitUntil { await captured.value != nil })
         let queued = try #require(await captured.value)

@@ -6,7 +6,7 @@ A Swift client library for the [Sendspin Protocol](https://github.com/Sendspin/s
 
 - **Player Role** — Synchronized audio playback with microsecond-precision clock sync
 - **Controller Role** — Play, pause, skip, volume, shuffle, repeat across device groups
-- **Metadata Role** — Track info, artwork URLs, and playback progress
+- **Metadata Role** — Track info and playback progress
 - **Artwork Role** — Album art delivery with format and resolution negotiation
 - **Visualizer Role** — Configurable beat, loudness, peak, and spectrum data
 - **Color Role** — Synchronized album and audio-derived color themes
@@ -127,8 +127,7 @@ execute it. Library record mutations and trust promotion refresh live session ca
 changing records outside the library's mutation interfaces, call `try await client.refreshPairingState()`;
 a failed reload throws and leaves delay authorization restricted until a successful refresh.
 Already encrypted outbound state frames cannot be withdrawn. Durable storage remains owned by the
-host app; this behavior adds neither polling nor library disk storage. Optional remote naming and
-multichannel-group capabilities are not implemented.
+host app; this behavior adds neither polling nor library disk storage.
 
 ### API behavior
 
@@ -142,6 +141,33 @@ multichannel-group capabilities are not implemented.
 - `ClientEvent.pairingAttemptSuperseded` identifies superseded attempt UI without reporting an operator abort.
 - `cancelPairing(attemptID:)` cancels only that attempt, not its device-owned authorization window.
 - Dynamic pairing requires acknowledgement of the current output hold only after the host clears all retained server-driven presentation and externally committed audio through its final submission barrier.
+
+### Names and multichannel speaker assignments
+
+`client.name`, `client.multichannelGroup`, and `client.settings` read the latest shared settings,
+including changes from either server session. These getters are **not Observation-tracked**:
+consume `settingsChanges()` and copy snapshots into UI-owned state to update SwiftUI views.
+Restore host-persisted values before connecting:
+
+```swift
+try client.setName(savedName)
+try client.setMultichannelGroup(savedGroup) // nil removes the group
+try client.setRemoteNamingEnabled(true)
+try client.setRemoteMultichannelGroupEnabled(true)
+```
+
+Both remote opt-ins default to `false`; restoring or reporting a group does not enable remote edits.
+Enable them only when your app persists accepted changes across restarts. Consume
+`client.settingsChanges()` to receive the current snapshot followed by ordered changes from local
+setters and all sessions. `version` orders snapshots within one client lifetime; serialize durable
+writes so older asynchronous saves cannot replace newer values. The stream survives disconnect and
+finishes on `close()`. No device storage or audio channel mapping is changed by these APIs.
+
+`MultichannelGroup` and `MultichannelSpeaker` validate protocol byte/count bounds and preserve unknown
+channel strings unchanged. `MultichannelGroup.generateID()` creates a secure random identifier;
+known speaker conveniences include `.frontLeft`, `.frontRight`, and `.lfe`. Names are limited to
+64 UTF-8 bytes. A separately owned `ClientAdvertiser` is not renamed automatically: the host should
+recreate/update its advertising configuration to keep its advertised name consistent with the client.
 
 ### Group membership and external sources
 
@@ -211,9 +237,12 @@ never retarget a stale UI action to a newer attempt.
 
 Windows belong to the device across sequential client owners and disconnects. A standalone client
 provides the same APIs within its own lifetime. Attempt timeout or cancellation does not close a
-window; fifth static and twentieth dynamic failures exhaust it without closing it. A fresh operator
+window. The window counts a static attempt when `server/pair-auth` arrives and a dynamic round when
+`server/pair-init` begins it, whatever their outcome; the fifth static attempt or twentieth dynamic
+round exhausts it without closing it, and that attempt or round may still complete. A fresh operator
 opening replaces the window and counters; success closes its own window. Expiry prevents new init
-but preserves a committed attempt and any required hold. Static-only windows need no host hold
+but preserves a committed attempt and any required hold; that attempt's later dynamic rounds still
+count against the expired window's round limit. Static-only windows need no host hold
 acknowledgement. Unverified peer identity and operator consent are not server trust; successful
 pairing establishes `.user` trust.
 

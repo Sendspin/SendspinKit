@@ -18,7 +18,7 @@ struct PairingAppLayerTests {
         #expect(try JSONDecoder().decode(PairAbortMessage.self, from: abort).payload.reason == .userCancelled)
         #expect(session.client.currentPairing?.id == attempt.id)
         #expect(await waitUntil { await MainActor.run {
-            session.client.currentPairing?.phase == .ended(.userCancelled)
+            session.client.currentPairing?.phase == .ended(PairAbortReason.userCancelled.rawValue)
         } })
         #expect(session.client.connection != nil)
         await session.client.disconnect()
@@ -38,7 +38,7 @@ struct PairingAppLayerTests {
         #expect(session.client.connection === primary)
         #expect(session.client.currentPairing?.id == attempt.id)
         #expect(await waitUntil { await MainActor.run {
-            session.client.currentPairing?.phase == .ended(.userCancelled)
+            session.client.currentPairing?.phase == .ended(PairAbortReason.userCancelled.rawValue)
         } })
         await session.client.disconnect()
     }
@@ -107,7 +107,7 @@ struct PairingAppLayerTests {
         #expect(session.client.currentPairing?.id == first.id)
 
         try await session.client.cancelPairing(attemptID: first.id)
-        #expect(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(.userCancelled) } })
+        #expect(await waitUntil { await MainActor.run { session.client.currentPairing?.phase == .ended(PairAbortReason.userCancelled.rawValue) } })
         #expect(session.client.currentPairing?.id == first.id)
         await session.client.disconnect()
     }

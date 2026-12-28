@@ -15,6 +15,16 @@ final class EstablishedConnectionFixture: Sendable {
     }
 }
 
+/// Stereo 16-bit 44.1 kHz PCM, the player format most direct fixtures advertise and announce.
+func stereoPCMFixtureFormat() throws -> AudioFormatSpec {
+    try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
+}
+
+/// The FLAC counterpart of `stereoPCMFixtureFormat()`, for announcements that differ only in their header.
+func stereoFLACFixtureFormat() throws -> AudioFormatSpec {
+    try AudioFormatSpec(codec: .flac, channels: 2, sampleRate: 44_100, bitDepth: 16)
+}
+
 /// Direct-connection path: establish Noise, admit metadata before construction,
 /// then transfer the encrypted channel to `SendspinConnection`.
 func makeEstablishedConnection(
@@ -29,8 +39,11 @@ func makeEstablishedConnection(
     pskCategory: PskCategory = .sentinel,
     matchedPskId: String? = nil,
     pairingStore: (any PairingRecordStore)? = nil,
+    settingsRuntime: ClientSettingsRuntime? = nil,
     pairingConfigurationRuntime: PairingConfigurationRuntime? = nil,
+    activationGate: ConnectionActivationGate? = nil,
     unpairedAccessEnabled: Bool = true,
+    playerFormats: [AudioFormatSpec]? = nil,
     engine: AudioEngine? = nil,
     audioSink: AsyncStream<AudioChunk>.Continuation = AsyncStream<AudioChunk>.makeStream().1,
     artworkSink: AsyncStream<ArtworkData>.Continuation = AsyncStream<ArtworkData>.makeStream().1,
@@ -60,9 +73,7 @@ func makeEstablishedConnection(
         clock = suppliedClock
     } else {
         let establishedClock = ClockSynchronizer()
-        await establishedClock.processServerTime(
-            clientTransmitted: 1, serverReceived: 2, serverTransmitted: 2, clientReceived: 3
-        )
+        await establishedClock.processServerTime(clientTransmitted: 1, serverReceived: 2, serverTransmitted: 2, clientReceived: 3)
         clock = establishedClock
     }
     let transport = suppliedTransport ?? MockTransport()
@@ -107,9 +118,12 @@ func makeEstablishedConnection(
         serverName: "Direct Test Server",
         activities: activities,
         activeRoles: activeRoles,
+        // A fixture that starts in pairing models one counted pairing activation.
+        pairingActivationCount: activities.contains(.pairing) ? 1 : 0,
         pskCategory: pskCategory,
         matchedPskId: matchedPskId ?? psk.pskId,
         pairingStore: pairingStore,
+        settingsRuntime: settingsRuntime,
         pairingConfigurationRuntime: pairingConfigurationRuntime,
         identityPrivateKey: outcomeIdentityPrivateKey,
         serverStaticPublicKey: outcomeServerStaticPublicKey,
@@ -127,12 +141,14 @@ func makeEstablishedConnection(
             visualizerV1Support: nil
         ),
         unpairedAccessEnabled: unpairedAccessEnabled,
+        effectivePlayerFormats: playerFormats,
         scheduleNow: scheduleNow,
         scheduleSleep: scheduleSleep,
         audioSink: audioSink,
         artworkSink: artworkSink,
         visualizerSink: visualizerSink,
         visualizerDelivery: visualizerDelivery,
+        activationGate: activationGate,
         admissionCoordinator: admissionCoordinator,
         emitRawAudio: emitRawAudio,
         artworkObserver: artworkObserver,

@@ -120,7 +120,8 @@ struct FrameOrderingTests {
             playerConfig: PlayerConfiguration(
                 bufferCapacity: 65_536,
                 supportedFormats: [
-                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16)
+                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 8_000, bitDepth: 16),
+                    AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: 16_000, bitDepth: 16)
                 ],
                 volumeMode: .none,
                 emitRawAudioEvents: true
@@ -149,7 +150,7 @@ struct FrameOrderingTests {
             audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider()
         )
         client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
-        let mock = try await connectClient(client)
+        let mock = try await connectClient(client, activeRoles: [.playerV1])
         let chunks = CollectedValues<AudioChunk>()
         let collectTask = Task {
             for await chunk in client.audioChunks {
@@ -283,7 +284,7 @@ struct FrameOrderingTests {
         // audio data stream. This therefore asserts the gate via event *counts* and
         // *eventual* lifecycle delivery — not the cross-class interleaving.
         let client = try makePlayerClient()
-        let mock = try await connectClient(client)
+        let mock = try await connectClient(client, activeRoles: [.playerV1])
 
         let stream = client.events()
         var events: [ClientEvent] = []

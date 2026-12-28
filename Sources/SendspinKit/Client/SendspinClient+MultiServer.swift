@@ -51,6 +51,7 @@ extension SendspinClient {
                     ),
                     supportedRoles: roleSet,
                     unpairedAccessEnabled: runtimeConfiguration.unpairedAccessEnabled,
+                    settingsRuntime: settingsRuntime,
                     pairingStore: pairingConfiguration?.store
                 ),
                 phaseTimeout: handshakeTimeout, activationSleep: activationSleep

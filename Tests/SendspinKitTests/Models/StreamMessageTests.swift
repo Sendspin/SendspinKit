@@ -13,7 +13,6 @@ struct StreamMessageTests {
             albumArtist: nil,
             track: nil,
             year: nil,
-            artworkURL: nil,
             progress: PlaybackProgress(trackProgressMs: 30_000, trackDurationMs: 120_000, playbackSpeedX1000: 0, timestamp: 1)
         )
         let playingMetadata = TrackMetadata(
@@ -23,7 +22,6 @@ struct StreamMessageTests {
             albumArtist: nil,
             track: nil,
             year: nil,
-            artworkURL: nil,
             progress: PlaybackProgress(trackProgressMs: 30_000, trackDurationMs: 120_000, playbackSpeedX1000: 1_000, timestamp: 1)
         )
 

@@ -25,7 +25,6 @@ private extension SendspinConnection {
             albumArtist: nil,
             track: nil,
             year: nil,
-            artworkURL: nil,
             progress: nil
         )
         currentMetadata = metadata
@@ -53,6 +52,10 @@ private extension SendspinConnection {
         artworkStreamActive = true
         visualizerStreamActive = true
         artworkTransfer = ArtworkTransfer(channel: artworkChannel, timestamp: serverTimestamp, totalSize: artworkSize, deliver: true)
+    }
+
+    func seedInitialPairingCount(_ count: UInt32) {
+        pairingActivateCounter = count
     }
 
     func seedAnnouncedFormat(_ format: AudioFormatSpec) {
@@ -83,8 +86,10 @@ struct ActivationRoleLifecycleTests {
         await fixture.connection.seedActivationState()
         let format = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
         await fixture.connection.seedAnnouncedFormat(format)
+        let receivedActivations: UInt32 = 2
+        await fixture.connection.seedInitialPairingCount(receivedActivations)
         await fixture.connection.applyInitialPairingActivation(PairingDirective(method: PairMethod.pairingPsk))
-        #expect(await fixture.connection.pairingActivateCounter == 1)
+        #expect(await fixture.connection.pairingActivateCounter == receivedActivations)
         #expect(await fixture.connection.announcedPlayerStream?.format == format)
         let state = await fixture.connection.activationState()
         #expect(state.player)
@@ -127,7 +132,7 @@ struct ActivationRoleLifecycleTests {
         let client = try makeTestClient(roles: [.metadataV1])
         let server = try await connectClient(client, activeRoles: [.metadataV1])
         let state = ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(title: .value("Visible"))
+            metadata: ServerMetadataState(timestamp: 0, title: "Visible")
         ))
         try await server.injectText(#require(String(data: JSONEncoder().encode(state), encoding: .utf8)))
         #expect(await waitUntil { await MainActor.run { client.currentMetadata != nil } })

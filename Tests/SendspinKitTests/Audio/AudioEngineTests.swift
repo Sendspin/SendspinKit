@@ -113,6 +113,10 @@ actor SpyAudioOutput: AudioOutput {
     var decodeDelay: TimeInterval = 0
     var forcedDecodeThrow: Error?
     private(set) var decodedInputs: [Data] = []
+    /// The codec header each `prepare` or `start` call received, in call order.
+    private(set) var startCodecHeaders: [Data?] = []
+    /// The codec header each `swapDecoder` call received, in call order.
+    private(set) var swapCodecHeaders: [Data?] = []
     private var decoderFormat: AudioFormatSpec?
     private(set) var decodedFormats: [AudioFormatSpec?] = []
     var decodeOutputs: [Data: Data] = [:]
@@ -196,8 +200,9 @@ actor SpyAudioOutput: AudioOutput {
         )
     }
 
-    func prepare(format: AudioFormatSpec, codecHeader _: Data?) throws {
+    func prepare(format: AudioFormatSpec, codecHeader: Data?) throws {
         recordedCalls.append("prepare(\(format.codec))")
+        startCodecHeaders.append(codecHeader)
         preparedFormat = format
         decoderFormat = format
         if let error = forcedStartThrow {
@@ -253,9 +258,10 @@ actor SpyAudioOutput: AudioOutput {
         playbackState = true
     }
 
-    func start(format: AudioFormatSpec, codecHeader _: Data?) throws {
+    func start(format: AudioFormatSpec, codecHeader: Data?) throws {
         decoderFormat = format
         recordedCalls.append("start(\(format.codec))")
+        startCodecHeaders.append(codecHeader)
         let capturedError = forcedStartThrow
         if shouldBlockNextStart {
             shouldBlockNextStart = false
@@ -296,8 +302,9 @@ actor SpyAudioOutput: AudioOutput {
         recordedCalls.append("stopCompleted()")
     }
 
-    func swapDecoder(format: AudioFormatSpec, codecHeader _: Data?) throws {
+    func swapDecoder(format: AudioFormatSpec, codecHeader: Data?) throws {
         recordedCalls.append("swapDecoder(\(format.codec))")
+        swapCodecHeaders.append(codecHeader)
         decoderFormat = format
         if let error = forcedSwapThrow {
             throw error
@@ -627,6 +634,51 @@ struct AudioEngineTests {
 
         #expect(received, "both initial chunks must reach the scheduler")
         #expect(queued.map(\.playTimeMicroseconds) == [firstTimestamp, secondTimestamp])
+    }
+
+    @Test("a full clear starts a new timeline after a format change engaged decoded cadence")
+    func fullClearStartsNewPlaybackTimeline() async throws {
+        let clock = StubClock()
+        let output = SpyAudioOutput()
+        // Future-dated chunks stay queued, so the scheduler holds each computed play time.
+        let scheduler = AudioScheduler(clockSync: clock)
+        let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
+        await engine.start()
+
+        let initialFormat = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 48_000, bitDepth: 16)
+        let changedFormat = try AudioFormatSpec(codec: .pcm, channels: 2, sampleRate: 44_100, bitDepth: 16)
+        let frameBytes = changedFormat.channels * changedFormat.bitDepth / 8
+        let chunk = Data(repeating: 1, count: 25 * frameBytes)
+        await output.setDecodeOutput(chunk, pcm: chunk)
+        let decodedDurationUs = Int64((Double(chunk.count / frameBytes) * 1_000_000 / Double(changedFormat.sampleRate)).rounded())
+        // Wire spacing far beyond the decoded duration engages the decoded-duration timeline.
+        let wireSpacingUs = decodedDurationUs + 100 * AudioChunkPlaybackTimeline.cadenceMismatchToleranceUs
+        let beforeClear = MonotonicClock.absoluteMicroseconds() + 10_000_000
+        let afterClear = beforeClear + 5_000_000
+
+        await engine.commands.enqueue(.streamStart(initialFormat, codecHeader: nil))
+        await engine.commands.enqueue(.formatChange(changedFormat, codecHeader: nil))
+        await engine.commands.enqueue(.chunk(chunk, ts: beforeClear))
+        await engine.commands.enqueue(.chunk(chunk, ts: beforeClear + wireSpacingUs))
+        let engaged = await waitUntil(timeout: audioProcessingBudget) { await scheduler.queuedChunks.count == 2 }
+        let playTimesBeforeClear = await scheduler.queuedChunks.map(\.playTimeMicroseconds)
+
+        await engine.commands.enqueue(.streamClear(roles: nil))
+        await engine.commands.enqueue(.chunk(chunk, ts: afterClear))
+        await engine.commands.enqueue(.chunk(chunk, ts: afterClear + wireSpacingUs))
+        let resumed = await waitUntil(timeout: audioProcessingBudget) {
+            guard await engine.appliedCommandKinds().contains(.streamClear) else { return false }
+            return await scheduler.queuedChunks.count == 2
+        }
+        let playTimesAfterClear = await scheduler.queuedChunks.map(\.playTimeMicroseconds)
+        await engine.shutdown()
+
+        #expect(engaged, "both pre-clear chunks must reach the scheduler")
+        #expect(playTimesBeforeClear == [beforeClear, beforeClear + decodedDurationUs])
+        #expect(resumed, "both post-clear chunks must reach the scheduler")
+        // The first chunk of the new timeline plays at its own timestamp; the format
+        // transition still in effect places the next one by decoded duration.
+        #expect(playTimesAfterClear == [afterClear, afterClear + decodedDurationUs])
     }
 
     /// Seamless format change is engine-internal (no MainActor.run).

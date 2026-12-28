@@ -31,9 +31,11 @@ struct PairingHoldEncryptedArtworkTests {
         defer { consumer.cancel() }
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
         try await server.establishSession(activities: [.playback], activeRoles: [.artworkV1, .colorV1, .metadataV1, .controllerV1])
         try await accepted
+        try await establishClockSync(client, via: server)
         let connection = try #require(client.connection)
         let start = StreamStartMessage(payload: StreamStartPayload(
             player: nil,
@@ -66,7 +68,7 @@ struct PairingHoldEncryptedArtworkTests {
         }
         for revision in 1 ... 2 {
             let state = ServerStateMessage(payload: ServerStatePayload(
-                metadata: ServerMetadataState(title: .value("Held title \(revision)")),
+                metadata: ServerMetadataState(timestamp: 0, title: "Held title \(revision)"),
                 controller: ServerControllerState(volume: revision)
             ))
             try await server.sendJSON(#require(String(data: JSONEncoder().encode(state), encoding: .utf8)))
@@ -124,9 +126,9 @@ struct PairingHoldEncryptedArtworkTests {
         let window = try await client.openPairingWindow()
         let gate = AdmissionSuspensionGate()
         client.controlEventWillApply = { await gate.wait() }
-        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"held"}}}"#)
+        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"held"}}}"#)
         try #require(await waitUntil { await gate.entered })
-        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"latest held"},"color":{"timestamp":101}}}"#)
+        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"latest held"},"color":{"timestamp":101}}}"#)
         try #require(await waitUntil { await connection.currentColorState?.serverTimestamp == 101 })
         let restoration = AdmissionSuspensionGate()
         if replacement == 0 {
@@ -154,7 +156,8 @@ struct PairingHoldEncryptedArtworkTests {
             async let newAccepted: Void = client.acceptConnection(newTransport)
             try await newServer.establishSession(activities: [.playback], activeRoles: [.metadataV1, .colorV1])
             try await newAccepted
-            try await newServer.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"new owner"},"color":{"timestamp":103}}}"#)
+            try await newServer
+                .sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"new owner"},"color":{"timestamp":103}}}"#)
             try #require(await waitUntil { await MainActor.run { client.currentColorState?.serverTimestamp == 103 } })
         }
         if replacement == 0 {
@@ -164,7 +167,7 @@ struct PairingHoldEncryptedArtworkTests {
             #expect(client.currentColorState?.serverTimestamp == 1_000)
         }
         if replacement != 2 {
-            try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"fresh"},"color":{"timestamp":102}}}"#)
+            try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"fresh"},"color":{"timestamp":102}}}"#)
             try #require(await waitUntil { await connection.currentColorState?.serverTimestamp == 102 })
         }
         await gate.release()

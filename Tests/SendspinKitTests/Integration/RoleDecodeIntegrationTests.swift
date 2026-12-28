@@ -12,7 +12,7 @@ struct RoleDecodeIntegrationTests {
         )
         let connection = fixture.connection
         await fixture.server.injectText(
-            #"{"type":"server/state","payload":{"metadata":{"title":"Accepted"},"controller":\#(ignored),"color":\#(ignored)}}"#
+            #"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"Accepted"},"controller":\#(ignored),"color":\#(ignored)}}"#
         )
         #expect(await waitUntil { await connection.currentMetadata?.title == "Accepted" })
         await fixture.server.injectText(
@@ -23,7 +23,7 @@ struct RoleDecodeIntegrationTests {
             #"{"type":"server/command","payload":{"player":\#(ignored)}}"#
         )
         await fixture.server.injectText(
-            #"{"type":"server/state","payload":{"metadata":{"title":"After command"}}}"#
+            #"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"After command"}}}"#
         )
         #expect(await waitUntil { await connection.currentMetadata?.title == "After command" })
         #expect(await fixture.connection.currentVolume == 100)
@@ -36,7 +36,8 @@ struct RoleDecodeIntegrationTests {
     @Test
     func mixedActiveAndInactivePayloadAppliesOnlyActive() async throws {
         let fixture = try await makeEstablishedConnection(
-            activities: [.playback], activeRoles: [.playerV1], advertisedCommands: [.volume]
+            activities: [.playback], activeRoles: [.playerV1], playerFormats: [stereoPCMFixtureFormat()],
+            advertisedCommands: [.volume]
         )
         let connection = fixture.connection
         await fixture.server.injectText(

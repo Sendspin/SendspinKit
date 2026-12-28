@@ -385,10 +385,15 @@ actor AudioPlayer {
     /// Correction reads the device; this conservative estimate is zero before `prepare()`.
     func pipelineLatencyMicroseconds() -> Int64 {
         guard let format = currentFormat else { return 0 }
+        return Self.modelledPipelineLatencyUs(format: format, deviceLatencyUs: lockedState.withLock { $0.deviceLatencyUs })
+    }
+
+    /// The buffers `prepare()` primes plus the device path beyond them.
+    static func modelledPipelineLatencyUs(format: AudioFormatSpec, deviceLatencyUs: Int64) -> Int64 {
         let bufferSize = audioQueueBufferSize(for: format)
         let queueDepthUs = Int64(audioQueueBufferCount) * Int64(bufferSize.frames) * 1_000_000
             / Int64(format.sampleRate)
-        return queueDepthUs + lockedState.withLock { $0.deviceLatencyUs }
+        return queueDepthUs + deviceLatencyUs
     }
 
     func setOutputDelayMicroseconds(_ delay: Int64) {

@@ -68,10 +68,8 @@ struct PairingHoldEncryptedMediaTests {
         let window = try await client.openPairingWindow()
         if stage == .exhausted {
             let owner = UUID()
-            for _ in 0 ..< staticPairingWindowFailureLimit {
-                let lease = try #require(await client.pairingWindowRuntime.admit(connection: owner, requiresOutputHold: false))
-                await client.pairingWindowRuntime.failed(lease, flow: .staticCode)
-                await client.pairingWindowRuntime.end(lease, reason: .cancelled)
+            for _ in 0 ..< staticPairingAttemptLimit {
+                #expect(await client.pairingWindowRuntime.countStaticAttemptForTesting(connection: owner))
             }
             #expect(await client.pairingWindow?.state == .exhausted)
         }

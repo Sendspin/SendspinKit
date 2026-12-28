@@ -43,7 +43,7 @@ struct MultiServerArbitrationTests {
             .compactMap { try? JSONDecoder().decode(ClientGoodbyeMessage.self, from: $0).payload.reason }
         #expect(reasons.contains(.anotherServer))
         #expect(client.connection !== incumbentConnection)
-        try await candidate.sendJSON(#"{"type":"server/state","payload":{"metadata":{"title":"Candidate Track"}}}"#)
+        try await candidate.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"Candidate Track"}}}"#)
         #expect(await waitUntil { await MainActor.run { client.currentMetadata?.title == "Candidate Track" } })
         await client.disconnect()
     }

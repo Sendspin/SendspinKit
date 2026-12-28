@@ -17,6 +17,7 @@ enum HandshakeDriver {
         let activities: Set<Activity>
         let activeRoles: Set<VersionedRole>
         let pairing: PairingDirective?
+        let pairingActivationCount: UInt32
         let session: ActivationAdmissibility.SessionContext
 
         consuming func takeChannel() -> NoiseChannel {
@@ -31,6 +32,7 @@ enum HandshakeDriver {
         let supportedRoles: Set<VersionedRole>
         let unpairedAccessEnabled: Bool
         let pairingStore: (any PairingRecordStore)?
+        let settingsRuntime: ClientSettingsRuntime?
 
         init(
             identity: SendspinIdentity,
@@ -38,11 +40,13 @@ enum HandshakeDriver {
             clientHello: ClientHelloPayload,
             supportedRoles: Set<VersionedRole>,
             unpairedAccessEnabled: Bool,
+            settingsRuntime: ClientSettingsRuntime? = nil,
             pairingStore: (any PairingRecordStore)? = nil
         ) {
             self.identity = identity
             self.candidates = candidates
             self.clientHello = clientHello
+            self.settingsRuntime = settingsRuntime
             self.supportedRoles = supportedRoles
             self.unpairedAccessEnabled = unpairedAccessEnabled
             self.pairingStore = pairingStore
@@ -97,7 +101,8 @@ enum HandshakeDriver {
                 timeout: phaseTimeout
             )
             let hello = try JSONDecoder().decode(ServerHelloMessage.self, from: helloData)
-            let clientHello = configuration.clientHello
+            var clientHello = configuration.clientHello
+            clientHello.name = configuration.settingsRuntime?.snapshot.name ?? clientHello.name
             try await sendJSON(
                 ClientHelloMessage(payload: clientHello),
                 on: transport,
@@ -111,7 +116,7 @@ enum HandshakeDriver {
                 offeredDynamicFormats: Set(clientHello.supportedPairMethods[PairMethod.dynamicPairingCode]?.formats ?? [])
             )
 
-            var firstActivation = true
+            var pairingActivationCount: UInt32 = 0
             let firstDeadline = ContinuousClock.now.advanced(by: min(phaseTimeout, firstActivationTimeout))
             while true {
                 let activateData = try await nextJSON(
@@ -119,17 +124,18 @@ enum HandshakeDriver {
                     channel: &outcome.channel,
                     expected: ServerActivateMessage.typeString,
                     timeout: phaseTimeout,
-                    deadline: firstActivation ? firstDeadline : nil,
+                    deadline: firstDeadline,
                     sleep: activationSleep
                 )
-                firstActivation = false
                 let activate = try JSONDecoder().decode(ServerActivateMessage.self, from: activateData)
                 let activities = Set(activate.payload.activities)
-                let resolvedRoles = Set(activate.payload.activeRoles ?? []).intersection(configuration.supportedRoles)
+                pairingActivationCount &+= activities.contains(.pairing) ? 1 : 0
+                let resolvedRoles = Set(activate.payload.activeRoles ?? [])
                 switch ActivationAdmissibility.evaluate(
                     activities: activities,
                     activeRoles: resolvedRoles,
                     pairing: activate.payload.pairing,
+                    supportedRoles: configuration.supportedRoles,
                     session: session
                 ) {
                 case .admit:
@@ -139,7 +145,7 @@ enum HandshakeDriver {
                         serverStaticPublicKey: outcome.serverStaticPublicKey,
                         suite: outcome.suite,
                         identityPrivateKey: configuration.identity.privateKey,
-                        serverName: hello.payload.name,
+                        serverName: PlainText.received(hello.payload.name),
                         serverLanguages: hello.payload.languages ?? [],
                         matchedCandidate: outcome.matchedCandidate,
                         protectionLease: protectionLease,
@@ -147,6 +153,7 @@ enum HandshakeDriver {
                         activities: activities,
                         activeRoles: resolvedRoles,
                         pairing: activate.payload.pairing,
+                        pairingActivationCount: pairingActivationCount,
                         session: session
                     )
                 case let .close(reason):
@@ -159,7 +166,7 @@ enum HandshakeDriver {
                     throw HandshakeDriverError.rejected(reason)
                 case .abortPairing:
                     try await sendJSON(
-                        PairAbortMessage(payload: PairAbortPayload(reason: .methodNotSupported)),
+                        PairAbortMessage(payload: PairAbortPayload(pairingIndex: pairingActivationCount, reason: .methodNotSupported)),
                         on: transport,
                         channel: &outcome.channel
                     )
@@ -190,7 +197,7 @@ enum HandshakeDriver {
         }
         if outcome.activities.contains(.pairing), reason == .concurrentAttempt {
             try? await sendJSON(
-                PairAbortMessage(payload: PairAbortPayload(reason: .concurrentAttempt)),
+                PairAbortMessage(payload: PairAbortPayload(pairingIndex: outcome.pairingActivationCount, reason: .concurrentAttempt)),
                 on: transport,
                 channel: &channel
             )

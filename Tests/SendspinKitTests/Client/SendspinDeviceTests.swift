@@ -150,7 +150,7 @@ struct SendspinDeviceTests {
     }
 
     @Test("Invalid stored bytes fail without regeneration")
-    func invalidSnapshotDoesNotRegenerate() async throws {
+    func invalidSnapshotDoesNotRegenerate() async {
         let storage = DeviceTestStorage(initial: Data([0x01, 0x02, 0x03]))
         await #expect(throws: SendspinDeviceError.invalidSnapshot) {
             _ = try await SendspinDevice.open(storage: storage)

@@ -57,6 +57,8 @@ struct SpokenPairingTests {
             #expect(client.currentPairing?.code == nil)
             try await server.beginRehandshake(to: .sentinel)
             #expect(await waitUntil { await server.rehandshakeComplete })
+            // The client resets the counter after its handshake reply, which is all the server's flag reports.
+            #expect(await waitUntil { await connection.awaitingRehandshakeActivation })
             #expect(await connection.pairingActivateCounter == 0)
             try await server.sendJSON(#require(String(bytes: JSONEncoder().encode(activation), encoding: .utf8)))
             #expect(await waitUntil { await server.clientJSONMessages(ofType: ClientPairInitMessage.typeString).count == 2 })

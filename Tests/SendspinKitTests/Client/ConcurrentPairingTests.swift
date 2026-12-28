@@ -313,7 +313,7 @@ private func waitForClientJSON(_ server: MockNoiseServer, type: String) async th
 
 private func metadataStateJSON(title: String) throws -> String {
     let message = ServerStateMessage(payload: ServerStatePayload(
-        metadata: ServerMetadataState(title: .value(title))
+        metadata: ServerMetadataState(timestamp: 0, title: title)
     ))
     return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
 }

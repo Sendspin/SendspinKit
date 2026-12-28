@@ -261,7 +261,7 @@ struct SendspinClientTests {
         let server = MockNoiseServer(transport: transport, psk: .sentinel)
         await installTestClockSync(client, via: server)
         async let accepted: Void = client.acceptConnection(transport)
-        try await server.establishSession(activities: [.playback], activeRoles: [.playerV1])
+        try await server.establishSession(activities: [.playback], activeRoles: [.metadataV1])
         try await accepted
         await noiseReadbackRegistry.insert(server, for: transport)
         #expect(await waitUntil { await MainActor.run { client.connectionState == .connected } })
@@ -691,7 +691,7 @@ struct SendspinClientTests {
     }
 
     @Test
-    func strictStreamMismatchFailsBeforeEngineAndDisconnectsInOrder() async throws {
+    func strictStreamOutsideTheAdvertisedCatalogClosesBeforeEngine() async throws {
         let provider = FakeAudioOutputCapabilityProvider(initialSnapshot: AudioOutputSnapshot(
             sampleRate: 48_000,
             reportedBitDepth: nil,
@@ -743,12 +743,9 @@ struct SendspinClientTests {
             operation: { await collector.value }
         )
         let collected = try #require(try result?.get())
-        let failureIndex = try #require(collected.firstIndex(of: .streamingFailed(.outputFormat(.noMatchingFormat))))
-        let disconnectIndex = try #require(collected.firstIndex(of: .disconnected(
-            reason: .outputFormatRejected(.noMatchingFormat)
-        )))
-
-        #expect(failureIndex < disconnectIndex)
+        // The strict catalog advertises only the output rate, so the other rate is a protocol error.
+        #expect(collected.contains(.disconnected(reason: .incompatibleServer)))
+        #expect(!collected.contains(.streamingFailed(.outputFormat(.noMatchingFormat))))
         #expect(await !engine.appliedCommandKinds().contains(.streamStart))
         #expect(client.connectionState == .disconnected)
         await client.finishAudioOutputCapabilityMonitoring()
@@ -1134,7 +1131,7 @@ struct SendspinClientTests {
                 sampleRate: format.sampleRate,
                 channels: format.channels,
                 bitDepth: format.bitDepth,
-                codecHeader: nil
+                codecHeader: FLACHeaderFixture.codecHeaderField(announcing: format)
             ),
             artwork: nil,
             visualizer: nil

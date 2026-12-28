@@ -78,7 +78,7 @@ struct WireValidationIntegrationTests {
         let fixture = try await makeEstablishedConnection(activeRoles: [.metadataV1], roles: [.metadataV1])
         let connection = fixture.connection
         await fixture.server.injectText(#"{"type":"future/message","payload":{"arbitrary":[null,false]}}"#)
-        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"title":"accepted","future":false}}}"#)
+        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"accepted","future":false}}}"#)
         #expect(await waitUntil { await connection.currentMetadata?.title == "accepted" })
         #expect(await fixture.transport.disconnectCalled == false)
         await connection.shutdown()
@@ -92,7 +92,7 @@ struct WireValidationIntegrationTests {
         let unit = "é"
         let title = String(repeating: unit, count: bytes / unit.utf8.count)
             + String(repeating: "a", count: bytes % unit.utf8.count)
-        await fixture.server.injectText("{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"\(key)\":\"\(title)\"}}}")
+        await fixture.server.injectText("{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"timestamp\":0,\"\(key)\":\"\(title)\"}}}")
         if bytes == WireValidation.metadataBytes {
             #expect(await waitUntil { await connection.currentMetadata != nil })
             #expect(await transport.disconnectCalled == false)
@@ -108,7 +108,7 @@ struct WireValidationIntegrationTests {
         let fixture = try await makeEstablishedConnection(activeRoles: [.metadataV1], roles: [.metadataV1])
         let connection = fixture.connection
         let transport = fixture.transport
-        await fixture.server.injectText("{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"track\":\(track)}}}")
+        await fixture.server.injectText("{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"timestamp\":0,\"track\":\(track)}}}")
         if track == 1 {
             #expect(await waitUntil { await connection.currentMetadata?.track == track })
             #expect(await transport.disconnectCalled == false)
@@ -126,7 +126,8 @@ struct WireValidationIntegrationTests {
         )
         let connection = fixture.connection
         let transport = fixture.transport
-        await fixture.server.injectText(#"{"type":"server/state","payload":{"controller":{"volume":101},"metadata":{"title":"barrier"}}}"#)
+        await fixture.server
+            .injectText(#"{"type":"server/state","payload":{"controller":{"volume":101},"metadata":{"timestamp":0,"title":"barrier"}}}"#)
         if active {
             #expect(await waitUntil { await transport.disconnectCalled })
             #expect(await connection.currentMetadata == nil)
@@ -157,19 +158,23 @@ struct WireValidationIntegrationTests {
         await connection.shutdown()
     }
 
-    @Test(arguments: [false, true])
-    func artworkURLUTF8Boundary(_ exceeds: Bool) async throws {
+    /// `artwork_url` is not a metadata field, so no text bound, type, or null rule applies to it.
+    @Test(arguments: [
+        "\"" + String(repeating: "a", count: WireValidation.metadataBytes + 1) + "\"",
+        "7",
+        "null",
+        #"{"nested":[1]}"#
+    ])
+    func unrecognizedMetadataFieldIsIgnored(_ value: String) async throws {
         let fixture = try await makeEstablishedConnection(activeRoles: [.metadataV1], roles: [.metadataV1])
         let connection = fixture.connection
         let transport = fixture.transport
-        let value = String(repeating: "é", count: WireValidation.artworkURLBytes / "é".utf8.count) + (exceeds ? "a" : "")
-        await fixture.server.injectText("{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"artwork_url\":\"\(value)\"}}}")
-        if exceeds {
-            #expect(await waitUntil { await transport.disconnectCalled })
-            #expect(await connection.currentMetadata == nil)
-        } else {
-            #expect(await waitUntil { await connection.currentMetadata?.artworkURL == value })
-        }
+        let title = "Recognized"
+        await fixture.server.injectText(
+            "{\"type\":\"server/state\",\"payload\":{\"metadata\":{\"timestamp\":0,\"title\":\"\(title)\",\"artwork_url\":\(value)}}}"
+        )
+        #expect(await waitUntil { await connection.currentMetadata?.title == title })
+        #expect(await transport.disconnectCalled == false)
         await connection.shutdown()
     }
 
@@ -182,7 +187,7 @@ struct WireValidationIntegrationTests {
         )
         let connection = fixture.connection
         await fixture.server.injectText(#"{"type":"server/command","payload":{"player":{"command":"volume","volume":[]}}}"#)
-        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"title":"barrier"}}}"#)
+        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"barrier"}}}"#)
         #expect(await waitUntil { await connection.currentMetadata?.title == "barrier" })
         #expect(await fixture.transport.disconnectCalled == false)
         #expect(await connection.currentVolume == 100)

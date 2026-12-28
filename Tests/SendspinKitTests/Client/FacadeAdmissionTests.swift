@@ -124,7 +124,7 @@ struct FacadeAdmissionTests {
         #expect(client.pairingPresentationGate.isHeld)
         let title = "Held authenticated metadata"
         let message = ServerStateMessage(payload: ServerStatePayload(
-            metadata: ServerMetadataState(title: .value(title))
+            metadata: ServerMetadataState(timestamp: 0, title: title)
         ))
         try await primaryServer.sendJSON(#require(String(data: JSONEncoder().encode(message), encoding: .utf8)))
         try #require(await waitUntil {
@@ -169,7 +169,7 @@ struct FacadeAdmissionTests {
         client.controlEventWillApply = { await gate.wait() }
         func sendTitle(_ title: String) async throws {
             let message = ServerStateMessage(payload: ServerStatePayload(
-                metadata: ServerMetadataState(title: .value(title))
+                metadata: ServerMetadataState(timestamp: 0, title: title)
             ))
             try await server.sendJSON(#require(String(data: JSONEncoder().encode(message), encoding: .utf8)))
         }

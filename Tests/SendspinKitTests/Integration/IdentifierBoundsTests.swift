@@ -74,7 +74,7 @@ struct IdentifierBoundsTests {
         try #require(await waitUntil { await fixture.connection.activeRoles.contains(unknown) })
         await fixture.server
             .injectText(#"{"type":"server/state","payload":{"controller":{"supported_commands":[false]},"_future/~":{"invalid":"ignored"}}}"#)
-        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"title":"still connected"}}}"#)
+        await fixture.server.injectText(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"still connected"}}}"#)
         try #require(await waitUntil { await fixture.connection.currentMetadata?.title == "still connected" })
         #expect(await fixture.connection.lifecycle == .running)
         await fixture.connection.shutdown()

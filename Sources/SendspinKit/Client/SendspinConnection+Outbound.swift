@@ -256,21 +256,22 @@ extension SendspinConnection {
         while clientStateDirty {
             await acquireOutboundSlot()
             defer { releaseOutboundSlot() }
-            if activeRoles.contains(.playerV1), !clientStateClockReady {
+            if !clientStateClockReady {
                 clientStateClockReady = await (clock.diagnosticSnapshot()?.sampleCount ?? 0) >= 1
             }
             guard lifecycle == .running, bypassRehandshakeGate || !rehandshakeInProgress else {
                 throw SendspinClientError.handshakeIncomplete
             }
+            // The initial state of every role waits for one accepted clock sample;
+            // the state stays dirty so the first sample publishes it.
+            guard clientStateClockReady else { return }
             // Roles can change during either actor hop. Build only the current
             // snapshot after readiness and outbound ownership are established.
-            if activeRoles.contains(.playerV1), !clientStateClockReady {
-                return
-            }
             clientStateDirty = false
             let payload = currentClientStatePayload()
             try await sendWrappedInOutboundSlot(ClientStateMessage(payload: payload), bypassRehandshakeGate: bypassRehandshakeGate)
             publishedAvailability = payload.available
+            initialClientStateSent = true
             if payload.player != nil {
                 playerStateSent = true
             }
@@ -317,11 +318,18 @@ extension SendspinConnection {
             }
             visualizer = visualizerState
         }
-        return ClientStatePayload(
+        let settings = settingsRuntime.snapshot
+        player?.multichannelGroup = settings.multichannelGroup
+        var payload = ClientStatePayload(
             available: clientOperationalState != .externalSource,
             player: player,
             artwork: artwork,
             visualizer: visualizer
         )
+        payload.client = ClientSettingsState(
+            name: settings.name,
+            supportedCommands: settings.remoteNamingEnabled && settingsTrustAllowed ? ["set_name"] : []
+        )
+        return payload
     }
 }

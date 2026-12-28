@@ -23,13 +23,14 @@ final class ConnectionDataDelivery: @unchecked Sendable {
     private let audio: AsyncStream<AudioChunk>.Continuation
     private let artwork: AsyncStream<ArtworkData>.Continuation
     private let visualizer: VisualizerFrameMailbox
-    private let artworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void)?
+    private let artworkObserver: (@Sendable (ArtworkDelivery) -> Void)?
+    private var artworkDeliveryCount: UInt64 = 0
 
     init(
         audio: AsyncStream<AudioChunk>.Continuation,
         artwork: AsyncStream<ArtworkData>.Continuation,
         visualizer: VisualizerFrameMailbox,
-        artworkObserver: (@Sendable (ArtworkData, SessionValidityToken) -> Void)?
+        artworkObserver: (@Sendable (ArtworkDelivery) -> Void)?
     ) {
         self.audio = audio
         self.artwork = artwork
@@ -56,15 +57,17 @@ final class ConnectionDataDelivery: @unchecked Sendable {
         }
     }
 
-    func yieldArtworkIfValid(_ value: ArtworkData, validity: SessionValidityToken, deliveryValidity: SessionValidityToken) {
+    func yieldArtworkIfValid(_ value: ArtworkData, validity: SessionValidityToken, streamValidity: SessionValidityToken) {
         lock.withLock {
             guard mode == .primary else { return }
             presentationGate.performIfUnheld { token in
                 var value = value
                 value.presentationValidity = token
                 let delivered = value
-                artworkObserver?(delivered, deliveryValidity)
-                deliveryValidity.performSendableIfValid {
+                // Numbered under the lock that orders the public stream, so both share one order.
+                artworkDeliveryCount += 1
+                artworkObserver?(ArtworkDelivery(artwork: delivered, sequence: artworkDeliveryCount, streamValidity: streamValidity))
+                streamValidity.performSendableIfValid {
                     validity.yieldIfValid(delivered, to: artwork)
                 }
             }

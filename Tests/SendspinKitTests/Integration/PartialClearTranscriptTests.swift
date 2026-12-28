@@ -10,12 +10,19 @@ private actor ClearAudioValues {
 }
 
 struct PartialClearTranscriptTests {
+    /// Every player format these transcripts announce.
+    private static func announcedFormats() throws -> [AudioFormatSpec] {
+        try [(44_100, 16), (48_000, 16), (48_000, 24)].map { sampleRate, bitDepth in
+            try AudioFormatSpec(codec: .pcm, channels: 1, sampleRate: sampleRate, bitDepth: bitDepth)
+        }
+    }
+
     @Test func audioHoldIsInheritedByStartupAndHeldFormatChange() async throws {
         let clock = StubClock()
         let output = SelectivePCMOutput()
         let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 100, releaseLeadTime: 100, now: { 0 })
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine)
+        let fixture = try await makeEstablishedConnection(clock: clock, playerFormats: Self.announcedFormats(), engine: engine)
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.publishClientState()
         try await engine.setOutputSuppressed(true)
@@ -41,7 +48,7 @@ struct PartialClearTranscriptTests {
         let output = SelectivePCMOutput()
         let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 100, releaseLeadTime: 100, now: { 0 })
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine)
+        let fixture = try await makeEstablishedConnection(clock: clock, playerFormats: Self.announcedFormats(), engine: engine)
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.publishClientState()
         try await fixture.server.injectText(encode(StreamStartMessage(payload: StreamStartPayload(
@@ -74,7 +81,9 @@ struct PartialClearTranscriptTests {
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
         let audio = AsyncStream<AudioChunk>.makeStream()
         let values = ClearAudioValues()
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine, audioSink: audio.continuation)
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, playerFormats: Self.announcedFormats(), engine: engine, audioSink: audio.continuation
+        )
         let consumer = Task { for await value in audio.stream {
             await values.append(value)
         } }
@@ -131,7 +140,9 @@ struct PartialClearTranscriptTests {
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
         let audio = AsyncStream<AudioChunk>.makeStream()
         let values = ClearAudioValues()
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine, audioSink: audio.continuation)
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, playerFormats: Self.announcedFormats(), engine: engine, audioSink: audio.continuation
+        )
         let consumer = Task { for await value in audio.stream {
             await values.append(value)
         } }
@@ -188,7 +199,7 @@ struct PartialClearTranscriptTests {
             startupNow: time.now,
             startupSleep: time.sleep
         )
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine)
+        let fixture = try await makeEstablishedConnection(clock: clock, playerFormats: Self.announcedFormats(), engine: engine)
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.publishClientState()
         await time.releaseSleeps()
@@ -220,7 +231,9 @@ struct PartialClearTranscriptTests {
         await output.setBackendHold(6_000_001)
         let scheduler = AudioScheduler(clockSync: clock, playbackWindow: 100, releaseLeadTime: 100, now: { 0 })
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine, requiredLeadTimeMs: 1, minBufferMs: maxMinBufferMs)
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, playerFormats: Self.announcedFormats(), engine: engine, requiredLeadTimeMs: 1, minBufferMs: maxMinBufferMs
+        )
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.publishClientState()
         try await fixture.server.injectText(encode(StreamStartMessage(payload: StreamStartPayload(
@@ -252,7 +265,9 @@ struct PartialClearTranscriptTests {
         let engine = AudioEngine(output: output, scheduler: scheduler, clock: clock)
         let audio = AsyncStream<AudioChunk>.makeStream()
         let values = ClearAudioValues()
-        let fixture = try await makeEstablishedConnection(clock: clock, engine: engine, audioSink: audio.continuation)
+        let fixture = try await makeEstablishedConnection(
+            clock: clock, playerFormats: Self.announcedFormats(), engine: engine, audioSink: audio.continuation
+        )
         let consumer = Task { for await value in audio.stream {
             await values.append(value)
         } }

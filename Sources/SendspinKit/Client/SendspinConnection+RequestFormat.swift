@@ -165,7 +165,7 @@ extension SendspinConnection {
                 await failOutputFormat(.routeUnavailable)
                 return .rejected
             }
-            guard format.sampleRate == outputRate, effectivePlayerFormats?.contains(format) == true else {
+            guard format.sampleRate == outputRate else {
                 await failOutputFormat(.noMatchingFormat)
                 return .rejected
             }

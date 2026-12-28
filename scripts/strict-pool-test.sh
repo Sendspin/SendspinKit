@@ -5,7 +5,8 @@
 # Build tests unloaded first: timeout 600 swift build --build-tests
 set -o pipefail
 # GNU timeout (brew install coreutils) bounds the runner and the sampler; without it the run is unbounded.
-command -v timeout > /dev/null 2>&1 || { echo "requires GNU timeout: brew install coreutils"; exit 2; }
+TIMEOUT=$(command -v gtimeout || true)
+[ -n "${TIMEOUT}" ] || { echo "requires GNU timeout: brew install coreutils"; exit 2; }
 LABEL="${1:-strict}"
 QUIET_LIMIT="${2:-15}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -19,7 +20,7 @@ PRODUCTS=$(dirname "$(dirname "$(dirname "$(dirname "${BUNDLE}")")")")
 PLATFORM="${TOOLCHAIN}/Platforms/MacOSX.platform/Developer"
 export DYLD_LIBRARY_PATH="${PRODUCTS}:${PLATFORM}/usr/lib"
 export DYLD_FRAMEWORK_PATH="${PLATFORM}/Library/Frameworks:${PLATFORM}/Library/PrivateFrameworks"
-LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 timeout 400 "${HELPER}" \
+LIBDISPATCH_COOPERATIVE_POOL_STRICT=1 "${TIMEOUT}" 400 "${HELPER}" \
     --test-bundle-path "${BUNDLE}" "${BUNDLE}" --testing-library swift-testing > "${LOG}" 2>&1 &
 runner=$!
 find_helper() { pgrep -P "${runner}" -x swiftpm-testing-helper | head -1; }
@@ -42,7 +43,7 @@ while kill -0 "${runner}" 2>/dev/null; do
     if [ "${size}" = "${last_size}" ]; then quiet=$((quiet + 1)); else quiet=0; last_size=${size}; fi
     if [ "${quiet}" -ge "${QUIET_LIMIT}" ] && grep -q '◇ Test ' "${LOG}"; then
         echo "WATCHDOG: no output for ${quiet}s; sampling helper ${helper}"
-        [ -n "${helper}" ] && timeout 15 sample "${helper}" 3 -file "${SAMPLE}" > /dev/null 2>&1
+        [ -n "${helper}" ] && "${TIMEOUT}" 15 sample "${helper}" 3 -file "${SAMPLE}" > /dev/null 2>&1
         stalled=1
         cleanup
         echo "sample=${SAMPLE}"

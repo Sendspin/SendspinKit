@@ -7,7 +7,7 @@ struct ControllerCommandCompatibilityTests {
     func unknownStringsRetainKnownCommands(_ commands: String) throws {
         let state = try JSONDecoder().decode(
             ServerControllerState.self,
-            from: Data("{\"supported_commands\":\(commands)}".utf8)
+            from: Data("{\"supported_commands\":\(commands),\"volume\":100,\"muted\":false,\"repeat\":\"off\",\"shuffle\":false}".utf8)
         )
         #expect(state.supportedCommands == (commands.contains("play") ? [.play, .volume] : []))
     }
@@ -15,7 +15,10 @@ struct ControllerCommandCompatibilityTests {
     @Test(arguments: [#"["play",1]"#, #"{"play":true}"#, #""play""#])
     func malformedCommandsRemainErrors(_ commands: String) {
         #expect(throws: DecodingError.self) {
-            try JSONDecoder().decode(ServerControllerState.self, from: Data("{\"supported_commands\":\(commands)}".utf8))
+            try JSONDecoder().decode(
+                ServerControllerState.self,
+                from: Data("{\"supported_commands\":\(commands),\"volume\":100,\"muted\":false,\"repeat\":\"off\",\"shuffle\":false}".utf8)
+            )
         }
     }
 
@@ -42,12 +45,17 @@ struct ControllerCommandCompatibilityTests {
         let server = try await connectClient(client, activeRoles: [.controllerV1], activities: [.playback])
         await server
             .injectText(
-                #"{"type":"server/state","payload":{"controller":{"supported_commands":["volume","future_command"],"volume":37,"muted":false}}}"#
+                #"{"type":"server/state","payload":{"controller":{"supported_commands":["volume","future_command"],"#
+                    + #""volume":37,"muted":false,"repeat":"off","shuffle":false}}}"#
             )
         try #require(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 37 } })
         try await client.setGroupVolume(42)
         try #require(await waitUntil { await server.clientJSONMessages(ofType: ClientCommandMessage.typeString).count == 1 })
-        await server.injectText(#"{"type":"server/state","payload":{"controller":{"supported_commands":["future_command"],"volume":38}}}"#)
+        await server
+            .injectText(
+                #"{"type":"server/state","payload":{"controller":{"supported_commands":["future_command"],"#
+                    + #""volume":38,"muted":false,"repeat":"off","shuffle":false}}}"#
+            )
         try #require(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 38 } })
         #expect(await client.currentControllerState?.supportedCommands == [])
         await client.disconnect()

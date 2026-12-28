@@ -183,11 +183,21 @@ func establishClockSync(
     via mock: MockNoiseServer,
     timeout: Duration = .seconds(3)
 ) async throws {
+    try await answerClockRequests(via: mock, timeout: timeout) { client.isClockSynced }
+}
+
+/// Answer the clock requests arriving at `mock` until `isDone` reports true.
+@MainActor
+func answerClockRequests(
+    via mock: MockNoiseServer,
+    timeout: Duration = .seconds(3),
+    until isDone: @MainActor () async -> Bool
+) async throws {
     let deadline = ContinuousClock.now + timeout
     let time = try #require(await mock.clockSyncTime)
     var answered: Set<Int64> = []
     var burstStart: Int64?
-    while !client.isClockSynced {
+    while await !isDone() {
         let requests = await mock.sentTextMessages.compactMap { data -> Int64? in
             guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   object["type"] as? String == ClientTimeMessage.typeString,
@@ -384,7 +394,7 @@ private func promotionAudioChunkFrame(index: Int) -> Data {
 /// Build a `server/state` frame carrying a metadata `title` for ordering tests.
 private func metadataStateJSON(title: String) throws -> String {
     let message = ServerStateMessage(payload: ServerStatePayload(
-        metadata: ServerMetadataState(title: .value(title))
+        metadata: ServerMetadataState(timestamp: 0, title: title)
     ))
     return try #require(String(data: JSONEncoder().encode(message), encoding: .utf8))
 }
@@ -394,22 +404,15 @@ private func metadataStateJSON(title: String) throws -> String {
 @MainActor
 struct ClientIntegrationTests {
     @Test
-    func serverStateNullControllerClearsFacadeStateAndEmitsEvent() async throws {
+    func serverStateNullControllerDisconnects() async throws {
         let client = try makeTestClient()
         let mock = try await connectClient(client)
         try await mock.injectText(serverStateControllerJSON(ServerControllerState(
             supportedCommands: [.volume], volume: 42, muted: false
         )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 42 } })
-        let eventTask = Task { await collectEvent(from: client) { event in
-            if case .controllerStateCleared = event {
-                return true
-            }
-            return false
-        } }
         await mock.injectText(#"{"type":"server/state","payload":{"controller":null}}"#)
-        #expect(await waitUntil { await MainActor.run { client.currentControllerState == nil } })
-        #expect(await (eventTask.value) != nil, "controller null must emit controllerStateCleared")
+        #expect(await waitUntil { await MainActor.run { client.connectionState == .disconnected } })
         await client.disconnect()
     }
 
@@ -1112,7 +1115,7 @@ struct ClientIntegrationTests {
             audioOutputCapabilityProvider: makeInertAudioOutputCapabilityProvider()
         )
         client.audioOutputFactory = { _, _ in NoOpAudioOutput() }
-        _ = try await connectClient(client, connectionReason: .discovery)
+        _ = try await connectClient(client, activeRoles: [.playerV1, .controllerV1], connectionReason: .discovery)
 
         let transportB = MockTransport()
         let mockB = MockNoiseServer(transport: transportB, psk: .sentinel)
@@ -1319,7 +1322,9 @@ struct ClientIntegrationTests {
         )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.seekMaxMs == 312_000 } })
 
-        await mock.injectText(#"{"type":"server/state","payload":{"controller":{"seek_max_ms":null}}}"#)
+        try await mock.injectText(serverStateControllerJSON(ServerControllerState(
+            supportedCommands: [], volume: 50, muted: false
+        )))
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.seekMaxMs == nil } })
         let countBefore = await mock.sentTextMessages.count
 
@@ -1424,7 +1429,7 @@ struct ClientIntegrationTests {
 
         let replaced = await waitUntil {
             let state = await MainActor.run { client.currentControllerState }
-            return state?.volume == 60 && state?.repeatMode == nil && state?.shuffle == nil
+            return state?.volume == 60 && state?.repeatMode == .off && state?.shuffle == false
         }
         #expect(replaced, "A present controller object replaces omitted fields")
 

@@ -6,6 +6,14 @@ extension SendspinConnection {
         pairingAttemptActive = true
     }
 
+    /// Mirrors an admitted pairing `server/activate`: the activation is counted, then bound to the attempt.
+    @discardableResult
+    func admitCountedPairingAttemptForTesting() -> UInt32 {
+        pairingActivateCounter &+= 1
+        admitPairingAttempt(index: pairingActivateCounter)
+        return pairingActivateCounter
+    }
+
     func openAuthorizedPairingWindowForTesting(attemptID: PairingAttemptID) async throws {
         guard pairingAttemptID == attemptID else { throw SendspinClientError.stalePairingAttempt(attemptID) }
         _ = await pairingWindowRuntime.open()
@@ -16,6 +24,17 @@ extension SendspinConnection {
             #endif
         }
         await retryWindowPairingInit()
+    }
+}
+
+extension PairingWindowRuntime {
+    /// Runs one static attempt through reservation and commitment to its counted `server/pair-auth`.
+    func countStaticAttemptForTesting(connection: UUID) -> Bool {
+        guard let reservation = reserveInit(connection: connection, attempt: PairingAttemptID(), requiresOutputHold: false),
+              initAuthorization.commit(reservation, admission: { true }) else { return false }
+        receivedStaticAuth(reservation)
+        finishInit(reservation)
+        return true
     }
 }
 

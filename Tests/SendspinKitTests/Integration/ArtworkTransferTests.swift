@@ -46,7 +46,7 @@ private actor HeldArtworkClock: ClockSyncProtocol {
     }
 
     func diagnosticSnapshot() -> ClockSynchronizer.DiagnosticSnapshot? {
-        nil
+        .oneAcceptedSample
     }
 }
 
@@ -121,7 +121,7 @@ struct ArtworkTransferTests {
         )
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.sendClientState()
-        await fixture.connection.handleStreamStart(artworkStart())
+        try await fixture.connection.handleStreamStart(artworkStart())
         return fixture
     }
 
@@ -165,7 +165,7 @@ struct ArtworkTransferTests {
         )
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.sendClientState()
-        await fixture.connection.handleStreamStart(artworkStart())
+        try await fixture.connection.handleStreamStart(artworkStart())
         try await fixture.connection.handleArtworkBinary(announce())
         let completion = Task { try await fixture.connection.handleArtworkBinary(part()) }
         let entered = await clock.waitForConversion()
@@ -192,12 +192,12 @@ struct ArtworkTransferTests {
         )
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.sendClientState()
-        await fixture.connection.handleStreamStart(artworkStart())
+        try await fixture.connection.handleStreamStart(artworkStart())
         try await fixture.connection.handleArtworkBinary(announce())
         let completion = Task { try await fixture.connection.handleArtworkBinary(part()) }
         let entered = await clock.waitForConversion()
         #expect(entered)
-        await fixture.connection.handleStreamStart(artworkStart(source: changed ? .artist : .album))
+        try await fixture.connection.handleStreamStart(artworkStart(source: changed ? .artist : .album))
         clock.release.signal()
         try await completion.value
         sink.finish()
@@ -231,7 +231,7 @@ struct ArtworkTransferTests {
         )
         await fixture.connection.establishTestClockSync()
         try await fixture.connection.sendClientState()
-        await fixture.connection.handleStreamStart(artworkStart())
+        try await fixture.connection.handleStreamStart(artworkStart())
         let bytes = Data([0xA, 0xB, 0xC])
         try await fixture.connection.handleArtworkBinary(announce(totalSize: UInt32(bytes.count)))
         try await fixture.connection.handleArtworkBinary(part(data: bytes.prefix(1)))
@@ -273,7 +273,11 @@ struct ArtworkTransferTests {
         #expect(await inFlight.transport.disconnectCalled, "A second announce during an in-flight transfer must close the connection")
         await inFlight.connection.shutdown()
 
-        try await assertMalformed(part())
+        let noTransfer = try await readyArtworkConnection()
+        await noTransfer.connection.route(binary: part())
+        #expect(await noTransfer.transport.disconnectCalled, "A part with no transfer in flight must close the connection")
+        await noTransfer.connection.shutdown()
+
         let wrongChannel = try await readyArtworkConnection()
         try await wrongChannel.connection.handleArtworkBinary(announce(totalSize: 3))
         await wrongChannel.connection.route(binary: part(channel: 1))
@@ -294,7 +298,7 @@ struct ArtworkTransferTests {
             clock: MockClockSynchronizer(offset: 0, drift: 0), activeRoles: [.artworkV1], artworkSink: continuation, roles: [.artworkV1],
             initialArtworkState: activeArtworkState()
         )
-        await fixture.connection.handleStreamStart(artworkStart())
+        try await fixture.connection.handleStreamStart(artworkStart())
         try await fixture.connection.handleArtworkBinary(announce(totalSize: 2))
         try await fixture.connection.handleArtworkBinary(part(data: Data([1, 2])))
         #expect(await !(fixture.transport.disconnectCalled), "A gated transfer remains a valid sequence")
@@ -407,12 +411,122 @@ struct ArtworkTransferTests {
         )
         try await fixture.connection.handleArtworkBinary(announce(timestamp: 100, totalSize: 1))
         try await fixture.connection.handleArtworkBinary(part(data: Data([1])))
-        await fixture.connection.handleStreamStart(artworkStart(source: .artist))
+        try await fixture.connection.handleStreamStart(artworkStart(source: .artist))
         schedule.now = 100
         await sleeper.fireAll()
         let discarded = await outcomeOfUnstructuredOperation(timeout: .milliseconds(50)) { var i = stream.makeAsyncIterator(); return await i.next() }
         #expect((try? discarded?.get()) == nil)
         await fixture.connection.shutdown()
+    }
+
+    private static let album = StreamArtworkChannelConfig(source: .album, format: .jpeg, width: 64, height: 64)
+    private static let unstreamed = StreamArtworkChannelConfig(source: .none)
+
+    private func artworkStart(channels: [StreamArtworkChannelConfig]) -> StreamStartMessage {
+        StreamStartMessage(payload: StreamStartPayload(player: nil, artwork: StreamStartArtwork(channels: channels), visualizer: nil))
+    }
+
+    /// Everything the connection delivered to `stream`, once nothing more can arrive.
+    private func delivered(_ stream: AsyncStream<ArtworkData>, finishing sink: AsyncStream<ArtworkData>.Continuation) async -> [ArtworkData] {
+        sink.finish()
+        var artwork: [ArtworkData] = []
+        for await element in stream {
+            artwork.append(element)
+        }
+        return artwork
+    }
+
+    @Test("a stream/start that stops streaming a channel clears it exactly once", arguments: [true, false])
+    func stoppedChannelIsClearedImmediately(omitted: Bool) async throws {
+        let stoppedAt: Int64 = 1_000_000
+        let imageTimestamp: Int64 = 10
+        let schedule = ManualTestClock(now: stoppedAt)
+        let (stream, sink) = AsyncStream<ArtworkData>.makeStream()
+        let fixture = try await readyArtworkConnection(sink: sink, scheduleNow: { schedule.now })
+        let connection = fixture.connection
+        let image = Data([7])
+        try await connection.handleArtworkBinary(announce(channel: 1, timestamp: imageTimestamp, totalSize: UInt32(image.count)))
+        try await connection.handleArtworkBinary(part(channel: 1, data: image))
+
+        let omittingChannel = [Self.album]
+        let disablingChannel = [Self.album, Self.unstreamed]
+        try await connection.handleStreamStart(artworkStart(channels: omitted ? omittingChannel : disablingChannel))
+        // The two spellings of an unstreamed channel are the same configuration, so only the
+        // first message clears, at the time it arrives.
+        schedule.now = stoppedAt + 1
+        try await connection.handleStreamStart(artworkStart(channels: omitted ? disablingChannel : omittingChannel))
+
+        let artwork = await delivered(stream, finishing: sink)
+        #expect(artwork == [
+            ArtworkData(channel: 1, data: image, localDisplayTime: imageTimestamp),
+            ArtworkData(channel: 1, data: Data(), localDisplayTime: stoppedAt)
+        ])
+        #expect(artwork.last?.clearsArtwork == true)
+        await connection.shutdown()
+    }
+
+    @Test("a configuration change on one channel leaves another channel's scheduled image in place")
+    func changedChannelDiscardsOnlyItsOwnPendingImage() async throws {
+        let schedule = ManualTestClock(now: 0)
+        let sleeper = ManualTestSleeper()
+        let (stream, sink) = AsyncStream<ArtworkData>.makeStream()
+        let fixture = try await readyArtworkConnection(
+            sink: sink, scheduleNow: { schedule.now }, scheduleSleep: { try await sleeper.sleep($0) }
+        )
+        let connection = fixture.connection
+        let due: Int64 = 100
+        let kept = Data([2])
+        try await connection.handleArtworkBinary(announce(channel: 0, timestamp: due, totalSize: 1))
+        try await connection.handleArtworkBinary(part(channel: 0, data: Data([1])))
+        try await connection.handleArtworkBinary(announce(channel: 1, timestamp: due, totalSize: UInt32(kept.count)))
+        try await connection.handleArtworkBinary(part(channel: 1, data: kept))
+        try #require(await waitUntil { await sleeper.waitingCount == 2 })
+
+        try await connection.handleStreamStart(artworkStart(source: .artist))
+
+        #expect(await connection.artworkPending.keys.sorted() == [1])
+        schedule.now = due
+        await sleeper.fireAll()
+        #expect(await waitUntil { await connection.artworkPending.isEmpty })
+        #expect(await delivered(stream, finishing: sink) == [ArtworkData(channel: 1, data: kept, localDisplayTime: due)])
+        await connection.shutdown()
+    }
+
+    @Test("outside an active stream, well-formed artwork messages are discarded and malformed ones still close", arguments: [true, false])
+    func artworkMessagesOutsideAnActiveStream(roleActive: Bool) async throws {
+        let fixture = try await makeEstablishedConnection(
+            clock: MockClockSynchronizer(offset: 0, drift: 0),
+            activeRoles: roleActive ? [.artworkV1] : [],
+            roles: [.artworkV1]
+        )
+        let connection = fixture.connection
+        // Within an active stream each of these after the first announce is a sequence error.
+        await connection.route(binary: part())
+        await connection.route(binary: announce(totalSize: 1))
+        await connection.route(binary: announce(channel: 1, totalSize: 1))
+        await connection.route(binary: part(data: Data([1, 2])))
+        #expect(await fixture.transport.disconnectCalled == false)
+        #expect(await connection.artworkTransfer == nil)
+
+        await connection.route(binary: Data([BinaryMessageType.artworkChannel0.rawValue, ArtworkWireMessage.reservedMask]))
+        #expect(await fixture.transport.disconnectCalled)
+        await connection.shutdown()
+    }
+
+    @Test("stream/end forgets the channel configuration, so the next stream/start has nothing to clear")
+    func streamEndResetsChannelConfiguration() async throws {
+        let (stream, sink) = AsyncStream<ArtworkData>.makeStream()
+        let fixture = try await readyArtworkConnection(sink: sink)
+        let connection = fixture.connection
+        await connection.handleStreamEnd(StreamEndMessage(payload: StreamEndPayload(roles: [StreamRole.artwork.rawValue])))
+        #expect(await connection.artworkStreamChannels.isEmpty)
+        await connection.route(binary: part())
+        #expect(await fixture.transport.disconnectCalled == false)
+
+        try await connection.handleStreamStart(artworkStart(channels: [Self.album]))
+
+        #expect(await delivered(stream, finishing: sink).isEmpty)
+        await connection.shutdown()
     }
 }
 
@@ -428,6 +542,10 @@ private actor ManualTestSleeper {
 
     var isWaiting: Bool {
         !continuations.isEmpty
+    }
+
+    var waitingCount: Int {
+        continuations.count
     }
 
     func sleep(_: Duration) async throws {

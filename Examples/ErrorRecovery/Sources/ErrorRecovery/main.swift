@@ -21,9 +21,6 @@ private func isRetryableError(_ error: any Error) -> Bool {
 
     if let streaming = error as? StreamingError {
         switch streaming {
-        case .unsupportedCodec, .invalidFormat:
-            // The server can't serve a format we support — retrying won't help.
-            return false
         case .audioStartFailed:
             // Audio device may be temporarily unavailable (e.g. device switch).
             return true

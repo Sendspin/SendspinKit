@@ -27,7 +27,7 @@ extension SendspinConnection {
         admissionCoordinator?.retire(id: admissionID)
         if declaresPairing {
             try? await sendWrapped(
-                PairAbortMessage(payload: PairAbortPayload(reason: .concurrentAttempt)),
+                PairAbortMessage(payload: PairAbortPayload(pairingIndex: pairingActivateCounter, reason: .concurrentAttempt)),
                 bypassRehandshakeGate: awaitingRehandshakeActivation
             )
         } else {
@@ -47,17 +47,10 @@ extension SendspinConnection {
         shuttingDown = true
         disconnectReason = .explicit(.anotherServer)
         activationGate?.cancel()
-        if activities.contains(.pairing) {
-            try? await sendWrapped(
-                PairAbortMessage(payload: PairAbortPayload(reason: .concurrentAttempt)),
-                bypassRehandshakeGate: awaitingRehandshakeActivation
-            )
-        } else {
-            try? await sendWrapped(
-                ClientGoodbyeMessage(payload: GoodbyePayload(reason: .anotherServer)),
-                bypassRehandshakeGate: awaitingRehandshakeActivation
-            )
-        }
+        try? await sendWrapped(
+            ClientGoodbyeMessage(payload: GoodbyePayload(reason: .anotherServer)),
+            bypassRehandshakeGate: true
+        )
         await closeTransport()
     }
 }

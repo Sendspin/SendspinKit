@@ -52,6 +52,60 @@ struct NoiseSessionEstablisherTests {
         #expect(await transport.sentBinaryMessages.isEmpty)
     }
 
+    @Test func depthTenInitialInnerPayloadIsAccepted() async throws {
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let nesting = WireValidation.helloDepth - 1
+        let nested = String(repeating: "[", count: nesting) + "null" + String(repeating: "]", count: nesting)
+        let category = PskCategory.sentinel.rawValue
+        let payload = Data("""
+        {"psk_id":"\(Psk.sentinel.pskId)","psk_category":"\(category)","unknown":\(nested)}
+        """.utf8)
+        async let responder: Void = server.respondToHandshake(innerPayloadOverride: payload)
+        let outcome = try await NoiseSessionEstablisher.establish(
+            on: transport, identity: identity, suite: .chaChaPoly,
+            candidates: [PskCandidate(psk: .sentinel, category: .sentinel)], phaseTimeout: .seconds(1)
+        )
+        try await responder
+        #expect(outcome.matchedCandidate.category == .sentinel)
+        await transport.disconnect()
+    }
+
+    @Test func duplicateInitialInnerKeysAreMalformed() async {
+        let transport = MockTransport()
+        let server = MockNoiseServer(transport: transport, psk: .sentinel)
+        let category = PskCategory.sentinel.rawValue
+        let payload = Data("{\"psk_id\":\"\(Psk.sentinel.pskId)\",\"psk_category\":\"\(category)\",\"unknown\":1,\"unknown\":2}".utf8)
+        let responder = Task { try await server.respondToHandshake(innerPayloadOverride: payload) }
+        await #expect(throws: HandshakeError.malformed) {
+            _ = try await NoiseSessionEstablisher.establish(
+                on: transport, identity: identity, suite: .chaChaPoly,
+                candidates: [PskCandidate(psk: .sentinel, category: .sentinel)], phaseTimeout: .seconds(1)
+            )
+        }
+        await transport.disconnect()
+        _ = await responder.result
+        #expect(await transport.disconnectCalled)
+    }
+
+    @Test func duplicateRawInitKeysAreMalformed() async {
+        let transport = MockTransport()
+        let serverID = SendspinIdentity.generate().clientId
+        await transport.injectText(
+            """
+            {"type":"\(ServerInitMessage.typeString)","payload":{"server_id":"\(serverID)",
+            "version":\(sendspinCoreVersion),"\\u0076ersion":\(sendspinCoreVersion)}}
+            """
+        )
+        await #expect(throws: HandshakeError.malformed) {
+            _ = try await NoiseSessionEstablisher.establish(
+                on: transport, identity: identity, suite: .chaChaPoly, candidates: [], phaseTimeout: .seconds(1)
+            )
+        }
+        #expect(await transport.disconnectCalled)
+        #expect(await transport.sentBinaryMessages.isEmpty)
+    }
+
     @Test func refusesUnsupportedVersion() async throws {
         try await assertRefusal(.unsupportedVersion)
     }
@@ -64,7 +118,7 @@ struct NoiseSessionEstablisherTests {
         try await assertRefusal(.malformed)
     }
 
-    @Test func unknownRefusalReasonIsMalformed() async throws {
+    @Test func unknownRefusalReasonIsMalformed() async {
         let transport = MockTransport()
         // This is deliberately any string outside ServerErrorReason's raw values.
         let undefinedReason = "not_a_defined_reason"
@@ -79,7 +133,7 @@ struct NoiseSessionEstablisherTests {
         #expect(await transport.disconnectCalled)
     }
 
-    @Test func refusalAfterServerInitIsMalformed() async throws {
+    @Test func refusalAfterServerInitIsMalformed() async {
         let transport = MockTransport()
         let serverId = SendspinIdentity.generate().clientId
         let reason = ServerErrorReason.unsupportedSuite
@@ -99,7 +153,7 @@ struct NoiseSessionEstablisherTests {
         #expect(await transport.disconnectCalled)
     }
 
-    @Test func refusalIgnoresUnrecognizedPayloadFields() async throws {
+    @Test func refusalIgnoresUnrecognizedPayloadFields() async {
         let transport = MockTransport()
         let reason = ServerErrorReason.unsupportedSuite
         await transport.injectText(
@@ -115,7 +169,7 @@ struct NoiseSessionEstablisherTests {
         #expect(await transport.disconnectCalled)
     }
 
-    @Test func unexpectedInitResponseIsMalformed() async throws {
+    @Test func unexpectedInitResponseIsMalformed() async {
         let transport = MockTransport()
         await transport.injectText("{\"type\":\"\(NoiseHandshakeMessage.typeString)\",\"payload\":{}}")
         await #expect(throws: HandshakeError.malformed) {
@@ -198,7 +252,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("Stored-pubkey candidate bound to a different server is a misbinding")
-    func storedPubkeyMismatch() async throws {
+    func storedPubkeyMismatch() async {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport)
         let candidates = [
@@ -214,7 +268,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("A server/init version other than the core version aborts")
-    func versionMismatch() async throws {
+    func versionMismatch() async {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport)
         await #expect(throws: HandshakeError.unsupportedVersion) {
@@ -228,7 +282,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("A tampered init exchange fails via the prologue binding")
-    func prologueTamperFails() async throws {
+    func prologueTamperFails() async {
         let transport = MockTransport()
         let server = MockNoiseServer(transport: transport)
         await server.setTamperProloguePostSend(true)
@@ -258,7 +312,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("Malformed server/init aborts without crashing")
-    func malformedServerInit() async throws {
+    func malformedServerInit() async {
         let transport = MockTransport()
         let clientSide = establishmentTask(transport: transport)
         _ = await transport.nextSentFrame() // consume client/init
@@ -269,7 +323,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("A binary frame during the cleartext phase is a protocol violation")
-    func binaryFrameDuringCleartext() async throws {
+    func binaryFrameDuringCleartext() async {
         let transport = MockTransport()
         let clientSide = establishmentTask(transport: transport)
         _ = await transport.nextSentFrame()
@@ -280,7 +334,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("A silent server times out the phase")
-    func phaseTimeout() async throws {
+    func phaseTimeout() async {
         let transport = MockTransport()
         let clientSide = establishmentTask(transport: transport, phaseTimeout: .milliseconds(50))
         _ = await transport.nextSentFrame() // client/init went out; server never replies
@@ -291,7 +345,7 @@ struct NoiseSessionEstablisherTests {
     }
 
     @Test("Peer close during the cleartext phase surfaces as transport closed")
-    func peerCloseDuringHandshake() async throws {
+    func peerCloseDuringHandshake() async {
         let transport = MockTransport()
         let clientSide = establishmentTask(transport: transport)
         _ = await transport.nextSentFrame()

@@ -85,8 +85,8 @@ struct ProtocolBoundaryTests {
         await connection.shutdown()
     }
 
-    @Test("an encrypted null state immediately clears a pending future metadata snapshot")
-    func nullClearsPendingFutureMetadataImmediately() async throws {
+    @Test("an encrypted null metadata role closes the connection")
+    func nullMetadataClosesConnection() async throws {
         let schedule = ProtocolBoundaryManualTime(now: 0)
         let clock = ProtocolBoundaryIdentityClock()
         let fixture = try await makeEstablishedConnection(
@@ -103,22 +103,19 @@ struct ProtocolBoundaryTests {
         try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
         #expect(await waitUntil { await connection.activeRoles == [.metadataV1] })
 
-        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":null}}"#)
-        #expect(await waitUntil { await connection.currentMetadata == nil })
-
         try await server.sendActivation(activities: [.playback], activeRoles: [])
         #expect(await waitUntil { await connection.activeRoles.isEmpty })
         try await server.sendActivation(activities: [.playback], activeRoles: [.metadataV1])
         #expect(await waitUntil { await connection.activeRoles == [.metadataV1] })
 
+        // The role's first object applies at once; only a later future-timestamped one is held.
+        try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":0,"title":"current"}}}"#)
+        #expect(await waitUntil { await connection.currentMetadata != nil })
         try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":{"timestamp":1000,"title":"pending"}}}"#)
         #expect(await waitUntil { await connection.metadataPending != nil })
 
-        // Null is a clear, not omission, even for the first state after reactivation.
         try await server.sendJSON(#"{"type":"server/state","payload":{"metadata":null}}"#)
-        #expect(await waitUntil { await connection.metadataPending == nil })
-        #expect(await connection.currentMetadata == nil)
-        #expect(await connection.metadataScheduleTask == nil)
+        #expect(await waitUntil { await connection.disconnectReason == .incompatibleServer })
         await connection.shutdown()
     }
 
@@ -254,7 +251,11 @@ struct ProtocolBoundaryTests {
             activities: [.playback]
         )
 
-        await server.injectText(#"{"type":"server/state","payload":{"controller":{"supported_commands":["volume"],"volume":37,"muted":false}}}"#)
+        await server
+            .injectText(
+                #"{"type":"server/state","payload":{"controller":{"supported_commands":["volume"],"volume":37,"muted":false,"#
+                    + #""repeat":"off","shuffle":false}}}"#
+            )
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 37 } })
 
         let baseline = await server.clientJSONMessages(ofType: ClientCommandMessage.typeString).count
@@ -270,7 +271,11 @@ struct ProtocolBoundaryTests {
         #expect(controller["volume"] as? Int == 42)
 
         // A later server/state value remains authoritative for the group.
-        await server.injectText(#"{"type":"server/state","payload":{"controller":{"supported_commands":["volume"],"volume":37,"muted":false}}}"#)
+        await server
+            .injectText(
+                #"{"type":"server/state","payload":{"controller":{"supported_commands":["volume"],"volume":37,"muted":false,"#
+                    + #""repeat":"off","shuffle":false}}}"#
+            )
         #expect(await waitUntil { await MainActor.run { client.currentControllerState?.volume == 37 } })
         await client.disconnect()
     }

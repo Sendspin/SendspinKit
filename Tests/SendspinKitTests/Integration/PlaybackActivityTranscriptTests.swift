@@ -42,7 +42,8 @@ struct PlaybackActivityTranscriptTests {
         let images = PlaybackValues<ArtworkData>()
         let roles: Set<VersionedRole> = [.playerV1, .visualizerV1, .artworkV1, .colorV1]
         let fixture = try await makeEstablishedConnection(
-            clock: StubClock(), activeRoles: roles, audioSink: audio.1, artworkSink: artwork.1, visualizerSink: visualizer.1,
+            clock: StubClock(), activeRoles: roles, playerFormats: [stereoPCMFixtureFormat()],
+            audioSink: audio.1, artworkSink: artwork.1, visualizerSink: visualizer.1,
             roles: roles,
             initialArtworkState: ArtworkStateObject(channels: [ArtworkStateChannel(source: .album, format: .jpeg, width: 64, height: 64)]),
             initialVisualizerState: VisualizerStateObject(types: [.loudness], rateMax: 30)
